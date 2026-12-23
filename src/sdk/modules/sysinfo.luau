@@ -132,9 +132,12 @@ local function sample_cpu_and_cores(): (number, { number })
     for line in raw:gmatch("[^\n]+") do
         if line:sub(1, 3) == "cpu" then
             local c4 = line:sub(4, 4)
+            local rest = line:match("^cpu%d*%s+(.+)$")
             local nums: { number } = {}
-            for n in line:gmatch("%d+") do
-                nums[#nums + 1] = tonumber(n) or 0
+            if rest ~= nil then
+                for n in rest:gmatch("%d+") do
+                    nums[#nums + 1] = tonumber(n) or 0
+                end
             end
             if #nums >= 4 then
                 local idle = nums[4] + (nums[5] or 0)
