@@ -163,7 +163,7 @@ impl UiAssets {
         if raw_file.is_empty() {
             return None;
         }
-        let weight = axes.and_then(parse_wght_axis);
+        let variations = axes.map(parse_font_variations).unwrap_or_default();
         let candidate = self.resolve_path(raw_file);
         let file_path = if candidate.is_file() {
             candidate
@@ -171,7 +171,9 @@ impl UiAssets {
             fontconfig::resolve_font_family(raw_file)?
         };
         let fonts = self.fonts.as_mut()?;
-        fonts.load_font_file_with_weight(&file_path, weight).ok()
+        fonts
+            .load_font_file_with_variations(&file_path, &variations)
+            .ok()
     }
 
     pub fn ensure_svgs(&mut self) -> &mut SvgCache {
@@ -496,19 +498,28 @@ fn convert_argb_to_rgba(source: &[u8]) -> Vec<u8> {
     out
 }
 
-fn parse_wght_axis(axes: &str) -> Option<u16> {
+fn parse_font_variations(axes: &str) -> Vec<mani::ui::FontVariation> {
+    let mut out = Vec::new();
     for part in axes.split(',') {
         let mut kv = part.split('=');
-        let key = kv.next()?.trim();
-        let val = kv.next()?.trim();
-        if key == "wght"
-            && let Ok(num) = val.parse::<f32>()
+        let Some(key) = kv.next().map(str::trim) else {
+            continue;
+        };
+        let Some(val) = kv.next().map(str::trim) else {
+            continue;
+        };
+        if key.len() != 4 || !key.is_ascii() {
+            continue;
+        }
+        if let Ok(num) = val.parse::<f32>()
             && num.is_finite()
         {
-            return Some(num.round().clamp(100.0, 1000.0) as u16);
+            let mut tag = [0u8; 4];
+            tag.copy_from_slice(key.as_bytes());
+            out.push(mani::ui::FontVariation { tag, value: num });
         }
     }
-    None
+    out
 }
 
 fn image_size_bucket(max_dim_px: u32) -> u32 {

@@ -1833,6 +1833,8 @@ dependencies = [
  "raw-window-handle",
  "resvg",
  "rmmd",
+ "rustybuzz 0.20.1",
+ "swash",
  "thiserror 2.0.24",
  "wgpu",
 ]
