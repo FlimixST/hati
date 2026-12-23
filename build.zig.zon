@@ -35,8 +35,8 @@
             .hash = "N-V-__8AAOji0wATBfH8Q98ZsvVnBOli8bXGbYGI3rsi_voM",
         },
         .z3d = .{
-            .url = "git+https://github.com/FlimixST/z3d#f65fad92ecbf1a1b663e253987099c86e05de664",
-            .hash = "z3d-0.2.0-xp46OeN3UwBimutwghawIX9oN3vULU1BR-wkpfVoETWO",
+            .url = "git+https://github.com/FlimixST/z3d#2ec4a4cf360f9e5e4542caf9f155722e4364f371",
+            .hash = "z3d-0.2.0-xp46Obd6UwCACoeqtgrRg8sVvTeZpbfiSH7BZEsqB2Hw",
         },
     },
 }

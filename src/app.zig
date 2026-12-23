@@ -406,6 +406,7 @@ const App = struct {
             try app.syncWindows();
         }
 
+        var rendered_any = false;
         for (&app.slots) |*maybe| {
             const slot = maybe.* orelse continue;
             if (app.rt.windows.takeMove(slot.index)) {
@@ -449,11 +450,16 @@ const App = struct {
                     }
                     // Pace commits to compositor frame callbacks so high-rate input cannot queue GPU frames.
                     slot.window.surface.requestFrame();
-                    app.rt.windows.renderGpu(slot.index, pw, ph) catch |err| {
+                    if (app.rt.windows.renderGpu(slot.index, pw, ph)) {
+                        rendered_any = true;
+                    } else |err| {
                         std.log.err("render failed: {t}", .{err});
-                    };
+                    }
                 }
             }
+        }
+        if (rendered_any) {
+            app.connection.capture.commitRenderedPreviews();
         }
         app.connection.capture.pumpStreaming();
         return app.connection.beforeWait();

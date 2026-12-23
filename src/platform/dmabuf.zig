@@ -224,8 +224,8 @@ pub const DmaBufBuffer = struct {
             self.gpu_view = null;
         }
         if (self.gpu_tex) |tex| {
-            // Transition the VkImage back to GENERAL before the compositor writes again.
-            _ = z3d.zgpu.exportVulkanDmaBufImage(tex);
+            // Transition the VkImage back to GENERAL and wait for submitted reads.
+            _ = z3d.zgpu.exportVulkanDmaBufImage(self.gpu_device, tex);
             tex.release();
             self.gpu_tex = null;
         }

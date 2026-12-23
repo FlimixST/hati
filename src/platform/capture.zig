@@ -211,6 +211,7 @@ pub const CaptureSlot = struct {
     has_front: bool = false,
 
     consumed: bool = false,
+    drawn_pending: bool = false,
     dmabuf_formats_in_batch: bool = false,
     shm_formats_in_batch: bool = false,
     constraints_dirty: bool = false,
@@ -289,12 +290,14 @@ pub const CaptureSlot = struct {
                     .{front.modifier},
                 );
                 self.dmabuf_disabled = true;
+                self.dmabuf_has_front = false;
+                self.active_backend = if (self.has_front) .shm else .none;
                 self.constraints_dirty = true;
             }
             return null;
         };
 
-        self.consumed = true;
+        self.drawn_pending = true;
         return .{
             .view = view,
             .width = front.width,
@@ -403,7 +406,7 @@ pub const CaptureSlot = struct {
         }
 
         const view = self.gpu_view orelse return null;
-        self.consumed = true;
+        self.drawn_pending = true;
         return .{
             .view = view,
             .width = self.gpu_width,
@@ -510,6 +513,7 @@ pub const CaptureSlot = struct {
         self.active_backend = .none;
         self.capture_backend = .none;
         self.consumed = false;
+        self.drawn_pending = false;
         self.frame_seq = 0;
     }
 
@@ -678,6 +682,15 @@ pub const ToplevelCapture = struct {
         return started;
     }
 
+    /// Marks previews drawn into a draw list as consumed after GPU submission.
+    pub fn commitRenderedPreviews(self: *ToplevelCapture) void {
+        for (&self.slots) |*slot| {
+            if (slot.handle == null or !slot.drawn_pending) continue;
+            slot.drawn_pending = false;
+            slot.consumed = true;
+        }
+    }
+
     pub fn pumpStreaming(self: *ToplevelCapture) void {
         if (!self.streaming) return;
         const now_ns = monotonicNs();
@@ -700,7 +713,15 @@ pub const ToplevelCapture = struct {
                 }
                 continue;
             }
-            if (slot.capturing) continue;
+            if (slot.capturing) {
+                if (slot.constraints_dirty) {
+                    // Cancel an idle in-flight frame so fallback constraints take effect immediately.
+                    if (!self.restartSessionKeepFront(slot)) {
+                        slot.scheduleRestart();
+                    }
+                }
+                continue;
+            }
             if (!slot.consumed and !slot.constraints_dirty) continue;
             slot.consumed = false;
             slot.constraints_dirty = false;
