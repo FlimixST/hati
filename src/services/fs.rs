@@ -1,0 +1,461 @@
+use std::cell::RefCell;
+use std::ffi::CString;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::rc::Rc;
+
+use mlua::{Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
+use rustix::event::epoll::EventFlags;
+
+use crate::runtime::{FdToken, Reactor, ReactorEvent, vm};
+use crate::sys::inotify::Inotify;
+
+const READ_BYTES_MAX: usize = 16 * 1024 * 1024;
+const READ_CHUNK_BYTES: usize = 16 * 1024;
+
+struct WatchEntry {
+    id: u32,
+    wd: i32,
+    callback: Rc<RegistryKey>,
+}
+
+struct FsInner {
+    reactor: Rc<RefCell<Reactor>>,
+    inotify: Option<Inotify>,
+    inotify_token: Option<FdToken>,
+    watches: Vec<WatchEntry>,
+    next_watch_id: u32,
+}
+
+impl FsInner {
+    fn ensure_inotify(&mut self) -> std::io::Result<()> {
+        if self.inotify_token.is_some() {
+            return Ok(());
+        }
+        let inotify = Inotify::new()?;
+        let token = self
+            .reactor
+            .borrow_mut()
+            .add_fd(inotify.as_raw_fd(), EventFlags::IN)?;
+        self.inotify = Some(inotify);
+        self.inotify_token = Some(token);
+        Ok(())
+    }
+
+    fn add_watch(&mut self, lua: &Lua, path: &str, cb: mlua::Function) -> Result<u32, String> {
+        self.ensure_inotify().map_err(|e| e.to_string())?;
+        let wd = self
+            .inotify
+            .as_ref()
+            .expect("inotify initialized")
+            .add_dir(path)
+            .map_err(|e| e.to_string())?;
+        let key = Rc::new(lua.create_registry_value(cb).map_err(|e| e.to_string())?);
+
+        let id = self.next_watch_id;
+        self.next_watch_id = self.next_watch_id.wrapping_add(1);
+        if self.next_watch_id == 0 {
+            self.next_watch_id = 1;
+        }
+        self.watches.push(WatchEntry {
+            id,
+            wd,
+            callback: key,
+        });
+        Ok(id)
+    }
+
+    fn stop_watch_by_id(&mut self, id: u32) {
+        let Some(pos) = self.watches.iter().position(|w| w.id == id) else {
+            return;
+        };
+        let removed = self.watches.remove(pos);
+        let still_used = self.watches.iter().any(|w| w.wd == removed.wd);
+        if !still_used {
+            if let Some(inotify) = &self.inotify {
+                inotify.remove_watch(removed.wd);
+            }
+        }
+    }
+}
+
+pub struct FsService {
+    inner: Rc<RefCell<FsInner>>,
+}
+
+impl FsService {
+    pub fn new(reactor: Rc<RefCell<Reactor>>) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(FsInner {
+                reactor,
+                inotify: None,
+                inotify_token: None,
+                watches: Vec::new(),
+                next_watch_id: 1,
+            })),
+        }
+    }
+
+    pub fn create_module(this: Rc<RefCell<Self>>, lua: &Lua) -> LuaResult<Table> {
+        let inner = Rc::clone(&this.borrow().inner);
+        let table = lua.create_table()?;
+
+        table.set("read", lua.create_function(lua_read)?)?;
+        table.set("write", lua.create_function(lua_write)?)?;
+        table.set("append", lua.create_function(lua_append)?)?;
+        table.set("exists", lua.create_function(lua_exists)?)?;
+        table.set("stat", lua.create_function(lua_stat)?)?;
+        table.set("statvfs", lua.create_function(lua_statvfs)?)?;
+        table.set("list", lua.create_function(lua_list)?)?;
+        table.set("mkdir", lua.create_function(lua_mkdir)?)?;
+        table.set("remove", lua.create_function(lua_remove)?)?;
+        table.set("env", lua.create_function(lua_env)?)?;
+        table.set("cwd", lua.create_function(lua_cwd)?)?;
+
+        {
+            let inner_c = Rc::clone(&inner);
+            table.set(
+                "watch",
+                lua.create_function(move |lua, (path, cb): (Value, Value)| {
+                    lua_watch(&inner_c, lua, path, cb)
+                })?,
+            )?;
+        }
+
+        Ok(table)
+    }
+
+    pub fn handle_event(&mut self, lua: &Lua, event: ReactorEvent) -> bool {
+        let ReactorEvent::Fd { token, .. } = event else {
+            return false;
+        };
+
+        let mut events: Vec<(i32, String)> = Vec::new();
+        {
+            let inner = self.inner.borrow();
+            if inner.inotify_token != Some(token) {
+                return false;
+            }
+            if let Some(inotify) = &inner.inotify {
+                inotify.drain(|wd, name| {
+                    events.push((wd, name.to_string()));
+                });
+            }
+        }
+
+        for (wd, name) in events {
+            let matching_ids: Vec<u32> = {
+                let inner = self.inner.borrow();
+                inner
+                    .watches
+                    .iter()
+                    .filter(|w| w.wd == wd)
+                    .map(|w| w.id)
+                    .collect()
+            };
+            for id in matching_ids {
+                let cb = {
+                    let inner = self.inner.borrow();
+                    inner
+                        .watches
+                        .iter()
+                        .find(|w| w.id == id)
+                        .map(|w| Rc::clone(&w.callback))
+                };
+                if let Some(cb) = cb {
+                    vm::call_registry(lua, &cb, name.as_str(), "fs.watch");
+                }
+            }
+        }
+
+        true
+    }
+
+    pub fn shutdown(&mut self) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(token) = inner.inotify_token.take() {
+            inner.reactor.borrow_mut().remove_fd(token);
+        }
+        inner.inotify = None;
+        inner.watches.clear();
+    }
+}
+
+// Sequential read avoids fstat().st_size, which is 0 for /proc and /sys files.
+fn read_file_all(path: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    if path.contains('\0') {
+        return Err("InvalidPath");
+    }
+    let mut file = File::open(path).map_err(|err| match err.kind() {
+        ErrorKind::NotFound => "FileNotFound",
+        ErrorKind::PermissionDenied => "AccessDenied",
+        ErrorKind::IsADirectory => "IsDir",
+        _ => "OpenFailed",
+    })?;
+
+    let mut out = Vec::new();
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+    let mut eintr_count: u32 = 0;
+    while out.len() <= max_bytes {
+        let remaining = (max_bytes - out.len()) + 1;
+        let to_read = chunk.len().min(remaining);
+        match file.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() + n > max_bytes {
+                    return Err("StreamTooLong");
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {
+                eintr_count += 1;
+                if eintr_count >= 1024 {
+                    return Err("ReadFailed");
+                }
+            }
+            Err(_) => return Err("ReadFailed"),
+        }
+    }
+    Ok(out)
+}
+
+fn lua_read(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
+    let Value::String(path) = path else {
+        return vm::nil_err(lua, "expected a file path");
+    };
+    let Ok(path_str) = path.to_str() else {
+        return vm::nil_err(lua, "InvalidPath");
+    };
+    match read_file_all(&path_str, READ_BYTES_MAX) {
+        Ok(bytes) => Ok(MultiValue::from_vec(vec![Value::String(
+            lua.create_string(&bytes)?,
+        )])),
+        Err(msg) => vm::nil_err(lua, msg),
+    }
+}
+
+fn lua_write(lua: &Lua, (path, data): (Value, Value)) -> LuaResult<MultiValue> {
+    let Value::String(path) = path else {
+        return vm::nil_err(lua, "expected a file path");
+    };
+    let Value::String(data) = data else {
+        return vm::nil_err(lua, "expected content bytes");
+    };
+    let Ok(path_str) = path.to_str() else {
+        return vm::nil_err(lua, "InvalidPath");
+    };
+    if let Err(err) = std::fs::write(&*path_str, &*data.as_bytes()) {
+        return vm::nil_err(lua, err.to_string());
+    }
+    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+}
+
+fn lua_append(lua: &Lua, (path, data): (Value, Value)) -> LuaResult<MultiValue> {
+    let Value::String(path) = path else {
+        return vm::nil_err(lua, "expected a file path");
+    };
+    let Value::String(data) = data else {
+        return vm::nil_err(lua, "expected content bytes");
+    };
+    let Ok(path_str) = path.to_str() else {
+        return vm::nil_err(lua, "InvalidPath");
+    };
+    let mut file = match OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&*path_str)
+    {
+        Ok(f) => f,
+        Err(_) => return vm::nil_err(lua, "OpenFailed"),
+    };
+    if file.write_all(&data.as_bytes()).is_err() {
+        return vm::nil_err(lua, "WriteFailed");
+    }
+    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+}
+
+fn lua_exists(_: &Lua, path: Value) -> LuaResult<bool> {
+    let Value::String(path) = path else {
+        return Ok(false);
+    };
+    let Ok(path_str) = path.to_str() else {
+        return Ok(false);
+    };
+    Ok(std::fs::metadata(&*path_str).is_ok())
+}
+
+fn lua_stat(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
+    let Value::String(path) = path else {
+        return vm::nil_err(lua, "expected a path");
+    };
+    let Ok(path_str) = path.to_str() else {
+        return vm::nil_err(lua, "InvalidPath");
+    };
+    let meta = match std::fs::metadata(&*path_str) {
+        Ok(m) => m,
+        Err(err) => return vm::nil_err(lua, err.to_string()),
+    };
+    let ft = meta.file_type();
+    let kind = if ft.is_file() {
+        "file"
+    } else if ft.is_dir() {
+        "directory"
+    } else if ft.is_symlink() {
+        "sym_link"
+    } else if ft.is_block_device() {
+        "block_device"
+    } else if ft.is_char_device() {
+        "character_device"
+    } else if ft.is_fifo() {
+        "named_pipe"
+    } else if ft.is_socket() {
+        "unix_domain_socket"
+    } else {
+        "unknown"
+    };
+
+    let tbl = lua.create_table_with_capacity(0, 3)?;
+    tbl.set("kind", kind)?;
+    tbl.set("size", meta.len() as f64)?;
+    tbl.set("mtime", meta.mtime() as f64)?;
+    Ok(MultiValue::from_vec(vec![Value::Table(tbl)]))
+}
+
+fn lua_statvfs(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
+    let Value::String(path) = path else {
+        return vm::nil_err(lua, "expected a path");
+    };
+    let raw = path.as_bytes();
+    if raw.is_empty() || raw.contains(&0) {
+        return vm::nil_err(lua, "InvalidPath");
+    }
+    let Ok(path_z) = CString::new(&raw[..]) else {
+        return vm::nil_err(lua, "InvalidPath");
+    };
+
+    // SAFETY: zeroed statvfs is valid and filled by libc::statvfs.
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(path_z.as_ptr(), &mut vfs) };
+    if rc != 0 {
+        return vm::nil_err(lua, "StatvfsFailed");
+    }
+
+    let unit: u64 = if vfs.f_frsize > 0 {
+        vfs.f_frsize as u64
+    } else {
+        vfs.f_bsize as u64
+    };
+    let total = (vfs.f_blocks as u64).saturating_mul(unit);
+    let free = (vfs.f_bfree as u64).saturating_mul(unit);
+    let avail = (vfs.f_bavail as u64).saturating_mul(unit);
+    let used = total.saturating_sub(free);
+
+    let tbl = lua.create_table_with_capacity(0, 4)?;
+    tbl.set("total", total as f64)?;
+    tbl.set("used", used as f64)?;
+    tbl.set("avail", avail as f64)?;
+    tbl.set("free", free as f64)?;
+    Ok(MultiValue::from_vec(vec![Value::Table(tbl)]))
+}
+
+fn lua_list(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
+    let Value::String(path) = path else {
+        return vm::nil_err(lua, "expected a directory path");
+    };
+    let Ok(path_str) = path.to_str() else {
+        return vm::nil_err(lua, "InvalidPath");
+    };
+    let entries = match std::fs::read_dir(&*path_str) {
+        Ok(it) => it,
+        Err(err) => return vm::nil_err(lua, err.to_string()),
+    };
+    let tbl = lua.create_table()?;
+    let mut idx: usize = 1;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        tbl.raw_set(idx, lua.create_string(name.as_bytes())?)?;
+        idx += 1;
+    }
+    Ok(MultiValue::from_vec(vec![Value::Table(tbl)]))
+}
+
+fn lua_mkdir(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
+    let Value::String(path) = path else {
+        return vm::nil_err(lua, "expected a directory path");
+    };
+    let Ok(path_str) = path.to_str() else {
+        return vm::nil_err(lua, "InvalidPath");
+    };
+    if let Err(err) = std::fs::create_dir_all(&*path_str) {
+        return vm::nil_err(lua, err.to_string());
+    }
+    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+}
+
+fn lua_remove(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
+    let Value::String(path) = path else {
+        return vm::nil_err(lua, "expected a path");
+    };
+    let Ok(path_str) = path.to_str() else {
+        return vm::nil_err(lua, "InvalidPath");
+    };
+    if std::fs::remove_file(&*path_str).is_err() {
+        if let Err(err) = std::fs::remove_dir(&*path_str) {
+            return vm::nil_err(lua, err.to_string());
+        }
+    }
+    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+}
+
+fn lua_watch(
+    inner: &Rc<RefCell<FsInner>>,
+    lua: &Lua,
+    path: Value,
+    cb: Value,
+) -> LuaResult<MultiValue> {
+    let Value::String(path) = path else {
+        return vm::nil_err(lua, "expected a path to watch");
+    };
+    let Value::Function(func) = cb else {
+        return vm::nil_err(lua, "expected a callback");
+    };
+    let Ok(path_str) = path.to_str() else {
+        return vm::nil_err(lua, "InvalidPath");
+    };
+
+    let id = match inner.borrow_mut().add_watch(lua, &path_str, func) {
+        Ok(id) => id,
+        Err(msg) => return vm::nil_err(lua, msg),
+    };
+
+    let inner_c = Rc::clone(inner);
+    let stop_fn = lua.create_function(move |_, ()| {
+        inner_c.borrow_mut().stop_watch_by_id(id);
+        Ok(())
+    })?;
+    Ok(MultiValue::from_vec(vec![Value::Function(stop_fn)]))
+}
+
+fn lua_env(lua: &Lua, name: Value) -> LuaResult<Value> {
+    let Value::String(name) = name else {
+        return Ok(Value::Nil);
+    };
+    let Ok(name_str) = name.to_str() else {
+        return Ok(Value::Nil);
+    };
+    match std::env::var_os(&*name_str) {
+        Some(val) => Ok(Value::String(lua.create_string(val.as_bytes())?)),
+        None => Ok(Value::Nil),
+    }
+}
+
+fn lua_cwd(lua: &Lua, (): ()) -> LuaResult<MultiValue> {
+    match std::env::current_dir() {
+        Ok(dir) => Ok(MultiValue::from_vec(vec![Value::String(
+            lua.create_string(dir.as_os_str().as_bytes())?,
+        )])),
+        Err(_) => vm::nil_err(lua, "GetCwdFailed"),
+    }
+}

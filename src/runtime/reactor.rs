@@ -1,0 +1,500 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustix::event::epoll::{self, CreateFlags as EpollCreateFlags, EventData, EventFlags};
+use rustix::event::{eventfd, EventfdFlags};
+use rustix::io::Errno;
+use rustix::time::{
+    timerfd_create, timerfd_settime, Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags,
+    Timespec,
+};
+use slotmap::{new_key_type, Key, KeyData, SlotMap};
+
+new_key_type! {
+    pub struct FdToken;
+    pub struct TimerToken;
+}
+
+/// Thread-safe handle that wakes the reactor's epoll_wait from any worker thread.
+#[derive(Clone)]
+pub struct Waker {
+    fd: Arc<OwnedFd>,
+}
+
+impl Waker {
+    pub fn wake(&self) {
+        let value = 1u64.to_ne_bytes();
+        let _ = rustix::io::write(&*self.fd, &value);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ReactorOptions {
+    pub handle_signals: bool,
+}
+
+impl Default for ReactorOptions {
+    fn default() -> Self {
+        Self {
+            handle_signals: true,
+        }
+    }
+}
+
+/// Event emitted by the reactor for a registered file descriptor or timer.
+#[derive(Debug, Clone, Copy)]
+pub enum ReactorEvent {
+    Fd {
+        token: FdToken,
+        fd: RawFd,
+        flags: EventFlags,
+    },
+    Timer {
+        token: TimerToken,
+    },
+    Wake,
+    Signal,
+}
+
+struct FdEntry {
+    fd: RawFd,
+    flags: EventFlags,
+}
+
+struct TimerEntry {
+    deadline: Instant,
+    interval: Option<Duration>,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct HeapItem {
+    deadline: Instant,
+    token: TimerToken,
+    generation: u64,
+}
+
+impl Ord for HeapItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| self.generation.cmp(&other.generation))
+    }
+}
+
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+const SPECIAL_WAKE: u64 = u64::MAX;
+const SPECIAL_TIMER: u64 = u64::MAX - 1;
+const SPECIAL_SIGNAL: u64 = u64::MAX - 2;
+
+/// Single-threaded epoll reactor with one multiplexed timerfd and a thread-safe eventfd waker.
+pub struct Reactor {
+    epoll_fd: OwnedFd,
+    wake_fd: Arc<OwnedFd>,
+    timer_fd: OwnedFd,
+    signal_fd: Option<OwnedFd>,
+    fds: SlotMap<FdToken, FdEntry>,
+    timers: SlotMap<TimerToken, TimerEntry>,
+    timer_heap: BinaryHeap<Reverse<HeapItem>>,
+    next_timer_gen: u64,
+    timer_dirty: bool,
+    running: bool,
+}
+
+impl Reactor {
+    pub fn new(options: ReactorOptions) -> io::Result<Self> {
+        let epoll_fd = epoll::create(EpollCreateFlags::CLOEXEC).map_err(io::Error::from)?;
+
+        let wake_fd = Arc::new(
+            eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC).map_err(io::Error::from)?,
+        );
+        epoll::add(
+            &epoll_fd,
+            &*wake_fd,
+            EventData::new_u64(SPECIAL_WAKE),
+            EventFlags::IN,
+        )
+        .map_err(io::Error::from)?;
+
+        let timer_fd = timerfd_create(
+            TimerfdClockId::Monotonic,
+            TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC,
+        )
+        .map_err(io::Error::from)?;
+        epoll::add(
+            &epoll_fd,
+            &timer_fd,
+            EventData::new_u64(SPECIAL_TIMER),
+            EventFlags::IN,
+        )
+        .map_err(io::Error::from)?;
+
+        let signal_fd = if options.handle_signals {
+            let sfd = create_signal_fd()?;
+            epoll::add(
+                &epoll_fd,
+                &sfd,
+                EventData::new_u64(SPECIAL_SIGNAL),
+                EventFlags::IN,
+            )
+            .map_err(io::Error::from)?;
+            Some(sfd)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            epoll_fd,
+            wake_fd,
+            timer_fd,
+            signal_fd,
+            fds: SlotMap::with_key(),
+            timers: SlotMap::with_key(),
+            timer_heap: BinaryHeap::new(),
+            next_timer_gen: 1,
+            timer_dirty: false,
+            running: false,
+        })
+    }
+
+    pub fn waker(&self) -> Waker {
+        Waker {
+            fd: Arc::clone(&self.wake_fd),
+        }
+    }
+
+    pub fn wake(&self) {
+        let value = 1u64.to_ne_bytes();
+        let _ = rustix::io::write(&*self.wake_fd, &value);
+    }
+
+    pub fn stop(&mut self) {
+        self.running = false;
+        self.wake();
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn set_running(&mut self, running: bool) {
+        self.running = running;
+    }
+
+    /// Registers a raw fd with epoll. The caller keeps ownership and must remove it before closing.
+    pub fn add_fd(&mut self, fd: RawFd, flags: EventFlags) -> io::Result<FdToken> {
+        let token = self.fds.insert(FdEntry { fd, flags });
+        let data = EventData::new_u64(token.data().as_ffi());
+        // SAFETY: caller guarantees fd stays valid until remove_fd.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+        if let Err(err) = epoll::add(&self.epoll_fd, borrowed, data, flags) {
+            self.fds.remove(token);
+            return Err(io::Error::from(err));
+        }
+        Ok(token)
+    }
+
+    pub fn mod_fd(&mut self, token: FdToken, flags: EventFlags) -> io::Result<()> {
+        let Some(entry) = self.fds.get_mut(token) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "invalid fd token"));
+        };
+        if entry.flags == flags {
+            return Ok(());
+        }
+        let data = EventData::new_u64(token.data().as_ffi());
+        // SAFETY: fd is registered and valid while in self.fds.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(entry.fd) };
+        epoll::modify(&self.epoll_fd, borrowed, data, flags).map_err(io::Error::from)?;
+        entry.flags = flags;
+        Ok(())
+    }
+
+    pub fn remove_fd(&mut self, token: FdToken) {
+        if let Some(entry) = self.fds.remove(token) {
+            // SAFETY: fd is still open when caller removes it; ignore EBADF/ENOENT on teardown.
+            let borrowed = unsafe { BorrowedFd::borrow_raw(entry.fd) };
+            let _ = epoll::delete(&self.epoll_fd, borrowed);
+        }
+    }
+
+    pub fn add_timer(&mut self, delay: Duration, interval: Option<Duration>) -> TimerToken {
+        let now = Instant::now();
+        let deadline = now + delay;
+        let generation = self.next_timer_gen;
+        self.next_timer_gen = self.next_timer_gen.wrapping_add(1);
+        let token = self.timers.insert(TimerEntry {
+            deadline,
+            interval,
+            generation,
+        });
+        self.timer_heap.push(Reverse(HeapItem {
+            deadline,
+            token,
+            generation,
+        }));
+        self.timer_dirty = true;
+        token
+    }
+
+    pub fn cancel_timer(&mut self, token: TimerToken) -> bool {
+        if self.timers.remove(token).is_some() {
+            self.timer_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn timer_count(&self) -> usize {
+        self.timers.len()
+    }
+
+    /// Waits for epoll events and fills `out` with ready fd, timer, wake, and signal events.
+    pub fn poll(
+        &mut self,
+        timeout: Option<Duration>,
+        out: &mut Vec<ReactorEvent>,
+    ) -> io::Result<()> {
+        out.clear();
+        if self.timer_dirty {
+            self.arm_next_timer()?;
+            self.timer_dirty = false;
+        }
+
+        let wait_ms = match timeout {
+            None => None,
+            Some(d) => Some(Timespec {
+                tv_sec: d.as_secs() as i64,
+                tv_nsec: d.subsec_nanos() as i64,
+            }),
+        };
+
+        let mut buf = [std::mem::MaybeUninit::<epoll::Event>::uninit(); 64];
+        let ready = match epoll::wait(&self.epoll_fd, &mut buf, wait_ms.as_ref()) {
+            Ok((init, _)) => init,
+            Err(Errno::INTR) => return Ok(()),
+            Err(err) => return Err(io::Error::from(err)),
+        };
+
+        let mut timer_fired = false;
+        for ev in ready.iter() {
+            let tag = ev.data.u64();
+            match tag {
+                SPECIAL_WAKE => {
+                    drain_u64(self.wake_fd.as_raw_fd());
+                    out.push(ReactorEvent::Wake);
+                }
+                SPECIAL_TIMER => {
+                    drain_u64(self.timer_fd.as_raw_fd());
+                    timer_fired = true;
+                }
+                SPECIAL_SIGNAL => {
+                    if let Some(sfd) = &self.signal_fd {
+                        drain_signals(sfd.as_raw_fd());
+                    }
+                    self.running = false;
+                    out.push(ReactorEvent::Signal);
+                }
+                raw => {
+                    let token = FdToken::from(KeyData::from_ffi(raw));
+                    if let Some(entry) = self.fds.get(token) {
+                        out.push(ReactorEvent::Fd {
+                            token,
+                            fd: entry.fd,
+                            flags: ev.flags,
+                        });
+                    }
+                }
+            }
+        }
+
+        if timer_fired {
+            self.collect_expired_timers(out);
+            self.arm_next_timer()?;
+            self.timer_dirty = false;
+        }
+
+        Ok(())
+    }
+
+    fn collect_expired_timers(&mut self, out: &mut Vec<ReactorEvent>) {
+        let now = Instant::now();
+        while let Some(Reverse(top)) = self.timer_heap.peek().copied() {
+            let Some(entry) = self.timers.get(top.token) else {
+                self.timer_heap.pop();
+                continue;
+            };
+            if entry.generation != top.generation {
+                self.timer_heap.pop();
+                continue;
+            }
+            if top.deadline > now {
+                break;
+            }
+            self.timer_heap.pop();
+
+            if let Some(interval) = entry.interval {
+                let next_gen = self.next_timer_gen;
+                self.next_timer_gen = self.next_timer_gen.wrapping_add(1);
+                let mut next_deadline = top.deadline + interval;
+                if next_deadline <= now {
+                    next_deadline = now + interval;
+                }
+                if let Some(entry_mut) = self.timers.get_mut(top.token) {
+                    entry_mut.deadline = next_deadline;
+                    entry_mut.generation = next_gen;
+                }
+                self.timer_heap.push(Reverse(HeapItem {
+                    deadline: next_deadline,
+                    token: top.token,
+                    generation: next_gen,
+                }));
+            } else {
+                self.timers.remove(top.token);
+            }
+            out.push(ReactorEvent::Timer { token: top.token });
+        }
+    }
+
+    fn arm_next_timer(&mut self) -> io::Result<()> {
+        let next_deadline = loop {
+            let Some(Reverse(top)) = self.timer_heap.peek().copied() else {
+                break None;
+            };
+            match self.timers.get(top.token) {
+                Some(entry) if entry.generation == top.generation => break Some(top.deadline),
+                _ => {
+                    self.timer_heap.pop();
+                }
+            }
+        };
+
+        let spec = match next_deadline {
+            None => Itimerspec {
+                it_interval: Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+                it_value: Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+            },
+            Some(deadline) => {
+                let now = Instant::now();
+                let rem = if deadline <= now {
+                    Duration::from_nanos(1)
+                } else {
+                    deadline - now
+                };
+                Itimerspec {
+                    it_interval: Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    },
+                    it_value: Timespec {
+                        tv_sec: rem.as_secs() as i64,
+                        tv_nsec: rem.subsec_nanos() as i64,
+                    },
+                }
+            }
+        };
+
+        timerfd_settime(&self.timer_fd, TimerfdTimerFlags::empty(), &spec)
+            .map_err(io::Error::from)?;
+        Ok(())
+    }
+}
+
+fn drain_u64(fd: RawFd) -> u64 {
+    let mut total = 0u64;
+    let mut buf = [0u8; 8];
+    // SAFETY: fd is an owned eventfd/timerfd managed by Reactor.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    loop {
+        match rustix::io::read(borrowed, &mut buf) {
+            Ok(8) => total = total.saturating_add(u64::from_ne_bytes(buf)),
+            Err(Errno::INTR) => continue,
+            _ => break,
+        }
+    }
+    total
+}
+
+fn create_signal_fd() -> io::Result<OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGINT);
+        libc::sigaddset(&mut mask, libc::SIGTERM);
+        if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+fn drain_signals(fd: RawFd) {
+    let mut buf = [0u8; std::mem::size_of::<libc::signalfd_siginfo>()];
+    // SAFETY: fd is an owned signalfd managed by Reactor.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    for _ in 0..16 {
+        match rustix::io::read(borrowed, &mut buf) {
+            Ok(n) if n == buf.len() => continue,
+            Err(Errno::INTR) => continue,
+            _ => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_and_waker_fire_in_order() {
+        let mut reactor = Reactor::new(ReactorOptions {
+            handle_signals: false,
+        })
+        .expect("reactor init");
+        let waker = reactor.waker();
+        let t1 = reactor.add_timer(Duration::from_millis(10), None);
+        let t2 = reactor.add_timer(Duration::from_millis(25), None);
+        waker.wake();
+
+        let mut events = Vec::new();
+        let mut saw_wake = false;
+        let mut fired = Vec::new();
+        let start = Instant::now();
+        while fired.len() < 2 && start.elapsed() < Duration::from_secs(1) {
+            reactor
+                .poll(Some(Duration::from_millis(100)), &mut events)
+                .expect("poll");
+            for ev in &events {
+                match *ev {
+                    ReactorEvent::Wake => saw_wake = true,
+                    ReactorEvent::Timer { token } => fired.push(token),
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_wake);
+        assert_eq!(fired, vec![t1, t2]);
+        assert_eq!(reactor.timer_count(), 0);
+    }
+}

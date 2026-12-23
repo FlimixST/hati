@@ -419,6 +419,7 @@ function m3e.button(props_or_label: any, second: any?): any
         height = p.height or size_tok.height,
         width = p.width,
         min_width = p.min_width,
+        flex = p.flex,
         flex_grow = p.flex_grow,
         padding_x = p.padding_x or size_tok.padding_x,
         gap = size_tok.gap,
@@ -837,6 +838,7 @@ function m3e.chip(props_or_label: any, second: any?, third: any?): any
     return ui.row({
         key = key,
         width = p.width,
+        flex = p.flex,
         flex_grow = p.flex_grow,
         height = p.height or tokens.chip.height,
         padding_x = tokens.chip.padding_x,

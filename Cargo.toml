@@ -1,0 +1,37 @@
+[package]
+name = "hati"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "Wayland desktop shell runtime scripted in Luau"
+
+[dependencies]
+ash = "0.38"
+crossbeam-channel = "0.5"
+drm = "0.14"
+drm-fourcc = "2"
+env_logger = "0.11"
+gbm = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tga"] }
+libc = "0.2"
+log = "0.4"
+mlua = { version = "0.10", features = ["luau", "vendored", "serialize"] }
+pipewire = "0.10"
+mani = { path = "../mani" }
+rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "shm", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slotmap = "1"
+taffy = "0.7"
+thiserror = "2"
+ureq = "3"
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-scanner = "0.31"
+wgpu = "24"
+xkbcommon = { version = "0.8", features = ["wayland"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[profile.dev.package."*"]
+opt-level = 2

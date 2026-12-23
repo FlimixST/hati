@@ -187,7 +187,7 @@ end
 
 function tree.stack(props: any?, children: any?): any
     local node = tree.box(props, children)
-    node.style.position = "relative"
+    node.style.position = node.style.position or "relative"
     return node
 end
 

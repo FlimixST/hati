@@ -1,6 +1,6 @@
 # hati
 
-A Wayland desktop shell runtime written in Zig and scripted in Luau.
+A Wayland desktop shell runtime written in Rust and scripted in Luau.
 
 > **Very early stage.** `hati` is experimental and under active development. Every Luau API, module signature, window option, and internal contract can change or break without notice.
 
@@ -15,53 +15,58 @@ That was my breaking point with Quickshell: frequent crashes on my machine, a ma
 - Give myself complete, low-overhead control over my own desktop.
 - Give the ricing community a fast, self-contained foundation where you can write an entire desktop shell in one clean, typed scripting language instead of gluing together Python scripts and shelling out to `wpctl`, `playerctl`, `nmcli`, or `bluetoothctl`.
 
-### Why Luau and Zig
+### Why Luau and Rust (and why I moved from Zig)
 
 For the scripting layer, I wanted something small, fast, and genuinely nice to write UI in. Plain Lua is showing its age, and I did not want to drag a JS runtime or QML into a desktop shell. Roblox's team did great work with Luau: you get a fast, sandboxed VM, a real gradual/strict type system, and clean syntax out of the box. Combined with `inotify` hot reload, editing a panel feels immediate: save the file and the shell reloads; leave a syntax or runtime error in it and the reload is rejected without killing your desktop.
 
-For the native side, Zig fits the job well. Talking directly to Wayland, PipeWire, `sd-bus`, Yoga, and WebGPU stays compact, `comptime` removes a lot of binding boilerplate, and everything runs on a single `epoll` event loop that sleeps when nothing is animating.
+The first version of `hati` (preserved in the `legacy-zig` branch) was written in Zig alongside `z3d`. As the shell grew, maintaining custom C/C++ build scripts and FFI shims for Dawn, Yoga, Luau, `sd-bus`, PipeWire, FreeType, HarfBuzz, LunaSVG, and Bullet started eating more time than building the shell itself.
+
+Rewriting both the engine ([`mani`](https://github.com/FlimixST/mani)) and `hati` in Rust kept the exact same Luau SDK and single-threaded `epoll` UI core while fixing the underlying bottlenecks:
+
+- Pure-Rust crates (`wgpu`, `taffy`, `mlua`, `zbus`, `pipewire-rs`, `wayland-client`, `cosmic-text`, `resvg`) replace the manual C/C++ shims.
+- D-Bus, PipeWire, HTTP, and image decoding run on background worker threads and wake the main `epoll` loop via `eventfd`, so I/O never stalls animations.
+- The GPU device, renderer, and font/SVG/texture caches live in a persistent `Host` that survives Luau hot reloads without recreating swapchains.
+- A single multiplexed `timerfd` + min-heap replaces per-timer kernel fds, and `TaffyTree` + shaped text caches cut per-frame CPU work.
 
 ### Where this is going
 
-The feature I am most excited to build next is native 3D on the desktop. `hati` already renders its 2D UI on top of [`z3d`](https://github.com/FlimixST/z3d) (WebGPU) rather than a traditional widget toolkit. Because the 2D UI and the GPU compositor share the same pipeline, the next step is exposing a 3D scene API so you can put 3D models, characters, and animated scenes straight onto your desktop or behind your panels without bolting on a separate wallpaper engine.
+The feature I am most excited to build next is native 3D on the desktop. `hati` already renders its 2D UI on top of [`mani`](https://github.com/FlimixST/mani) (`wgpu`) rather than a traditional widget toolkit. Because the 2D UI and the GPU compositor share the same pipeline, the next step is exposing a 3D scene API so you can put 3D models, characters, and animated scenes straight onto your desktop or behind your panels without bolting on a separate wallpaper engine.
 
 ## What works today
 
 Even at this early stage, `hati` is already driving my daily desktop shell:
 - Top bar with interactive popups (audio mixer, clock, system resources, weather, tray menus)
 - Dock and taskbar with context menus
-- Workspace overview grid with live zero-copy DMA-BUF window previews and app search/launcher
+- Workspace overview grid with live zero-copy Vulkan DMA-BUF window previews and app search/launcher
 - Media controls (MPRIS + cover art), OSD, on-screen keyboard, right sidebar
 - Wallpaper selector, background layer, screen corners, and dynamic color palettes
 - Safe hot reload on `.luau` file changes
 
 What is still missing or rough:
-- **3D scenes and characters** on top of `z3d` (the renderer is in place, the Luau scene API is not exposed yet)
+- **3D scenes and characters** on top of `mani` (the renderer is in place, the Luau scene API is not exposed yet)
 - **More compositor backends** under `@hati/wm` (right now `skoll` and generic `wayland` backends are included; the shared `@hati/wm` interface is kept generic so Hyprland, Niri, and Sway backends can be added incrementally)
 - **API stability and complete Luau types** (expect breaking changes as the SDK settles)
 
 ## Requirements
 
-- **Zig 0.17.1**
+- **Rust** (edition 2024) and `clang` (for `pipewire-rs` bindgen)
 - Linux with a Wayland compositor supporting `wlr-layer-shell-unstable-v1` (plus `ext-image-copy-capture-v1` and `ext-foreign-toplevel-list-v1` for live window previews)
 - System libraries (`pkg-config`):
-  - `wayland-client`, `xkbcommon`, `gbm`, `libdrm`, `fontconfig`
-  - `libpipewire-0.3` (`/usr/include/pipewire-0.3`, `/usr/include/spa-0.2`)
-  - `libsystemd` (`sd-bus`)
-  - `freetype2`, `harfbuzz`, `libwebp`
+  - `wayland-client`, `xkbcommon`, `gbm`, `libdrm`
+  - `libpipewire-0.3`
 
 ## Building and running
 
 ```sh
-zig build
+cargo build --release
 ```
 
 Run a shell script:
 
 ```sh
-./zig-out/bin/hati path/to/init.luau
-./zig-out/bin/hati --no-reload path/to/init.luau
-./zig-out/bin/hati check path/to/init.luau
+./target/release/hati path/to/init.luau
+./target/release/hati --no-reload path/to/init.luau
+./target/release/hati check path/to/init.luau
 ```
 
 With no script argument, `hati` loads `$XDG_CONFIG_HOME/hati/init.luau` or `~/.config/hati/init.luau`.
@@ -120,7 +125,7 @@ end)
 
 ## Built-in modules
 
-Everything runs on one `epoll` event loop and talks to Linux APIs directly (PipeWire, `sd-bus`, Wayland, `inotify`, `pidfd`, `/proc`, `/sys`).
+The UI loop runs on one `epoll` reactor while D-Bus, PipeWire, HTTP, and image decoding run on background workers and wake the loop over `eventfd`.
 
 Native services:
 - `@hati/fs` - files, directories, `stat`/`statvfs`, env, cwd, `inotify` watches
@@ -133,7 +138,7 @@ Native services:
 
 Luau SDK batteries:
 - `@hati/state` - reactive `signal`, `computed`, `effect`, `batch`, `lazy`
-- `@hati/ui` - windows, popups, Yoga layout, springs, text input, window previews
+- `@hati/ui` - windows, popups, Taffy Flexbox layout, springs, text input, window previews
 - `@hati/m3e` - optional pure-Luau Material 3 Expressive theme, shapes, and widgets
 - `@hati/audio` - PipeWire volume, mute, devices, and per-app mixer
 - `@hati/mpris` - media players, controls, and cover art cache
@@ -149,8 +154,8 @@ Luau type definitions live in `types/` (aliased as `@hati` in `.luaurc`).
 ## Testing
 
 ```sh
-zig build fmt
-zig build test --summary all
+cargo test
+cargo clippy --all-targets
 ```
 
 ## License
