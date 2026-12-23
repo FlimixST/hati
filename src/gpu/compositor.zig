@@ -202,14 +202,23 @@ pub const Compositor = struct {
         const MapState = struct {
             done: bool = false,
             ok: bool = false,
-            fn onMap(status: wgpu.BufferMapAsyncStatus, userdata: ?*anyopaque) callconv(.c) void {
-                const st: *@This() = @ptrCast(@alignCast(userdata.?));
+            fn onMap(
+                status: wgpu.MapAsyncStatus,
+                _: wgpu.StringView,
+                userdata1: ?*anyopaque,
+                _: ?*anyopaque,
+            ) callconv(.c) void {
+                const st: *@This() = @ptrCast(@alignCast(userdata1.?));
                 st.ok = status == .success;
                 st.done = true;
             }
         };
         var map_state: MapState = .{};
-        staging.mapAsync(.{ .read = true }, 0, readback_size, MapState.onMap, &map_state);
+        _ = staging.mapAsync(.{ .read = true }, 0, readback_size, .{
+            .mode = .allow_spontaneous,
+            .callback = MapState.onMap,
+            .userdata1 = &map_state,
+        });
 
         for (0..100_000) |_| {
             if (map_state.done) break;

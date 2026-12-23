@@ -211,7 +211,7 @@ pub const CaptureSlot = struct {
     has_front: bool = false,
 
     consumed: bool = false,
-    drawn_pending: bool = false,
+    drawn_windows: u64 = 0,
     dmabuf_formats_in_batch: bool = false,
     shm_formats_in_batch: bool = false,
     constraints_dirty: bool = false,
@@ -297,7 +297,6 @@ pub const CaptureSlot = struct {
             return null;
         };
 
-        self.drawn_pending = true;
         return .{
             .view = view,
             .width = front.width,
@@ -406,13 +405,18 @@ pub const CaptureSlot = struct {
         }
 
         const view = self.gpu_view orelse return null;
-        self.drawn_pending = true;
         return .{
             .view = view,
             .width = self.gpu_width,
             .height = self.gpu_height,
             .force_opaque = self.gpu_force_opaque,
         };
+    }
+
+    pub fn markDrawnByWindow(self: *CaptureSlot, window_index: ?usize) void {
+        const idx = window_index orelse return;
+        if (idx >= 64) return;
+        self.drawn_windows |= (@as(u64, 1) << @intCast(idx));
     }
 
     fn pickFreeDmaBufIndex(self: *const CaptureSlot) usize {
@@ -513,7 +517,7 @@ pub const CaptureSlot = struct {
         self.active_backend = .none;
         self.capture_backend = .none;
         self.consumed = false;
-        self.drawn_pending = false;
+        self.drawn_windows = 0;
         self.frame_seq = 0;
     }
 
@@ -682,12 +686,27 @@ pub const ToplevelCapture = struct {
         return started;
     }
 
-    /// Marks previews drawn into a draw list as consumed after GPU submission.
-    pub fn commitRenderedPreviews(self: *ToplevelCapture) void {
+    /// Marks previews drawn by `window_index` as consumed after GPU submission.
+    pub fn commitRenderedPreviews(self: *ToplevelCapture, window_index: usize) void {
+        if (window_index >= 64) return;
+        const bit: u64 = @as(u64, 1) << @intCast(window_index);
         for (&self.slots) |*slot| {
-            if (slot.handle == null or !slot.drawn_pending) continue;
-            slot.drawn_pending = false;
-            slot.consumed = true;
+            if (slot.handle == null) continue;
+            if ((slot.drawn_windows & bit) == 0) continue;
+            slot.drawn_windows &= ~bit;
+            if (slot.drawn_windows == 0) {
+                slot.consumed = true;
+            }
+        }
+    }
+
+    /// Drops pending preview ownership for a closed window.
+    pub fn clearWindowPreviews(self: *ToplevelCapture, window_index: usize) void {
+        if (window_index >= 64) return;
+        const bit: u64 = @as(u64, 1) << @intCast(window_index);
+        for (&self.slots) |*slot| {
+            if (slot.handle == null) continue;
+            slot.drawn_windows &= ~bit;
         }
     }
 
@@ -1006,6 +1025,29 @@ pub const ToplevelCapture = struct {
                     slot.has_front = true;
                     slot.gpu_dirty = true;
                     slot.active_backend = .shm;
+                    if (std.c.getenv("HATI_CAPTURE_DEBUG") != null) {
+                        const front = &slot.shm_buffers[slot.front_idx];
+                        if (front.mapped) |m| {
+                            const w = front.width;
+                            const h = front.height;
+                            const stride = front.stride;
+                            const bpp = front.bpp;
+                            if (w > 0 and h > 0 and bpp >= 3) {
+                                const cx = w / 2;
+                                const cy = h / 2;
+                                const off = @as(usize, cy) * @as(usize, stride) + @as(usize, cx) * @as(usize, bpp);
+                                if (off + bpp <= m.len) {
+                                    const a_val: u8 = if (bpp == 4) m[off + 3] else 255;
+                                    if (a_val == 0 and m[off] == 0 and m[off + 1] == 0 and m[off + 2] == 0) {
+                                        std.log.warn(
+                                            "capture-dbg: shm ZERO center pixel app={s} size={d}x{d} seq={d}",
+                                            .{ slot.appIdSlice(), w, h, seq },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 slot.capturing = false;
@@ -1117,7 +1159,11 @@ fn submitCaptureFrame(slot: *CaptureSlot) void {
         return;
     }
 
-    if (!slot.dmabuf_disabled and owner.dmabuf_mgr != null and slot.dmabuf_format != null) {
+    const force_shm = if (std.c.getenv("HATI_CAPTURE_MODE")) |v|
+        std.mem.eql(u8, std.mem.span(v), "shm")
+    else
+        false;
+    if (!force_shm and !slot.dmabuf_disabled and owner.dmabuf_mgr != null and slot.dmabuf_format != null) {
         if (submitNextDmaBufFrame(slot)) return;
         if (!slot.dmabuf_linear_only and slot.dmabuf_has_linear) {
             slot.dmabuf_linear_only = true;
@@ -1152,8 +1198,8 @@ fn submitNextDmaBufFrame(slot: *CaptureSlot) bool {
     const capture_idx = slot.pickFreeDmaBufIndex();
     const back = &slot.dmabuf_buffers[capture_idx];
 
-    // Export and release any stale Dawn texture before the compositor writes to this buffer.
-    back.releaseGpu();
+    // End Dawn SharedTextureMemory access before the compositor writes to this buffer.
+    back.endAccess();
 
     const mods = slot.dmabuf_modifiers[0..slot.dmabuf_modifier_count];
     if (!back.matches(slot.buf_width, slot.buf_height, drm_format, slot.dmabuf_linear_only)) {

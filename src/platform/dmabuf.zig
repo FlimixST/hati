@@ -191,13 +191,6 @@ fn openPathRdWr(path: [*:0]const u8) i32 {
     return @intCast(rc);
 }
 
-fn dupFdCloexec(fd: i32) i32 {
-    std.debug.assert(fd >= 0);
-    const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 0);
-    if (linux.errno(rc) != .SUCCESS) return -1;
-    return @intCast(rc);
-}
-
 pub const DmaBufBuffer = struct {
     bo: ?*GbmBoHandle = null,
     wl_buffer: ?*wl.Buffer = null,
@@ -214,20 +207,35 @@ pub const DmaBufBuffer = struct {
     linear_only: bool = false,
 
     gpu_device: ?wgpu.Device = null,
+    shared_mem: ?wgpu.SharedTextureMemory = null,
     gpu_tex: ?wgpu.Texture = null,
     gpu_view: ?wgpu.TextureView = null,
+    access_active: bool = false,
     wrapped_seq: u64 = 0,
 
+    pub fn endAccess(self: *DmaBufBuffer) void {
+        if (!self.access_active) return;
+        if (self.shared_mem) |mem| {
+            if (self.gpu_tex) |tex| {
+                _ = z3d.zgpu.endDmaBufTextureAccess(mem, tex);
+            }
+        }
+        self.access_active = false;
+    }
+
     pub fn releaseGpu(self: *DmaBufBuffer) void {
+        self.endAccess();
         if (self.gpu_view) |view| {
             view.release();
             self.gpu_view = null;
         }
         if (self.gpu_tex) |tex| {
-            // Transition the VkImage back to GENERAL and wait for submitted reads.
-            _ = z3d.zgpu.exportVulkanDmaBufImage(self.gpu_device, tex);
             tex.release();
             self.gpu_tex = null;
+        }
+        if (self.shared_mem) |mem| {
+            z3d.zgpu.releaseSharedTextureMemory(mem);
+            self.shared_mem = null;
         }
         self.gpu_device = null;
         self.wrapped_seq = 0;
@@ -365,8 +373,8 @@ pub const DmaBufBuffer = struct {
         return true;
     }
 
-    /// Imports this DMA-BUF into Dawn for sampling on `device`, reusing the wrapped
-    /// texture while `frame_seq` is unchanged.
+    /// Imports this DMA-BUF into Dawn SharedTextureMemory once per buffer and
+    /// begins synchronized access whenever `frame_seq` advances.
     pub fn acquireTextureView(
         self: *DmaBufBuffer,
         device: wgpu.Device,
@@ -374,44 +382,74 @@ pub const DmaBufBuffer = struct {
     ) ?wgpu.TextureView {
         if (self.plane_count == 0 or self.plane_fds[0] < 0) return null;
 
-        if (self.gpu_view) |view| {
-            if (self.gpu_device == device and self.wrapped_seq == frame_seq) {
-                return view;
+        if (self.gpu_device != device or
+            self.shared_mem == null or
+            self.gpu_tex == null or
+            self.gpu_view == null)
+        {
+            self.releaseGpu();
+
+            var plane_fds_c: [max_planes]c_int = @splat(-1);
+            var plane_offsets_u32: [max_planes]u32 = @splat(0);
+            for (0..self.plane_count) |idx| {
+                plane_fds_c[idx] = self.plane_fds[idx];
+                plane_offsets_u32[idx] = @intCast(self.offsets[idx]);
             }
+
+            const mem = z3d.zgpu.importDmaBufSharedTextureMemory(
+                device,
+                self.width,
+                self.height,
+                self.drm_format,
+                self.modifier,
+                plane_fds_c[0..self.plane_count],
+                plane_offsets_u32[0..self.plane_count],
+                self.strides[0..self.plane_count],
+            ) orelse return null;
+
+            const tex = z3d.zgpu.createSharedDmaBufTexture(
+                mem,
+                self.width,
+                self.height,
+                self.wgpu_format,
+            ) orelse {
+                z3d.zgpu.releaseSharedTextureMemory(mem);
+                return null;
+            };
+
+            const view = tex.createView(.{
+                .format = self.wgpu_format,
+                .dimension = .tvdim_2d,
+                .mip_level_count = 1,
+                .array_layer_count = 1,
+            });
+
+            self.gpu_device = device;
+            self.shared_mem = mem;
+            self.gpu_tex = tex;
+            self.gpu_view = view;
+            self.access_active = false;
+            self.wrapped_seq = 0;
         }
 
-        self.releaseGpu();
+        if (self.access_active and self.wrapped_seq == frame_seq) {
+            return self.gpu_view.?;
+        }
+        if (self.access_active) {
+            self.endAccess();
+        }
 
-        const dup_fd = dupFdCloexec(self.plane_fds[0]);
-        if (dup_fd < 0) return null;
-
-        const tex = z3d.zgpu.wrapVulkanDmaBufImage(
+        if (!z3d.zgpu.beginDmaBufTextureAccess(
             device,
-            dup_fd,
-            self.width,
-            self.height,
-            self.wgpu_format,
-            self.modifier,
-            self.offsets[0..self.plane_count],
-            self.strides[0..self.plane_count],
-        ) orelse {
-            // Dawn only takes ownership of memory_fd on successful import.
-            _ = linux.close(dup_fd);
+            self.shared_mem.?,
+            self.gpu_tex.?,
+            self.plane_fds[0],
+        )) {
             return null;
-        };
-
-        const view = tex.createView(.{
-            .format = self.wgpu_format,
-            .dimension = .tvdim_2d,
-            .mip_level_count = 1,
-            .array_layer_count = 1,
-        });
-
-        self.gpu_device = device;
-        self.gpu_tex = tex;
-        self.gpu_view = view;
+        }
+        self.access_active = true;
         self.wrapped_seq = frame_seq;
-        return view;
+        return self.gpu_view.?;
     }
 };
 

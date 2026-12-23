@@ -5,6 +5,7 @@ const vm = @import("../runtime/vm.zig");
 const assets_mod = @import("../gpu/assets.zig");
 const png = @import("../gpu/png.zig");
 const manager_mod = @import("manager.zig");
+const WindowId = @import("handle.zig").WindowId;
 const WindowManager = manager_mod.WindowManager;
 const UiWindow = manager_mod.UiWindow;
 
@@ -37,6 +38,7 @@ pub const entries = [_]vm.FnEntry{
 const DrawTarget = struct {
     dl: *z3d.ui.UiDrawList,
     scale: f32,
+    window_index: ?usize = null,
 };
 
 fn resolveWindow(mgr: *WindowManager, lua: vm.State, arg: c_int) ?*UiWindow {
@@ -48,11 +50,12 @@ fn resolveDrawTarget(mgr: *WindowManager, lua: vm.State, arg: c_int) ?DrawTarget
     const raw = vm.intArg(lua, arg, std.math.minInt(i32), std.math.maxInt(i32)) orelse return null;
     if (raw == offscreen_handle) {
         const dl = &(mgr.offscreen_dl orelse return null);
-        return .{ .dl = dl, .scale = mgr.offscreen_scale };
+        return .{ .dl = dl, .scale = mgr.offscreen_scale, .window_index = null };
     }
-    const win = mgr.resolveRaw(raw) orelse return null;
+    const id = WindowId.decode(raw) orelse return null;
+    const win = mgr.resolve(id) orelse return null;
     const dl = &(win.draw_list orelse return null);
-    return .{ .dl = dl, .scale = win.scaleFactor() };
+    return .{ .dl = dl, .scale = win.scaleFactor(), .window_index = id.index };
 }
 
 fn rgbaNorm(r: f64, g: f64, b: f64, a: f64) [4]f32 {
@@ -401,6 +404,9 @@ fn luaWindowPreview(state: ?*c.lua_State) callconv(.c) c_int {
     const fit_opt = vm.bytes(lua, 14);
 
     const slot = conn.capture.findSlot(win_id, app_id, title) orelse {
+        if (std.c.getenv("HATI_CAPTURE_DEBUG") != null) {
+            std.log.warn("capture-dbg: no slot id={s} app={s}", .{ win_id, app_id });
+        }
         c.lua_pushboolean(lua, 0);
         return 1;
     };
@@ -415,6 +421,12 @@ fn luaWindowPreview(state: ?*c.lua_State) callconv(.c) c_int {
         return 1;
     };
     const gpu_preview = slot.acquireGpuPreview(dev.gctx.device, dev.gctx.queue) orelse {
+        if (std.c.getenv("HATI_CAPTURE_DEBUG") != null) {
+            std.log.warn(
+                "capture-dbg: no preview app={s} backend={s} has_front={} dmabuf_has_front={}",
+                .{ app_id, @tagName(slot.active_backend), slot.has_front, slot.dmabuf_has_front },
+            );
+        }
         c.lua_pushboolean(lua, 0);
         return 1;
     };
@@ -434,6 +446,7 @@ fn luaWindowPreview(state: ?*c.lua_State) callconv(.c) c_int {
         },
         gpu_preview.force_opaque,
     ) catch |err| return vm.failure(lua, @errorName(err));
+    slot.markDrawnByWindow(target.window_index);
     c.lua_pushboolean(lua, 1);
     return 1;
 }
