@@ -1819,6 +1819,7 @@ dependencies = [
 [[package]]
 name = "mani"
 version = "0.2.0"
+source = "git+https://github.com/FlimixST/mani.git#7ccdbb9fb30df1ac34a371e1afc5a13c7f89379c"
 dependencies = [
  "ash",
  "bytemuck",
@@ -2630,6 +2631,7 @@ dependencies = [
 [[package]]
 name = "rmmd"
 version = "0.1.0"
+source = "git+https://github.com/FlimixST/rmmd.git#b351d077599a80f4c0836b08c91dabcf1fbe2b49"
 dependencies = [
  "encoding_rs",
  "thiserror 2.0.24",
