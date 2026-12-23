@@ -260,7 +260,7 @@ function apps.launch(entry: AppEntry | string): boolean
     local exec_str = if type(entry) == "string" then entry else entry.exec
     local argv = split_exec(exec_str)
     if #argv == 0 then return false end
-    local child = process.spawn(argv, {})
+    local child = process.spawn(argv, { detached = true })
     return child ~= nil
 end
 

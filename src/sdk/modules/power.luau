@@ -111,7 +111,7 @@ end
 
 function power.lock(cmd: { string }?): boolean
     if cmd and #cmd > 0 then
-        return process.spawn(cmd, {}) ~= nil
+        return process.spawn(cmd, { detached = true }) ~= nil
     end
     ensure_init()
     if sys_bus then

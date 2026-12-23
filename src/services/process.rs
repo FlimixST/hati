@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
@@ -57,37 +58,14 @@ impl ProcessInner {
         opts_val: Option<Table>,
         exec_cb: Option<mlua::Function>,
     ) -> Result<u32, String> {
-        let Value::Table(argv_tbl) = argv_val else {
-            return Err("ExpectedArgv".to_string());
-        };
-        let len = argv_tbl.raw_len();
-        if len < 1 {
-            return Err("ExpectedArgv".to_string());
-        }
-
-        let mut argv = Vec::with_capacity(len);
-        for i in 1..=len {
-            let val = argv_tbl.raw_get::<Value>(i).map_err(|_| "ExpectedArgv")?;
-            let Value::String(s) = val else {
-                return Err("ExpectedArgv".to_string());
-            };
-            let text = s.to_str().map_err(|_| "ExpectedArgv")?;
-            argv.push(text.to_string());
-        }
+        let argv = parse_argv(argv_val)?;
 
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-
-        if let Some(opts) = &opts_val {
-            if let Ok(Value::String(cwd)) = opts.get::<Value>("cwd") {
-                if let Ok(dir) = cwd.to_str() {
-                    cmd.current_dir(&*dir);
-                }
-            }
-        }
+        apply_cwd(&mut cmd, opts_val.as_ref());
 
         let mut child = cmd.spawn().map_err(|err| err.to_string())?;
         let pid = child.id() as libc::pid_t;
@@ -455,6 +433,16 @@ impl ProcessService {
                         Value::Table(t) => Some(t),
                         _ => None,
                     };
+                    let detached = opts_tbl
+                        .as_ref()
+                        .and_then(|t| t.get::<Value>("detached").ok())
+                        .is_some_and(|v| matches!(v, Value::Boolean(true)));
+                    if detached {
+                        if let Err(msg) = spawn_detached(argv, opts_tbl.as_ref()) {
+                            return vm::nil_err(lua, msg);
+                        }
+                        return Ok(MultiValue::from_vec(vec![Value::Boolean(true)]));
+                    }
                     let id = match inner_c.borrow_mut().spawn_internal(lua, argv, opts_tbl, None) {
                         Ok(id) => id,
                         Err(msg) => return vm::nil_err(lua, msg),
@@ -636,6 +624,66 @@ fn deliver_exit(lua: &Lua, dispatch: ExitDispatch) {
         let sig = libc::WTERMSIG(dispatch.status);
         vm::call_registry(lua, &on_exit, (Value::Nil, sig), "process.exit");
     }
+}
+
+fn parse_argv(argv_val: Value) -> Result<Vec<String>, String> {
+    let Value::Table(argv_tbl) = argv_val else {
+        return Err("ExpectedArgv".to_string());
+    };
+    let len = argv_tbl.raw_len();
+    if len < 1 {
+        return Err("ExpectedArgv".to_string());
+    }
+
+    let mut argv = Vec::with_capacity(len);
+    for i in 1..=len {
+        let val = argv_tbl.raw_get::<Value>(i).map_err(|_| "ExpectedArgv")?;
+        let Value::String(s) = val else {
+            return Err("ExpectedArgv".to_string());
+        };
+        let text = s.to_str().map_err(|_| "ExpectedArgv")?;
+        argv.push(text.to_string());
+    }
+    Ok(argv)
+}
+
+fn apply_cwd(cmd: &mut Command, opts_val: Option<&Table>) {
+    if let Some(opts) = opts_val {
+        if let Ok(Value::String(cwd)) = opts.get::<Value>("cwd") {
+            if let Ok(dir) = cwd.to_str() {
+                cmd.current_dir(&*dir);
+            }
+        }
+    }
+}
+
+fn spawn_detached(argv_val: Value, opts_val: Option<&Table>) -> Result<(), String> {
+    let argv = parse_argv(argv_val)?;
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    apply_cwd(&mut cmd, opts_val);
+
+    // Double-fork in a new session so init reaps the grandchild and shutdown never kills it.
+    // SAFETY: setsid, fork, and _exit are async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            match libc::fork() {
+                -1 => Err(std::io::Error::last_os_error()),
+                0 => Ok(()),
+                _ => libc::_exit(0),
+            }
+        });
+    }
+
+    let mut child = cmd.spawn().map_err(|err| err.to_string())?;
+    let _ = child.wait();
+    Ok(())
 }
 
 fn read_hook(lua: &Lua, opts: Option<&Table>, name: &str) -> Option<Rc<RegistryKey>> {
