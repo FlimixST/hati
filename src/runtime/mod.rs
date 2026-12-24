@@ -86,11 +86,12 @@ impl Runtime {
         let ipc = Rc::new(RefCell::new(IpcService::new(Rc::clone(&reactor))));
         let net = Rc::new(RefCell::new(NetService::new(waker.clone())));
         let dbus = Rc::new(RefCell::new(DbusService::new(waker.clone())));
-        let audio = Rc::new(RefCell::new(AudioService::new(waker)));
+        let audio = Rc::new(RefCell::new(AudioService::new(waker.clone())));
         let scenes = Rc::new(RefCell::new(SceneManager::new(
             Rc::clone(&host.compositor),
             Rc::clone(&host.scene_gpu),
             Rc::clone(&entry_dir),
+            waker,
         )));
         let windows = Rc::new(RefCell::new(WindowManager::new(
             Rc::clone(&host.assets),
@@ -279,6 +280,7 @@ impl Runtime {
         self.net.borrow_mut().pump(&self.lua);
         self.dbus.borrow_mut().pump(&self.lua);
         self.audio.borrow_mut().pump(&self.lua);
+        SceneManager::pump(&self.scenes, &self.lua);
     }
 
     pub fn module_paths(&self) -> Vec<String> {

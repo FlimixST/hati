@@ -89,17 +89,19 @@ pub(super) fn lua_destroy(
     let Some(scene) = mgr.scenes.remove(&scene_id) else {
         return ok_bool(false);
     };
+    mgr.loader.cancel_scene(scene_id);
     let mut gpu = mgr.gpu.borrow_mut();
-    for node in scene.nodes.values() {
-        if node.owns_model {
-            gpu.unload_model(node.model_id);
-        }
+    for model_id in scene.owned_model_refs.into_keys() {
+        gpu.unload_model(model_id);
     }
     for shader_id in scene.mesh_shaders {
         gpu.unregister_custom_shader(shader_id);
     }
     for shader_id in scene.post_shaders {
         gpu.unregister_post_shader(shader_id);
+    }
+    if let Some(ibl_id) = scene.ibl_id {
+        gpu.destroy_ibl(ibl_id);
     }
     ok_bool(true)
 }

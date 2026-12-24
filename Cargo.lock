@@ -941,7 +941,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1820,7 +1820,7 @@ dependencies = [
 [[package]]
 name = "mani"
 version = "0.2.0"
-source = "git+https://github.com/FlimixST/mani.git#54b89c3d978bdbd4c12017ac34263d6ddc3dd895"
+source = "git+https://github.com/FlimixST/mani.git#c5e57e16b5ed678c1c47e7b0c8ac25aa935f778d"
 dependencies = [
  "ash",
  "bytemuck",
@@ -2632,7 +2632,7 @@ dependencies = [
 [[package]]
 name = "rmmd"
 version = "0.1.0"
-source = "git+https://github.com/FlimixST/rmmd.git#b351d077599a80f4c0836b08c91dabcf1fbe2b49"
+source = "git+https://github.com/FlimixST/rmmd.git#3f5296dd9bba14c9c404b05f87d3d3a782a12bb7"
 dependencies = [
  "encoding_rs",
  "thiserror 2.0.24",
@@ -3303,7 +3303,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.7",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4036,7 +4036,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

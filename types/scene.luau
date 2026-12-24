@@ -71,6 +71,36 @@ export type PostOptions = {
     params: { number }?,
 }
 
+export type PhysicsOptions = {
+    enabled: boolean?,
+    gravity: Vec3?,
+}
+
+export type BodyOptions = {
+    shape: ("box" | "sphere" | "capsule" | "cylinder")?,
+    size: (number | Vec3)?,
+    half_extents: Vec3?,
+    radius: number?,
+    height: number?,
+    axis: ("x" | "y" | "z")?,
+    motion: ("dynamic" | "static" | "kinematic")?,
+    mass: number?,
+    friction: number?,
+    restitution: number?,
+    linear_damping: number?,
+    angular_damping: number?,
+    lock_tilt: boolean?,
+    group: number?,
+    mask: number?,
+}
+
+export type RaycastHit = {
+    node: Node?,
+    point: Vec3,
+    normal: Vec3,
+    distance: number,
+}
+
 export type SceneOptions = {
     bg: (Color | "transparent" | boolean)?,
     camera: CameraOptions?,
@@ -81,6 +111,7 @@ export type SceneOptions = {
     post: PostOptions?,
     shadows: boolean?,
     msaa: number?,
+    physics: (boolean | PhysicsOptions)?,
 }
 
 export type MaterialOptions = {
@@ -201,6 +232,13 @@ export type LightOptions = {
     visible: boolean?,
 }
 
+export type TintOptions = {
+    color: Color?,
+    opacity: number?,
+    emissive: Color?,
+    emissive_strength: number?,
+}
+
 export type Node = {
     set: (self: Node, opts: NodeOptions) -> Node,
     pos: (self: Node, x: number, y: number, z: number) -> Node,
@@ -215,12 +253,18 @@ export type Node = {
     morphs: (self: Node) -> { string },
     materials: (self: Node) -> { string },
     material: ((self: Node, opts: MaterialOptions) -> Node) & ((self: Node, index: number, opts: MaterialOptions) -> Node),
+    tint: (self: Node, opts_or_color: Color | TintOptions) -> Node,
     shader: (self: Node, sh: Shader?, mat_index: number?) -> Node,
     parent: (self: Node, parent_node: Node?) -> Node,
     play: (self: Node, clip_or_path: (string | number)?, opts: PlayOptions?) -> (boolean, string?),
     stop: (self: Node) -> Node,
     clips: (self: Node) -> { string },
     morph: (self: Node, name: string, weight: number) -> boolean,
+    clone: (self: Node, opts: NodeOptions?) -> (Node?, string?),
+    body: (self: Node, opts: boolean | BodyOptions) -> Node,
+    impulse: (self: Node, x: number, y: number, z: number) -> Node,
+    velocity: (self: Node, x: number, y: number, z: number) -> Node,
+    get_velocity: (self: Node) -> (number?, number?, number?),
     remove: (self: Node) -> boolean,
 }
 
@@ -253,6 +297,11 @@ export type Scene = {
     shadows: (self: Scene, enabled: boolean) -> Scene,
     msaa: (self: Scene, samples: number) -> Scene,
     add: (self: Scene, path: string, opts: NodeOptions?) -> (Node?, string?),
+    add_async: ((self: Scene, path: string, cb: (node: Node?, err: string?) -> ()) -> (boolean, string?))
+        & ((self: Scene, path: string, opts: NodeOptions?, cb: (node: Node?, err: string?) -> ()) -> (boolean, string?)),
+    instances: (self: Scene, source: Node, transforms: { NodeOptions }) -> ({ Node }?, string?),
+    physics: (self: Scene, opts: boolean | PhysicsOptions) -> Scene,
+    raycast: (self: Scene, origin: Vec3, dir: Vec3, max_dist: number?, mask: number?) -> RaycastHit?,
     box: (self: Scene, opts: PrimitiveOptions?) -> (Node?, string?),
     sphere: (self: Scene, opts: PrimitiveOptions?) -> (Node?, string?),
     cylinder: (self: Scene, opts: PrimitiveOptions?) -> (Node?, string?),

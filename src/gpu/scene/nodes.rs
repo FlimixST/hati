@@ -16,6 +16,7 @@ use super::anim::NodeAnim;
 use super::lua_args::*;
 use super::{CachedStaticModel, SceneManager};
 
+#[derive(Clone)]
 pub(super) struct NodeMaterial {
     pub(super) mat: Material,
     pub(super) emissive_rgb: [f32; 3],
@@ -241,6 +242,9 @@ pub(super) fn lua_add_model(
         }
     }
 
+    if owns_model {
+        scene.retain_model(model_id);
+    }
     scene.nodes.insert(
         node_id,
         SceneNode {
@@ -286,6 +290,11 @@ pub(super) fn lua_node_set(
         _ => None,
     };
 
+    let shared_model = scene
+        .nodes
+        .get(&node_id)
+        .is_some_and(|n| scene.is_shared_model(n));
+
     let Some(node) = scene.nodes.get_mut(&node_id) else {
         return vm::nil_err(lua, "invalid node");
     };
@@ -309,11 +318,14 @@ pub(super) fn lua_node_set(
         }
         if changed {
             scene.world.set_transform(world_node, tf);
+            scene.physics.sync_node_transform(node_id, tf);
         }
     }
 
     let mut mat_update: Option<(ModelId, Vec<Material>, Option<bool>, u8)> = None;
-    if !node.materials.is_empty() {
+    if shared_model {
+        apply_instance_material_opts(&mut scene.world, world_node, opts);
+    } else if !node.materials.is_empty() {
         let mut any_changed = false;
         let mut blend_override = None;
         for nm in &mut node.materials {
@@ -389,6 +401,7 @@ pub(super) fn lua_node_pos(
         let mut tf = wn.transform;
         tf.position = Vec3::new(x, y, z);
         scene.world.set_transform(wn_id, tf);
+        scene.physics.sync_node_transform(node_id, tf);
         scene.bump();
     }
     ok_bool(true)
@@ -422,6 +435,7 @@ pub(super) fn lua_node_rot(
         let mut tf = wn.transform;
         tf.set_euler(p.to_radians(), y.to_radians(), r.to_radians());
         scene.world.set_transform(wn_id, tf);
+        scene.physics.sync_node_transform(node_id, tf);
         scene.bump();
     }
     ok_bool(true)
@@ -517,6 +531,7 @@ pub(super) fn lua_node_look_at(
             node.euler_deg = [pitch.to_degrees(), yaw.to_degrees(), 0.0];
             tf.set_euler(pitch, yaw, 0.0);
             scene.world.set_transform(wn_id, tf);
+            scene.physics.sync_node_transform(node_id, tf);
             scene.bump();
         }
     }
@@ -749,11 +764,222 @@ pub(super) fn lua_node_remove(
     let Some(node) = scene.nodes.remove(&node_id) else {
         return ok_bool(false);
     };
+    scene.physics.remove_body(node_id);
     scene.world.despawn(node.world_node);
     scene.bump();
-    if node.owns_model {
+    if node.owns_model && scene.release_model(node.model_id) {
         mgr.gpu.borrow_mut().unload_model(node.model_id);
     }
     ok_bool(true)
+}
+
+fn apply_instance_material_opts(
+    world: &mut mani::scene::world::World,
+    world_node: NodeId,
+    opts: &mlua::Table,
+) -> bool {
+    let Some(wn) = world.get_node_mut(world_node) else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(c) = tbl_rgba(opts, "color") {
+        wn.color_tint = c;
+        changed = true;
+    }
+    if let Some(op) = tbl_f32(opts, "opacity") {
+        wn.color_tint[3] = op.clamp(0.0, 1.0);
+        changed = true;
+    }
+    let has_emissive = tbl_rgb(opts, "emissive");
+    let has_strength = tbl_f32(opts, "emissive_strength");
+    if has_emissive.is_some() || has_strength.is_some() {
+        let base_rgb = has_emissive.unwrap_or([
+            wn.emissive_add[0],
+            wn.emissive_add[1],
+            wn.emissive_add[2],
+        ]);
+        let strength = has_strength.unwrap_or(1.0).max(0.0);
+        wn.emissive_add = [
+            base_rgb[0] * strength,
+            base_rgb[1] * strength,
+            base_rgb[2] * strength,
+            wn.emissive_add[3],
+        ];
+        changed = true;
+    }
+    changed
+}
+
+pub(super) fn lua_node_tint(
+    mgr_rc: &Rc<RefCell<SceneManager>>,
+    lua: &Lua,
+    args: MultiValue,
+) -> LuaResult<MultiValue> {
+    let args: Vec<Value> = args.into_iter().collect();
+    let Some(scene_id) = arg_u32(&args, 0) else {
+        return vm::nil_err(lua, "invalid scene");
+    };
+    let Some(node_id) = arg_u32(&args, 1) else {
+        return vm::nil_err(lua, "invalid node");
+    };
+    let Some(opts) = arg_table(&args, 2) else {
+        return vm::nil_err(lua, "expected tint options");
+    };
+
+    let mut mgr = mgr_rc.borrow_mut();
+    let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
+        return vm::nil_err(lua, "invalid scene");
+    };
+    let Some(node) = scene.nodes.get(&node_id) else {
+        return vm::nil_err(lua, "invalid node");
+    };
+    let wn_id = node.world_node;
+    if apply_instance_material_opts(&mut scene.world, wn_id, opts) {
+        scene.bump();
+    }
+    ok_bool(true)
+}
+
+fn spawn_instance_node(
+    scene: &mut super::SceneInstance,
+    node_id: u32,
+    model_id: ModelId,
+    owns_model: bool,
+    bounds: Bounds,
+    materials: Vec<NodeMaterial>,
+    opts: Option<&mlua::Table>,
+) {
+    let mut tf = Transform::IDENTITY;
+    let mut euler_deg = [0.0f32; 3];
+    if let Some(opts) = opts {
+        if let Some(p) = tbl_vec3(opts, "pos") {
+            tf.position = Vec3::from_array(p);
+        }
+        if let Some(r) = tbl_vec3(opts, "rot") {
+            euler_deg = r;
+            tf.set_euler(r[0].to_radians(), r[1].to_radians(), r[2].to_radians());
+        }
+        if let Some(s) = tbl_scale(opts, "scale") {
+            tf.scale = s;
+        }
+    }
+
+    let world_node = scene.world.spawn(model_id, tf);
+    if let Some(opts) = opts {
+        if let Some(vis) = tbl_bool(opts, "visible") {
+            scene.world.set_visible(world_node, vis);
+        }
+        if let Ok(Value::Integer(pid)) = opts.raw_get::<Value>("parent")
+            && pid > 0
+            && let Some(parent_node) = scene.nodes.get(&(pid as u32))
+        {
+            scene.world.set_parent(world_node, parent_node.world_node);
+        }
+        apply_instance_material_opts(&mut scene.world, world_node, opts);
+    }
+
+    if owns_model {
+        scene.retain_model(model_id);
+    }
+    scene.nodes.insert(
+        node_id,
+        SceneNode {
+            world_node,
+            model_id,
+            owns_model,
+            bounds,
+            euler_deg,
+            anim: NodeAnim::None,
+            materials,
+        },
+    );
+}
+
+pub(super) fn lua_node_clone(
+    mgr_rc: &Rc<RefCell<SceneManager>>,
+    lua: &Lua,
+    args: MultiValue,
+) -> LuaResult<MultiValue> {
+    let args: Vec<Value> = args.into_iter().collect();
+    let Some(scene_id) = arg_u32(&args, 0) else {
+        return vm::nil_err(lua, "invalid scene");
+    };
+    let Some(source_id) = arg_u32(&args, 1) else {
+        return vm::nil_err(lua, "invalid node");
+    };
+    let opts = arg_table(&args, 2);
+
+    let mut mgr = mgr_rc.borrow_mut();
+    let node_id = mgr.next_node_id;
+    mgr.next_node_id = mgr.next_node_id.wrapping_add(1).max(1);
+
+    let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
+        return vm::nil_err(lua, "invalid scene");
+    };
+    let Some(src) = scene.nodes.get(&source_id) else {
+        return vm::nil_err(lua, "invalid node");
+    };
+    let (model_id, owns_model, bounds, materials) =
+        (src.model_id, src.owns_model, src.bounds, src.materials.clone());
+
+    spawn_instance_node(scene, node_id, model_id, owns_model, bounds, materials, opts);
+    scene.bump();
+    Ok(MultiValue::from_vec(vec![Value::Integer(node_id as i32)]))
+}
+
+pub(super) fn lua_add_instances(
+    mgr_rc: &Rc<RefCell<SceneManager>>,
+    lua: &Lua,
+    args: MultiValue,
+) -> LuaResult<MultiValue> {
+    let args: Vec<Value> = args.into_iter().collect();
+    let Some(scene_id) = arg_u32(&args, 0) else {
+        return vm::nil_err(lua, "invalid scene");
+    };
+    let Some(source_id) = arg_u32(&args, 1) else {
+        return vm::nil_err(lua, "invalid node");
+    };
+    let Some(list) = arg_table(&args, 2) else {
+        return vm::nil_err(lua, "expected transforms array");
+    };
+
+    let mut mgr = mgr_rc.borrow_mut();
+    let Some((model_id, owns_model, bounds, materials)) = mgr
+        .scenes
+        .get(&scene_id)
+        .and_then(|s| s.nodes.get(&source_id))
+        .map(|src| (src.model_id, src.owns_model, src.bounds, src.materials.clone()))
+    else {
+        return vm::nil_err(lua, "invalid scene or node");
+    };
+
+    let count = list.raw_len();
+    let out = lua.create_table_with_capacity(count, 0)?;
+    for i in 1..=count {
+        let item = list.raw_get::<Value>(i)?;
+        let item_opts = match &item {
+            Value::Table(t) => Some(t),
+            _ => None,
+        };
+        let node_id = mgr.next_node_id;
+        mgr.next_node_id = mgr.next_node_id.wrapping_add(1).max(1);
+        let scene = mgr.scenes.get_mut(&scene_id).unwrap();
+        spawn_instance_node(
+            scene,
+            node_id,
+            model_id,
+            owns_model,
+            bounds,
+            materials.clone(),
+            item_opts,
+        );
+        out.raw_set(i, node_id as i32)?;
+    }
+    if count > 0
+        && let Some(scene) = mgr.scenes.get_mut(&scene_id)
+    {
+        scene.bump();
+    }
+    Ok(MultiValue::from_vec(vec![Value::Table(out)]))
 }
 

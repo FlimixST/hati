@@ -2188,6 +2188,7 @@ mod tests {
             Rc::clone(&compositor),
             scene_gpu,
             Rc::new(RefCell::new(".".to_string())),
+            reactor.waker(),
         )));
         let mgr = Rc::new(RefCell::new(WindowManager::new(
             assets,

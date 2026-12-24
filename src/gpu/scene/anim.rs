@@ -139,6 +139,10 @@ pub(super) fn step_scene(scene: &mut SceneInstance, gpu_pair: Option<(&Device, &
         any_gpu_updates = true;
     }
 
+    if scene.physics.step(&mut scene.world, &mut scene.nodes, dt) {
+        any_gpu_updates = true;
+    }
+
     scene.world.update_transforms();
 
     if let Some((dev, renderer)) = gpu_pair {

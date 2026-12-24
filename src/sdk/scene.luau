@@ -177,6 +177,51 @@ function Node:morph(name: string, weight: number): boolean
     return native.node_morph(self._scene._id, self._id, name, weight) == true
 end
 
+function Node:tint(opts_or_color: any)
+    if type(opts_or_color) == "table" and opts_or_color[1] == nil then
+        native.node_tint(self._scene._id, self._id, map_material_opts(opts_or_color))
+    elseif opts_or_color ~= nil then
+        local rgba = parse_rgba(opts_or_color)
+        if rgba then
+            native.node_tint(self._scene._id, self._id, { color = rgba })
+        end
+    end
+    return self
+end
+
+function Node:clone(opts: { [string]: any }?): (any?, string?)
+    local mapped: { [string]: any }? = if type(opts) == "table" then map_material_opts(opts) else nil
+    local node_id, err = native.node_clone(self._scene._id, self._id, mapped)
+    if not node_id then
+        return nil, err
+    end
+    local node = setmetatable({
+        _id = node_id,
+        _scene = self._scene,
+    }, Node)
+    self._scene._nodes[node_id] = node
+    return node, nil
+end
+
+function Node:body(opts: any)
+    native.node_body(self._scene._id, self._id, opts)
+    return self
+end
+
+function Node:impulse(x: number, y: number, z: number)
+    native.node_impulse(self._scene._id, self._id, x, y, z)
+    return self
+end
+
+function Node:velocity(x: number, y: number, z: number)
+    native.node_velocity(self._scene._id, self._id, x, y, z)
+    return self
+end
+
+function Node:get_velocity(): (number?, number?, number?)
+    return native.node_get_velocity(self._scene._id, self._id)
+end
+
 function Node:remove(): boolean
     self._scene._nodes[self._id] = nil
     return native.node_remove(self._scene._id, self._id) == true
@@ -444,6 +489,103 @@ function Scene:add(path: string, opts: { [string]: any }?): (any?, string?)
     return node, nil
 end
 
+function Scene:add_async(path: string, opts_or_cb: any, cb: ((any?, string?) -> ())?): (boolean, string?)
+    local opts: { [string]: any }? = nil
+    local user_cb: ((any?, string?) -> ())? = cb
+    if type(opts_or_cb) == "function" then
+        user_cb = opts_or_cb
+    elseif type(opts_or_cb) == "table" then
+        opts = opts_or_cb
+        if type(opts_or_cb.parent) == "table" and opts_or_cb.parent._id ~= nil then
+            opts = copy_table(opts_or_cb)
+            opts.parent = opts_or_cb.parent._id
+        end
+    end
+    if type(user_cb) ~= "function" then
+        return false, "expected callback function"
+    end
+    local wrapped = function(node_id: number?, err: string?)
+        if node_id ~= nil then
+            local node = setmetatable({
+                _id = node_id,
+                _scene = self,
+            }, Node)
+            self._nodes[node_id] = node
+            user_cb(node, nil)
+        else
+            user_cb(nil, err)
+        end
+    end
+    local ok, err = native.add_model_async(self._id, path, opts, wrapped)
+    if not ok then
+        return false, err
+    end
+    return true, nil
+end
+
+function Scene:instances(source: any, transforms: { { [string]: any } }): ({ any }?, string?)
+    if type(source) ~= "table" or source._id == nil then
+        return nil, "invalid source node"
+    end
+    if type(transforms) ~= "table" then
+        return nil, "expected transforms array"
+    end
+    local mapped = {}
+    for i = 1, #transforms do
+        local item = transforms[i]
+        if type(item) == "table" then
+            mapped[i] = map_material_opts(item)
+        else
+            mapped[i] = item
+        end
+    end
+    local ids, err = native.add_instances(self._id, source._id, mapped)
+    if not ids then
+        return nil, err
+    end
+    local out = {}
+    for i = 1, #ids do
+        local nid = ids[i]
+        local node = setmetatable({
+            _id = nid,
+            _scene = self,
+        }, Node)
+        self._nodes[nid] = node
+        out[i] = node
+    end
+    return out, nil
+end
+
+function Scene:physics(opts: any)
+    native.set_physics(self._id, opts)
+    return self
+end
+
+function Scene:raycast(origin: { number }, dir: { number }, max_dist: number?, mask: number?): any?
+    if type(origin) ~= "table" or type(dir) ~= "table" then
+        return nil
+    end
+    local hit = native.raycast(
+        self._id,
+        origin[1],
+        origin[2],
+        origin[3],
+        dir[1],
+        dir[2],
+        dir[3],
+        max_dist,
+        mask
+    )
+    if hit == nil then
+        return nil
+    end
+    if hit.node_id ~= nil then
+        hit.node = self._nodes[hit.node_id]
+        hit.node_id = nil
+    end
+    return hit
+end
+
 local function add_primitive(self: any, kind: string, opts: { [string]: any }?): (any?, string?)
     local mapped: { [string]: any }? = if type(opts) == "table" then map_material_opts(opts) else nil
     local node_id, err = native.add_primitive(self._id, kind, mapped)
@@ -605,6 +747,9 @@ function scene_mod.new(opts: { [string]: any }?): any
         end
         if opts.msaa ~= nil then
             s:msaa(opts.msaa)
+        end
+        if opts.physics ~= nil then
+            s:physics(opts.physics)
         end
     end
     return s

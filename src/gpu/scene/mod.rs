@@ -1,8 +1,10 @@
 mod anim;
 mod geometry;
+mod loader;
 mod lua_args;
 mod nodes;
 mod particles;
+mod physics;
 mod shaders;
 mod world;
 
@@ -21,17 +23,24 @@ use mani::scene::world::{LightId, ModelId, World};
 use mlua::{Lua, MultiValue, Result as LuaResult, Table};
 
 use crate::gpu::{Compositor, CompositorError};
+use crate::runtime::Waker;
 
 use anim::{lua_node_clips, lua_node_morph, lua_node_morphs, lua_node_play, lua_node_stop, step_scene};
 use geometry::{lua_add_group, lua_add_mesh, lua_add_primitive};
+use loader::{AsyncLoader, lua_add_model_async, pump_async_loads};
 use nodes::{
-    SceneNode, lua_add_model, lua_node_bounds, lua_node_get_pos, lua_node_get_rot,
-    lua_node_get_scale, lua_node_look_at, lua_node_material, lua_node_materials, lua_node_pos,
-    lua_node_remove, lua_node_rot, lua_node_scale, lua_node_set, lua_node_visible,
+    SceneNode, lua_add_instances, lua_add_model, lua_node_bounds, lua_node_clone,
+    lua_node_get_pos, lua_node_get_rot, lua_node_get_scale, lua_node_look_at, lua_node_material,
+    lua_node_materials, lua_node_pos, lua_node_remove, lua_node_rot, lua_node_scale, lua_node_set,
+    lua_node_tint, lua_node_visible,
 };
 use particles::{
     ParticleStore, lua_add_particles, lua_particles_burst, lua_particles_clear,
     lua_particles_count, lua_particles_remove, lua_particles_set,
+};
+use physics::{
+    PhysicsStore, lua_node_body, lua_node_get_velocity, lua_node_impulse, lua_node_velocity,
+    lua_raycast, lua_set_physics,
 };
 use shaders::{
     lua_node_shader, lua_register_post_shader, lua_register_shader, lua_unregister_post_shader,
@@ -61,7 +70,6 @@ struct CachedStaticModel {
 pub struct SceneGpu {
     renderer: Option<Renderer>,
     static_models: HashMap<String, CachedStaticModel>,
-    last_ibl_scene: Option<u32>,
 }
 
 impl SceneGpu {
@@ -69,14 +77,18 @@ impl SceneGpu {
         Self {
             renderer: None,
             static_models: HashMap::new(),
-            last_ibl_scene: None,
         }
     }
 
     pub fn shutdown(&mut self) {
         self.static_models.clear();
-        self.last_ibl_scene = None;
         self.renderer = None;
+    }
+
+    fn destroy_ibl(&mut self, id: u32) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.destroy_ibl(id);
+        }
     }
 
     fn ensure_renderer(&mut self, device: &Device, msaa_samples: u8) -> Result<&mut Renderer, String> {
@@ -188,6 +200,7 @@ struct SceneInstance {
     sky_dirty: bool,
     env_hdr: Option<String>,
     env_dirty: bool,
+    ibl_id: Option<u32>,
     orbit: OrbitState,
     camera_vmd: Option<VmdCameraTrack>,
     music: Option<AudioClock>,
@@ -199,8 +212,10 @@ struct SceneInstance {
     last_auto_step_s: f64,
     revision: u64,
     nodes: HashMap<u32, SceneNode>,
+    owned_model_refs: HashMap<ModelId, u32>,
     lights: HashMap<u32, LightId>,
     particles: ParticleStore,
+    physics: PhysicsStore,
     mesh_shaders: Vec<u32>,
     post_shaders: Vec<u32>,
     viewports: Vec<ViewportTarget>,
@@ -216,6 +231,7 @@ impl SceneInstance {
             sky_dirty: false,
             env_hdr: None,
             env_dirty: false,
+            ibl_id: None,
             orbit: OrbitState::default(),
             camera_vmd: None,
             music: None,
@@ -227,13 +243,40 @@ impl SceneInstance {
             last_auto_step_s: 0.0,
             revision: 1,
             nodes: HashMap::new(),
+            owned_model_refs: HashMap::new(),
             lights: HashMap::new(),
             particles: ParticleStore::new(),
+            physics: PhysicsStore::new(),
             mesh_shaders: Vec::new(),
             post_shaders: Vec::new(),
             viewports: Vec::new(),
             backdrop_rt: None,
         }
+    }
+
+    fn retain_model(&mut self, id: ModelId) {
+        if id.is_valid() {
+            *self.owned_model_refs.entry(id).or_insert(0) += 1;
+        }
+    }
+
+    fn release_model(&mut self, id: ModelId) -> bool {
+        if !id.is_valid() {
+            return false;
+        }
+        if let Some(count) = self.owned_model_refs.get_mut(&id) {
+            if *count > 1 {
+                *count -= 1;
+                return false;
+            }
+            self.owned_model_refs.remove(&id);
+            return true;
+        }
+        false
+    }
+
+    fn is_shared_model(&self, node: &SceneNode) -> bool {
+        !node.owns_model || self.owned_model_refs.get(&node.model_id).copied().unwrap_or(0) > 1
     }
 
     fn bump(&mut self) {
@@ -251,6 +294,7 @@ pub struct SceneManager {
     gpu: Rc<RefCell<SceneGpu>>,
     base_dir: Rc<RefCell<String>>,
     audio: Option<AudioEngine>,
+    loader: AsyncLoader,
     scenes: HashMap<u32, SceneInstance>,
     next_scene_id: u32,
     next_node_id: u32,
@@ -261,16 +305,17 @@ impl Drop for SceneManager {
     fn drop(&mut self) {
         let mut gpu = self.gpu.borrow_mut();
         for scene in self.scenes.values() {
-            for node in scene.nodes.values() {
-                if node.owns_model {
-                    gpu.unload_model(node.model_id);
-                }
+            for &model_id in scene.owned_model_refs.keys() {
+                gpu.unload_model(model_id);
             }
             for &shader_id in &scene.mesh_shaders {
                 gpu.unregister_custom_shader(shader_id);
             }
             for &shader_id in &scene.post_shaders {
                 gpu.unregister_post_shader(shader_id);
+            }
+            if let Some(ibl_id) = scene.ibl_id {
+                gpu.destroy_ibl(ibl_id);
             }
         }
     }
@@ -281,16 +326,24 @@ impl SceneManager {
         compositor: Rc<RefCell<Compositor>>,
         gpu: Rc<RefCell<SceneGpu>>,
         base_dir: Rc<RefCell<String>>,
+        waker: Waker,
     ) -> Self {
         Self {
             compositor,
             gpu,
             base_dir,
             audio: None,
+            loader: AsyncLoader::new(waker),
             scenes: HashMap::new(),
             next_scene_id: 1,
             next_node_id: 1,
             next_light_id: 1,
+        }
+    }
+
+    pub fn pump(this: &Rc<RefCell<Self>>, lua: &Lua) {
+        if this.borrow().loader.has_pending() {
+            pump_async_loads(this, lua);
         }
     }
 
@@ -328,11 +381,9 @@ impl SceneManager {
         let mut comp = self.compositor.borrow_mut();
         let dev = comp.ensure_device().map_err(|e| e.to_string())?;
         let mut gpu = self.gpu.borrow_mut();
-        let ibl_switched = gpu.last_ibl_scene != Some(scene_id);
-        gpu.last_ibl_scene = Some(scene_id);
         let renderer = gpu.ensure_renderer(dev, scene.msaa_samples)?;
 
-        sync_scene_env(renderer, dev, scene, ibl_switched)?;
+        sync_scene_env(renderer, dev, scene)?;
 
         let opaque = scene.clear_color_is_opaque();
         let msaa_samples = scene.msaa_samples;
@@ -398,12 +449,10 @@ impl SceneManager {
             return Ok(());
         };
         let mut gpu = self.gpu.borrow_mut();
-        let ibl_switched = gpu.last_ibl_scene != Some(scene_id);
-        gpu.last_ibl_scene = Some(scene_id);
         let renderer = gpu
             .ensure_renderer(dev, scene.msaa_samples)
             .map_err(CompositorError::LayerHook)?;
-        sync_scene_env(renderer, dev, scene, ibl_switched).map_err(CompositorError::LayerHook)?;
+        sync_scene_env(renderer, dev, scene).map_err(CompositorError::LayerHook)?;
 
         let opaque = scene.clear_color_is_opaque();
         let msaa_samples = scene.msaa_samples;
@@ -501,9 +550,18 @@ impl SceneManager {
         bind!("set_shadows", lua_set_shadows);
         bind!("set_msaa", lua_set_msaa);
         bind!("add_model", lua_add_model);
+        bind!("add_model_async", lua_add_model_async);
         bind!("add_primitive", lua_add_primitive);
         bind!("add_group", lua_add_group);
         bind!("add_mesh", lua_add_mesh);
+        bind!("node_clone", lua_node_clone);
+        bind!("add_instances", lua_add_instances);
+        bind!("set_physics", lua_set_physics);
+        bind!("node_body", lua_node_body);
+        bind!("node_impulse", lua_node_impulse);
+        bind!("node_velocity", lua_node_velocity);
+        bind!("node_get_velocity", lua_node_get_velocity);
+        bind!("raycast", lua_raycast);
         bind!("node_set", lua_node_set);
         bind!("node_pos", lua_node_pos);
         bind!("node_rot", lua_node_rot);
@@ -517,6 +575,7 @@ impl SceneManager {
         bind!("node_morphs", lua_node_morphs);
         bind!("node_materials", lua_node_materials);
         bind!("node_material", lua_node_material);
+        bind!("node_tint", lua_node_tint);
         bind!("node_shader", lua_node_shader);
         bind!("node_play", lua_node_play);
         bind!("node_stop", lua_node_stop);
@@ -548,24 +607,26 @@ fn sync_scene_env(
     renderer: &mut Renderer,
     dev: &Device,
     scene: &mut SceneInstance,
-    force: bool,
 ) -> Result<(), String> {
-    if scene.env_dirty || (force && scene.env_hdr.is_some()) {
+    if scene.env_dirty {
         scene.env_dirty = false;
         scene.sky_dirty = false;
+        let ibl_id = *scene.ibl_id.get_or_insert_with(|| renderer.create_ibl(dev));
         if let Some(path) = scene.env_hdr.as_deref() {
             renderer
-                .set_environment_hdr(dev, Path::new(path))
+                .load_hdr_ibl(dev, ibl_id, Path::new(path))
                 .map_err(|e| e.to_string())?;
-        } else if scene.world.sky.enabled {
-            renderer.bake_procedural_sky_ibl(dev, &scene.world.sky);
+        } else {
+            renderer.bake_sky_ibl(dev, ibl_id, &scene.world.sky);
         }
-    } else if scene.sky_dirty || (force && scene.world.sky.enabled && scene.env_hdr.is_none()) {
+    } else if scene.sky_dirty {
         scene.sky_dirty = false;
         if scene.world.sky.enabled && scene.env_hdr.is_none() {
-            renderer.bake_procedural_sky_ibl(dev, &scene.world.sky);
+            let ibl_id = *scene.ibl_id.get_or_insert_with(|| renderer.create_ibl(dev));
+            renderer.bake_sky_ibl(dev, ibl_id, &scene.world.sky);
         }
     }
+    renderer.set_active_ibl(scene.ibl_id);
     Ok(())
 }
 
@@ -660,6 +721,42 @@ mod tests {
             local bad_mesh, mesh_err = s:mesh({ positions = { 0, 0, 0, 1, 0, 0, 0, 1, 0 }, indices = { 0, 1, 9 } })
             assert(bad_mesh == nil and type(mesh_err) == "string")
 
+            local cloned, cerr = g:clone({ pos = { 2, 3, 4 }, scale = 3, color = "#ff3366", emissive = "#00ff88", emissive_strength = 2.0 })
+            assert(cloned ~= nil and cerr == nil)
+            cloned:tint("#33aaff"):tint({ color = "#ffaa00", opacity = 0.75, emissive = "#ffaa00", emissive_strength = 1.5 })
+            local cx, cy, cz = cloned:get_pos()
+            assert(cx == 2 and cy == 3 and cz == 4)
+            local batch, berr = s:instances(g, {
+                { pos = { 1, 0, 0 }, color = "#ff0000" },
+                { pos = { 2, 0, 0 }, scale = 0.5, color = "#00ff00", emissive = "#00ff00", emissive_strength = 3.0 },
+            })
+            assert(batch ~= nil and berr == nil and #batch == 2)
+            assert(cloned:remove() == true)
+            assert(batch[1]:remove() == true and batch[2]:remove() == true)
+
+            s:physics({ gravity = { 0, -9.81, 0 } })
+            local floor_g = s:group({ pos = { 0, -0.5, 0 } })
+            floor_g:body({ motion = "static", shape = "box", size = { 20, 1, 20 } })
+            local ball_g = s:group({ pos = { 0, 3, 0 } })
+            ball_g:body({ motion = "dynamic", shape = "sphere", radius = 0.5, restitution = 0.1 })
+            for _ = 1, 90 do
+                s:step(1 / 60)
+            end
+            local _, by, _ = ball_g:get_pos()
+            assert(by < 1.5 and by > 0.3)
+            ball_g:velocity(1, 2, 3)
+            local vx, vy, vz = ball_g:get_velocity()
+            assert(vx ~= nil and math.abs(vx - 1) < 0.01 and math.abs(vy - 2) < 0.01 and math.abs(vz - 3) < 0.01)
+            ball_g:impulse(0, 1, 0)
+            local hit = s:raycast({ 0, 5, 0 }, { 0, -1, 0 }, 10)
+            assert(hit ~= nil and hit.node == ball_g and hit.distance > 0)
+            ball_g:body(false)
+            assert(ball_g:get_velocity() == nil)
+            assert(ball_g:remove() == true and floor_g:remove() == true)
+
+            local bad_ext_ok, bad_ext_err = s:add_async("model.obj", function() end)
+            assert(bad_ext_ok == false and type(bad_ext_err) == "string")
+
             s:step(0.016)
             assert(s:pick(100, 100, 200, 200) == nil)
             assert(g:remove() == true)
@@ -680,6 +777,57 @@ mod tests {
             "@test_scene",
         )
         .expect("luau scene script");
+
+        drop(rt);
+        host.shutdown();
+    }
+
+    #[test]
+    fn luau_scene_add_async_dispatches_callback_via_pump() {
+        let reactor = Rc::new(RefCell::new(
+            Reactor::new(ReactorOptions {
+                handle_signals: false,
+            })
+            .expect("reactor"),
+        ));
+        let host = Host::new(reactor.borrow().waker());
+        let mut rt = Runtime::new(Rc::clone(&reactor), &host, None, 120).expect("runtime");
+
+        let state = rt.lua.create_table().expect("state table");
+        state.set("done", false).expect("set done");
+        rt.lua.globals().set("test_state", state).expect("set test_state");
+
+        rt.load_and_run_buffer(
+            r##"
+            local scene = require("@hati/scene")
+            local s = scene.new()
+            test_state.scene = s
+            local ok, err = s:add_async("nonexistent_async_model.glb", { pos = { 1, 2, 3 } }, function(node, load_err)
+                test_state.done = true
+                test_state.node = node
+                test_state.err = load_err
+            end)
+            assert(ok == true and err == nil)
+            "##,
+            "@test_scene_async",
+        )
+        .expect("luau async script");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut done = false;
+        while std::time::Instant::now() < deadline {
+            rt.pump();
+            let tbl: Table = rt.lua.globals().get("test_state").expect("test_state");
+            done = tbl.get::<bool>("done").unwrap_or(false);
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(done, "async load callback did not fire");
+        let tbl: Table = rt.lua.globals().get("test_state").expect("test_state");
+        let async_err: Option<String> = tbl.get("err").expect("err");
+        assert!(async_err.is_some());
 
         drop(rt);
         host.shutdown();

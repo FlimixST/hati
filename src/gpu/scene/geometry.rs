@@ -181,6 +181,7 @@ pub(super) fn lua_add_primitive(
         }
     }
 
+    scene.retain_model(model_id);
     scene.nodes.insert(
         node_id,
         SceneNode {
@@ -639,6 +640,7 @@ pub(super) fn lua_add_mesh(
         scene.world.set_parent(world_node, parent_node.world_node);
     }
 
+    scene.retain_model(model_id);
     scene.nodes.insert(
         node_id,
         SceneNode {
