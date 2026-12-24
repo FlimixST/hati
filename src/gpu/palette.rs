@@ -9,6 +9,8 @@ const DEFAULT_SEED: [u8; 3] = [0x67, 0x50, 0xA4];
 pub enum PaletteError {
     #[error("invalid image dimensions")]
     InvalidImage,
+    #[error("io failed: {0}")]
+    Io(#[from] std::io::Error),
     #[error("image decode failed: {0}")]
     Decode(#[from] image::ImageError),
 }
@@ -42,7 +44,11 @@ pub fn extract_seed_from_file(base_dir: &str, raw_path: &str) -> Result<[u8; 3],
         Path::new(base_dir).join(path)
     };
 
-    let img = image::open(resolved)?.to_rgba8();
+    // Content-sniff format so extensionless files (e.g. MPRIS coverart cache) decode.
+    let img = image::ImageReader::open(resolved)?
+        .with_guessed_format()?
+        .decode()?
+        .to_rgba8();
     let (width, height) = img.dimensions();
     if width == 0 || height == 0 {
         return Err(PaletteError::InvalidImage);
