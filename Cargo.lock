@@ -1820,6 +1820,7 @@ dependencies = [
 [[package]]
 name = "mani"
 version = "0.2.0"
+source = "git+https://github.com/FlimixST/mani.git#693cd838d329941ea817b9dbd470129d220300b1"
 dependencies = [
  "ash",
  "bytemuck",
