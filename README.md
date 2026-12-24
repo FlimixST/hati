@@ -30,7 +30,7 @@ Rewriting both the engine ([`mani`](https://github.com/FlimixST/mani)) and `hati
 
 ### Where this is going
 
-The feature I am most excited to build next is native 3D on the desktop. `hati` already renders its 2D UI on top of [`mani`](https://github.com/FlimixST/mani) (`wgpu`) rather than a traditional widget toolkit. Because the 2D UI and the GPU compositor share the same pipeline, the next step is exposing a 3D scene API so you can put 3D models, characters, and animated scenes straight onto your desktop or behind your panels without bolting on a separate wallpaper engine.
+The feature I am most excited about is native 3D on the desktop. `hati` renders its 2D UI on top of [`mani`](https://github.com/FlimixST/mani) (`wgpu`) rather than a traditional widget toolkit, so 2D UI and 3D scenes share the same GPU pipeline. An initial `@hati/scene` API is now in place for 3D wallpapers, widgets (`ui.viewport`), and audio-reactive scenes (see `examples/visualizer_3d.luau`), though it is still experimental and work in progress.
 
 ## What works today
 
@@ -40,10 +40,11 @@ Even at this early stage, `hati` is already driving my daily desktop shell:
 - Workspace overview grid with live zero-copy Vulkan DMA-BUF window previews and app search/launcher
 - Media controls (MPRIS + cover art), OSD, on-screen keyboard, right sidebar
 - Wallpaper selector, background layer, screen corners, and dynamic color palettes
+- Experimental 3D scenes (`@hati/scene`: glTF/GLB, PMX/VMD + physics, primitives, `ui.viewport`, full-window backdrops) and PipeWire FFT audio monitor (`audio.monitor`)
 - Safe hot reload on `.luau` file changes
 
 What is still missing or rough:
-- **3D scenes and characters** on top of `mani` (the renderer is in place, the Luau scene API is not exposed yet)
+- **3D scenes (`@hati/scene`) are experimental and unfinished** - core rendering, models, and animations work, but not everything from `mani` is exposed yet (particles, custom shaders, runtime material edits, async model loading) and GPU/CPU optimization is still ongoing
 - **More compositor backends** under `@hati/wm` (right now `skoll` and generic `wayland` backends are included; the shared `@hati/wm` interface is kept generic so Hyprland, Niri, and Sway backends can be added incrementally)
 - **API stability and complete Luau types** (expect breaking changes as the SDK settles)
 
@@ -138,9 +139,10 @@ Native services:
 
 Luau SDK batteries:
 - `@hati/state` - reactive `signal`, `computed`, `effect`, `batch`, `lazy`
-- `@hati/ui` - windows, popups, Taffy Flexbox layout, springs, text input, window previews
+- `@hati/scene` - experimental 3D scenes on `mani` (glTF/PMX/VMD, primitives, camera, lights, post-processing)
+- `@hati/ui` - windows, popups, Taffy Flexbox layout, springs, text input, window previews, 3D viewports
 - `@hati/m3e` - optional pure-Luau Material 3 Expressive theme, shapes, and widgets
-- `@hati/audio` - PipeWire volume, mute, devices, and per-app mixer
+- `@hati/audio` - PipeWire volume, mute, devices, per-app mixer, and FFT `monitor` spectrum
 - `@hati/mpris` - media players, controls, and cover art cache
 - `@hati/battery`, `@hati/brightness`, `@hati/sysinfo` - `/sys` and `/proc` readers
 - `@hati/bluetooth`, `@hati/network`, `@hati/power` - BlueZ, NetworkManager, PowerProfiles/logind
