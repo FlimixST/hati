@@ -211,6 +211,7 @@ struct SceneInstance {
     fps_limit: Option<f32>,
     last_render_frame: u64,
     last_auto_step_s: f64,
+    next_auto_step_s: f64,
     revision: u64,
     backdrop_last_rev: u64,
     nodes: HashMap<u32, SceneNode>,
@@ -244,6 +245,7 @@ impl SceneInstance {
             fps_limit: None,
             last_render_frame: 0,
             last_auto_step_s: 0.0,
+            next_auto_step_s: 0.0,
             revision: 1,
             backdrop_last_rev: 0,
             nodes: HashMap::new(),
@@ -509,9 +511,7 @@ impl SceneManager {
             Some(fps) if fps > 0.0 => 1.0 / f64::from(fps),
             _ => MIN_BACKDROP_STEP_SECONDS,
         };
-        let due_for_step = rt_changed
-            || scene.last_auto_step_s == 0.0
-            || (now_s - scene.last_auto_step_s) >= min_step_s;
+        let due_for_step = rt_changed || step_due(scene.next_auto_step_s, now_s);
         if (scene.last_render_frame != frame_id && due_for_step) || rt_changed {
             let dt = if scene.last_auto_step_s > 0.0 {
                 (now_s - scene.last_auto_step_s).clamp(0.0, 0.1) as f32
@@ -519,6 +519,7 @@ impl SceneManager {
                 0.0
             };
             scene.last_auto_step_s = now_s;
+            advance_step_schedule(&mut scene.next_auto_step_s, now_s, min_step_s);
             if !scene.paused {
                 step_scene(scene, Some((dev, renderer)), dt);
             }
@@ -653,6 +654,18 @@ fn sync_scene_env(
 }
 
 
+
+fn step_due(next_step_s: f64, now_s: f64) -> bool {
+    next_step_s == 0.0 || now_s + 0.0005 >= next_step_s
+}
+
+fn advance_step_schedule(next_step_s: &mut f64, now_s: f64, min_step_s: f64) {
+    if *next_step_s == 0.0 || now_s - *next_step_s > min_step_s {
+        *next_step_s = now_s + min_step_s;
+    } else {
+        *next_step_s += min_step_s;
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -865,6 +878,24 @@ mod tests {
 
         let miss = world::ray_sphere_hit(Vec3::new(3.0, 0.0, 5.0), Vec3::NEG_Z, Vec3::ZERO, 1.0);
         assert!(miss.is_none());
+    }
+
+    #[test]
+    fn step_schedule_holds_60fps_on_100hz_and_144hz_vblanks() {
+        for refresh_hz in [100.0_f64, 144.0_f64, 165.0_f64] {
+            let mut next_s = 0.0_f64;
+            let mut steps = 0_u32;
+            let ticks = (refresh_hz * 2.0) as u32;
+            for i in 1..=ticks {
+                let now_s = f64::from(i) / refresh_hz;
+                if step_due(next_s, now_s) {
+                    advance_step_schedule(&mut next_s, now_s, 1.0 / 60.0);
+                    steps += 1;
+                }
+            }
+            let avg_fps = f64::from(steps) / 2.0;
+            assert!((avg_fps - 60.0).abs() <= 1.0, "refresh={refresh_hz} avg_fps={avg_fps}");
+        }
     }
 }
 

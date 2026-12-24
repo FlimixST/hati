@@ -237,6 +237,8 @@ local function update(dt: number)
 end
 
 local last_t = 0
+local next_t = 0
+local fps_last = 0
 local windows = {}
 local outputs = ui.outputs()
 local targets: { string? } = if #outputs == 0 then { nil } else outputs :: any
@@ -253,10 +255,19 @@ for _, name in ipairs(targets) do
         output = name,
         scene = s,
         on_frame = function(seconds, _)
+            if next_t > 0 and seconds + 0.0005 < next_t then return end
             local dt = if last_t > 0 then (seconds - last_t) else (1 / 60)
-            if dt < (1 / 60) then return end
             last_t = seconds
+            if next_t == 0 or seconds - next_t > (1 / 60) then
+                next_t = seconds + (1 / 60)
+            else
+                next_t += (1 / 60)
+            end
             update(math.min(dt, 0.05))
+            if seconds - fps_last >= 1.0 then
+                fps_last = seconds
+                print(string.format("fps: %.1f", s:fps()))
+            end
         end,
     }))
 end

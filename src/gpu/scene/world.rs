@@ -376,6 +376,7 @@ pub(super) fn lua_set_fps_limit(
         Some(Value::Boolean(false)) | Some(Value::Nil) => None,
         _ => arg_f32(&args, 1).filter(|&v| v > 0.0).map(|v| v.clamp(1.0, 240.0)),
     };
+    scene.next_auto_step_s = 0.0;
     ok_bool(true)
 }
 
