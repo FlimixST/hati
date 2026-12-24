@@ -28,6 +28,7 @@ local PREFIX = "org.mpris.MediaPlayer2."
 local PLAYER_PATH = "/org/mpris/MediaPlayer2"
 local PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 local PROPS_IFACE = "org.freedesktop.DBus.Properties"
+local MAX_CACHED_COVERS = 48
 
 local function clean_music_title(raw: string): string
     if raw == "" then
@@ -169,6 +170,39 @@ local function update_player_state(name: string, fn: (Player) -> ())
     end
 end
 
+local function art_cache_dir(): string
+    local runtime_dir = fs.env("XDG_RUNTIME_DIR")
+    if runtime_dir ~= nil and runtime_dir ~= "" then
+        return runtime_dir .. "/hati/coverart"
+    end
+    return "/tmp/hati-coverart"
+end
+
+local function prune_art_cache(cache_dir: string, keep_path: string)
+    local files = fs.list(cache_dir)
+    if type(files) ~= "table" or #files <= MAX_CACHED_COVERS then
+        return
+    end
+    local entries: { { path: string, mtime: number } } = {}
+    for _, name in ipairs(files) do
+        local full = cache_dir .. "/" .. name
+        if full ~= keep_path then
+            local st = fs.stat(full)
+            entries[#entries + 1] = {
+                path = full,
+                mtime = if st ~= nil then st.mtime else 0,
+            }
+        end
+    end
+    table.sort(entries, function(a, b)
+        return a.mtime < b.mtime
+    end)
+    local to_remove = #files - MAX_CACHED_COVERS
+    for i = 1, math.min(to_remove, #entries) do
+        fs.remove(entries[i].path)
+    end
+end
+
 local function resolve_art_path(url: string): string
     if url == "" then
         return ""
@@ -186,8 +220,7 @@ local function resolve_art_path(url: string): string
         return art_cache[url]
     end
     if url:sub(1, 7) == "http://" or url:sub(1, 8) == "https://" then
-        local home = fs.env("HOME") or "/tmp"
-        local cache_dir = home .. "/.cache/hati/coverart"
+        local cache_dir = art_cache_dir()
         ensure_dir(cache_dir)
         local target = cache_dir .. "/" .. hash_url(url)
         if fs.exists(target) then
@@ -208,6 +241,7 @@ local function resolve_art_path(url: string): string
                     and fs.write(target, res.body)
                 then
                     art_cache[url] = target
+                    prune_art_cache(cache_dir, target)
                     local list = players_sig:peek()
                     local next_list: { Player } = {}
                     local changed = false
