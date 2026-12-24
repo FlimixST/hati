@@ -3,6 +3,7 @@
 local native, req = ...
 local state = req("@hati/state")
 local skoll_wm = req("@hati/wm/skoll")
+local hyprland_wm = req("@hati/wm/hyprland")
 local wayland_wm = req("@hati/wm/wayland")
 
 export type Workspace = {
@@ -94,6 +95,9 @@ local initialized = false
 local function detect_backend(): (string, any?)
     if skoll_wm.available() then
         return "skoll", skoll_wm
+    end
+    if hyprland_wm.available() then
+        return "hyprland", hyprland_wm
     end
     if wayland_wm.available() then
         return "wayland", wayland_wm

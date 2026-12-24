@@ -26,6 +26,7 @@ pub const BUILTIN_MODULES: &[(&str, &str)] = &[
     ("battery", include_str!("../sdk/modules/battery.luau")),
     ("wm", include_str!("../sdk/modules/wm/init.luau")),
     ("wm/skoll", include_str!("../sdk/modules/wm/skoll.luau")),
+    ("wm/hyprland", include_str!("../sdk/modules/wm/hyprland.luau")),
     ("wm/wayland", include_str!("../sdk/modules/wm/wayland.luau")),
     ("notifications", include_str!("../sdk/modules/notifications.luau")),
     ("brightness", include_str!("../sdk/modules/brightness.luau")),

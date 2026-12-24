@@ -663,4 +663,195 @@ return function() return done_exec end
         assert!(done_exec);
         let _ = std::fs::remove_file(&sock_path);
     }
+
+    #[test]
+    fn hyprland_wm_backend_and_specific_api() {
+        let sig = format!("hati-test-{}", std::process::id());
+        let base_dir = match std::env::var("XDG_RUNTIME_DIR") {
+            Ok(xdg) if !xdg.is_empty() => format!("{xdg}/hypr/{sig}"),
+            _ => format!("/tmp/hypr/{sig}"),
+        };
+        std::fs::create_dir_all(&base_dir).expect("create hypr test dir");
+        let s1_path = format!("{base_dir}/.socket.sock");
+        let s2_path = format!("{base_dir}/.socket2.sock");
+
+        let prev_sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+        let prev_skoll = std::env::var("SKOLL_SOCKET").ok();
+        // SAFETY: isolated test env vars restored before returning.
+        unsafe {
+            std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", &sig);
+            std::env::remove_var("SKOLL_SOCKET");
+        }
+
+        let reactor = Rc::new(RefCell::new(
+            Reactor::new(ReactorOptions {
+                handle_signals: false,
+            })
+            .expect("reactor"),
+        ));
+        let host = Host::new(reactor.borrow().waker());
+        let mut rt = Runtime::new(Rc::clone(&reactor), &host, None, 120).expect("runtime");
+
+        let source = format!(
+            r#"
+local ipc = require("@hati/ipc")
+local time = require("@hati/time")
+
+local commands = {{}}
+local s2_clients = {{}}
+
+local responses = {{
+    ["j/monitors all"] = '[{{"id":0,"name":"DP-1","width":2560,"height":1440,"refreshRate":144.0,"x":0,"y":0,"activeWorkspace":{{"id":1,"name":"1"}},"specialWorkspace":{{"id":0,"name":""}},"reserved":[0,40,0,0],"scale":1.0,"transform":0,"focused":true,"disabled":false,"availableModes":["2560x1440@144.00Hz"]}}]',
+    ["j/workspaces"] = '[{{"id":1,"name":"1","type":"regular","monitor":"DP-1","monitorID":0,"windows":1}},{{"id":-99,"name":"special:magic","type":"special","monitor":"DP-1","monitorID":0,"windows":1}}]',
+    ["j/activeworkspace"] = '{{"id":1,"name":"1","type":"regular","monitor":"DP-1","monitorID":0,"windows":1}}',
+    ["j/clients"] = '[{{"address":"0x55a1","at":[10,50],"size":[1200,800],"workspace":{{"id":1,"name":"1"}},"floating":false,"monitor":0,"class":"kitty","title":"shell","pid":4242,"pinned":false,"fullscreen":0,"tags":["dev"],"focusHistoryID":0}}]',
+    ["j/activewindow"] = '{{"address":"0x55a1","workspace":{{"id":1,"name":"1"}},"floating":false,"class":"kitty","title":"shell","fullscreen":0,"tags":["dev"]}}',
+    ["j/devices"] = '{{"keyboards":[{{"name":"at-translated-set-2-keyboard","layout":"us,ru","variant":",","active_layout_index":0,"active_keymap":"English (US)","main":true}}]}}',
+    ["j/layers"] = '{{"DP-1":{{"levels":{{"2":[{{"address":"0x99","x":0,"y":0,"w":2560,"h":40,"alpha":1.0,"namespace":"hati-bar","pid":100}}]}}}}}}',
+    ["j/cursorpos"] = '{{"x":640,"y":360}}',
+    ["j/submap"] = '"default"',
+}}
+
+local function handle_single(cmd)
+    commands[#commands + 1] = cmd
+    return responses[cmd] or "ok"
+end
+
+local s1 = assert(ipc.listen("{s1_path}", function(conn)
+    conn:on_data(function(chunk)
+        if chunk:sub(1, 9) == "[[BATCH]]" then
+            local body = chunk:sub(10)
+            local out = {{}}
+            for part in body:gmatch("[^;]+") do
+                local trimmed = part:match("^%s*(.-)%s*$")
+                out[#out + 1] = handle_single(trimmed)
+            end
+            conn:write(table.concat(out, "\n\n\n"))
+        else
+            conn:write(handle_single(chunk))
+        end
+        conn:close()
+    end)
+end))
+
+local s2 = assert(ipc.listen("{s2_path}", function(conn)
+    s2_clients[#s2_clients + 1] = conn
+end))
+
+local wm = require("@hati/wm")
+local hypr = require("@hati/wm/hyprland")
+
+assert(wm.backend() == "hyprland", "expected hyprland backend, got " .. wm.backend())
+assert(hypr.available() == true)
+
+local got_bell = nil
+wm.on_bell(function(ev) got_bell = ev end)
+
+local got_raw = nil
+hypr.on_event("submap", function(data) got_raw = data end)
+
+local _ = wm.workspaces:get()
+
+local done = false
+local fail_err = nil
+local function run_checked(fn)
+    local ok, err = pcall(fn)
+    if not ok and not fail_err then
+        fail_err = tostring(err)
+    end
+end
+
+time.after(40, function()
+    run_checked(function()
+        local wss = wm.workspaces:get()
+        assert(#wss == 1, "special workspaces should be filtered from wm.workspaces")
+        assert(wss[1].id == 1 and wss[1].focused and wss[1].occupied and wss[1].output == "DP-1")
+
+        local wins = wm.windows:get()
+        assert(#wins == 1 and wins[1].id == "0x55a1" and wins[1].app_id == "kitty" and wins[1].tag == "dev" and wins[1].output == "DP-1")
+
+        local aw = wm.active_window:get()
+        assert(aw ~= nil and aw.id == "0x55a1" and aw.app_id == "kitty")
+
+        local outs = wm.outputs:get()
+        assert(#outs == 1 and outs[1].name == "DP-1" and outs[1].usable.height == 1400)
+
+        local kb = wm.keyboard:get()
+        assert(#kb.layouts == 2 and kb.layouts[1] == "us" and kb.layouts[2] == "ru" and kb.current == 0)
+
+        local layers = wm.layers:get()
+        assert(#layers == 1 and layers[1].namespace == "hati-bar" and layers[1].layer == "top")
+
+        local cur = wm.cursor:get()
+        assert(cur.x == 640 and cur.y == 360)
+
+        assert(hypr.submap:get() == "")
+        assert(#hypr.workspaces_raw:get() == 2)
+
+        responses["j/monitors all"] = '[{{"id":0,"name":"DP-1","width":2560,"height":1440,"refreshRate":144.0,"x":0,"y":0,"activeWorkspace":{{"id":1,"name":"1"}},"specialWorkspace":{{"id":-99,"name":"special:magic"}},"reserved":[0,40,0,0],"scale":1.0,"transform":0,"focused":true,"disabled":false,"availableModes":["2560x1440@144.00Hz"]}}]'
+        for _, c in ipairs(s2_clients) do
+            c:write("submap>>resize\nactivespecial>>special:magic,DP-1\nbell>>55a1\n")
+        end
+
+        wm.focus_workspace(2)
+        wm.focus_window("55a1")
+        wm.move_window("0x55a1", 3)
+        wm.next_layout()
+        wm.configure_output("DP-1", {{ mode = "2560x1440@144", position = "0x0", scale = 1.25 }})
+        hypr.toggle_special("magic")
+        hypr.config("general.border_size", 2)
+
+        time.after(40, function()
+            run_checked(function()
+                assert(hypr.submap:get() == "resize", "submap mismatch")
+                assert(got_raw == "resize", "raw event mismatch")
+                assert(hypr.special_workspaces:get()["DP-1"] == "special:magic", "special workspace mismatch")
+                assert(got_bell ~= nil and got_bell.app_id == "kitty" and got_bell.workspace == 1, "bell mismatch")
+
+                local seen = {{}}
+                for _, cmd in ipairs(commands) do seen[cmd] = true end
+                assert(seen["dispatch hl.dsp.focus({{ workspace = 2 }})"], "missing focus_workspace")
+                assert(seen['dispatch hl.dsp.focus({{ window = "address:0x55a1" }})'], "missing focus_window")
+                assert(seen['dispatch hl.dsp.window.move({{ workspace = 3, follow = false, window = "address:0x55a1" }})'], "missing move_window")
+                assert(seen["switchxkblayout at-translated-set-2-keyboard next"], "missing next_layout")
+                assert(seen['eval hl.monitor({{ output = "DP-1", mode = "2560x1440@144", position = "0x0", scale = 1.25 }})'], "missing configure_output")
+                assert(seen['dispatch hl.dsp.workspace.toggle_special("magic")'], "missing toggle_special")
+                assert(seen["eval hl.config({{ general = {{ border_size = 2 }} }})"], "missing config")
+
+                s1:close()
+                s2:close()
+                done = true
+            end)
+        end)
+    end)
+end)
+
+return function() return done, fail_err end
+"#
+        );
+
+        let val = rt
+            .load_and_run_buffer(&source, "=hyprland wm test")
+            .expect("hyprland wm script");
+        let getter: Function = match val {
+            Value::Function(f) => f,
+            _ => panic!("expected getter function"),
+        };
+
+        run_reactor_for(&reactor, &mut rt, Duration::from_millis(200));
+        let (done, fail_err): (bool, Option<String>) = getter.call(()).expect("read done");
+
+        // SAFETY: restore original env vars after test.
+        unsafe {
+            match prev_sig {
+                Some(v) => std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", v),
+                None => std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE"),
+            }
+            if let Some(v) = prev_skoll {
+                std::env::set_var("SKOLL_SOCKET", v);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base_dir);
+        assert!(done, "hyprland wm assertions failed: {:?}", fail_err);
+    }
 }
