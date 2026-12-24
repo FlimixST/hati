@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use glam::Vec3;
 use mani::anim::{BlendOptions, GltfRig, MorphState, Skeleton, VmdBoneClip, VmdMorphClip};
 use mani::audio::{AudioClock, AudioEngine, EngineConfig};
-use mani::core::asset::{AssetData, Bounds, Material, ShadingModel, Submesh, Vertex};
+use mani::core::asset::{
+    AlphaMode, AssetData, Bounds, Material, ShadingModel, Submesh, TextureColorSpace, TextureData,
+    TextureSource, Vertex,
+};
 use mani::core::surface::AlphaMode as SurfaceAlphaMode;
 use mani::core::transform::Transform;
 use mani::formats::{gltf as mani_gltf, mmd as mani_mmd, pmx as rmmd_pmx, vmd as rmmd_vmd};
@@ -1382,12 +1385,20 @@ fn lua_add_primitive(
     };
     let opts = arg_table(&args, 2);
 
-    let msaa = {
+    let (msaa, texture_path) = {
         let mgr = mgr_rc.borrow();
         let Some(scene) = mgr.scenes.get(&scene_id) else {
             return vm::nil_err(lua, "invalid scene");
         };
-        scene.msaa_samples
+        let tex = opts
+            .and_then(|t| t.raw_get::<Value>("texture").ok())
+            .and_then(|v| match v {
+                Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+            .map(|raw| mgr.resolve_path(&raw).to_string_lossy().into_owned());
+        (scene.msaa_samples, tex)
     };
 
     let mut mat = Material {
@@ -1395,6 +1406,9 @@ fn lua_add_primitive(
         metallic: opts.and_then(|t| tbl_f32(t, "metallic")).unwrap_or(0.0).clamp(0.0, 1.0),
         ..Default::default()
     };
+    if texture_path.is_some() {
+        mat.albedo_texture = Some(0);
+    }
     if let Some(opts) = opts {
         if let Some(c) = tbl_rgb(opts, "color") {
             mat.base_color = [c[0], c[1], c[2], 1.0];
@@ -1406,12 +1420,15 @@ fn lua_add_primitive(
         if tbl_bool(opts, "unlit").unwrap_or(false) {
             mat.shading = ShadingModel::Unlit;
         }
+        if tbl_bool(opts, "transparent").unwrap_or(false) {
+            mat.alpha_mode = AlphaMode::Blend;
+        }
         if let Some(cs) = tbl_bool(opts, "cast_shadow") {
             mat.cast_shadow = cs;
         }
     }
 
-    let asset = match kind.as_str() {
+    let mut asset = match kind.as_str() {
         "box" => {
             let s = opts
                 .and_then(|t| tbl_scale(t, "size"))
@@ -1452,6 +1469,12 @@ fn lua_add_primitive(
         }
         _ => return vm::nil_err(lua, format!("unknown primitive: {kind}")),
     };
+    if let Some(path) = texture_path {
+        asset.textures.push(TextureSource {
+            data: TextureData::FilePath(path),
+            color_space: TextureColorSpace::Srgb,
+        });
+    }
 
     let bounds = asset.bounds;
     let model_id = {

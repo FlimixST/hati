@@ -84,11 +84,13 @@ export type PrimitiveOptions = NodeOptions & {
     size: (number | { number })?,
     radius: number?,
     color: Color?,
+    texture: string?,
     emissive: Color?,
     emissive_strength: number?,
     roughness: number?,
     metallic: number?,
     unlit: boolean?,
+    transparent: boolean?,
     cast_shadow: boolean?,
 }
 

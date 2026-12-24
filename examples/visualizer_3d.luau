@@ -2,6 +2,8 @@
 
 local ui = require("@hati/ui")
 local audio = require("@hati/audio")
+local fs = require("@hati/fs")
+local mpris = require("@hati/mpris")
 local scene = require("@hati/scene")
 
 local BANDS = 36
@@ -97,12 +99,40 @@ for i = 1, BANDS do
 end
 
 local t, yaw, pulse = 0, 0, 0
+local cover_node: scene.Node? = nil
+local current_art = ""
+
+local function sync_cover(player: mpris.Player?)
+    local art = if player and player.active and player.art_path ~= "" and fs.exists(player.art_path)
+        then player.art_path
+        else ""
+    if art == current_art then return end
+    current_art = art
+    if cover_node then
+        cover_node:remove()
+        cover_node = nil
+    end
+    if art ~= "" then
+        cover_node = s:box({
+            size = { 2.6, 2.6, 0.06 },
+            pos = { 0, 1.9, 0 },
+            texture = art,
+            unlit = true,
+            cast_shadow = false,
+        })
+    end
+end
+
+mpris.start()
+mpris.data:subscribe(sync_cover)
+sync_cover(mpris.data:peek())
 
 local function update(dt: number)
     t += dt
     local m = audio.monitor.read()
     yaw += dt * (9 + m.bass * 18)
     pulse = if m.beat then 1.0 else math.max(0, pulse - dt * 4.5)
+    local pitch = 10 + math.sin(t * 0.35) * 4 + m.mid * 4
 
     for i = 1, BANDS do
         local b = bars[i]
@@ -119,6 +149,14 @@ local function update(dt: number)
         o.node:scale(1, oh, 1):pos(o.x, oh * 0.5, o.z)
     end
 
+    if cover_node then
+        local cs = 1.0 + m.bass * 0.08 + pulse * 0.06
+        cover_node
+            :pos(0, 1.9 + math.sin(t * 1.4) * 0.08 + m.bass * 0.12, 0)
+            :rot(-pitch, yaw, 0)
+            :scale(cs)
+    end
+
     local la = t * 0.45
     bass_light:intensity(2.0 + m.bass * 5.0 + pulse * 2.5)
     rim_a:pos(math.cos(la) * 7.5, 2.4 + m.treble * 1.6, math.sin(la) * 7.5):intensity(1.8 + m.treble * 2.4)
@@ -129,7 +167,7 @@ local function update(dt: number)
         orbit = {
             target = { 0, 1.35 + m.bass * 0.25, 0 },
             yaw = yaw,
-            pitch = 10 + math.sin(t * 0.35) * 4 + m.mid * 4,
+            pitch = pitch,
             distance = 11.2 - m.bass * 1.2 - pulse * 0.3,
         },
     })
