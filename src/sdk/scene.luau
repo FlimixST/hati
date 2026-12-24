@@ -33,9 +33,20 @@ function Node:set(opts: { [string]: any })
         return self
     end
     local mapped = opts
-    if type(opts.parent) == "table" and opts.parent._id ~= nil then
+    local needs_copy = (type(opts.parent) == "table" and opts.parent._id ~= nil)
+        or opts.color ~= nil
+        or opts.emissive ~= nil
+    if needs_copy then
         mapped = copy_table(opts)
-        mapped.parent = opts.parent._id
+        if type(opts.parent) == "table" and opts.parent._id ~= nil then
+            mapped.parent = opts.parent._id
+        end
+        if opts.color ~= nil then
+            mapped.color = parse_rgb(opts.color)
+        end
+        if opts.emissive ~= nil then
+            mapped.emissive = parse_rgb(opts.emissive)
+        end
     end
     native.node_set(self._scene._id, self._id, mapped)
     return self

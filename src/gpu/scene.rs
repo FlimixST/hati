@@ -139,6 +139,7 @@ struct SceneNode {
     bounds: Bounds,
     euler_deg: [f32; 3],
     anim: NodeAnim,
+    material: Option<Material>,
 }
 
 struct ViewportTarget {
@@ -1364,6 +1365,7 @@ fn lua_add_model(
             bounds,
             euler_deg,
             anim,
+            material: None,
         },
     );
     scene.bump();
@@ -1477,6 +1479,7 @@ fn lua_add_primitive(
     }
 
     let bounds = asset.bounds;
+    let saved_mat = asset.materials.first().cloned();
     let model_id = {
         let mgr = mgr_rc.borrow();
         let mut comp = mgr.compositor.borrow_mut();
@@ -1537,6 +1540,7 @@ fn lua_add_primitive(
             bounds,
             euler_deg,
             anim: NodeAnim::None,
+            material: saved_mat,
         },
     );
     scene.bump();
@@ -1710,6 +1714,31 @@ fn lua_node_set(
         }
     }
 
+    let mut mat_update: Option<(ModelId, Material, u8)> = None;
+    if let Some(mat) = node.material.as_mut() {
+        let mut mat_changed = false;
+        if let Some(c) = tbl_rgb(opts, "color") {
+            mat.base_color = [c[0], c[1], c[2], 1.0];
+            mat_changed = true;
+        }
+        if let Some(e) = tbl_rgb(opts, "emissive") {
+            let strength = tbl_f32(opts, "emissive_strength").unwrap_or(1.0).max(0.0);
+            mat.emissive_color = [e[0] * strength, e[1] * strength, e[2] * strength];
+            mat_changed = true;
+        }
+        if let Some(r) = tbl_f32(opts, "roughness") {
+            mat.roughness = r.clamp(0.04, 1.0);
+            mat_changed = true;
+        }
+        if let Some(m) = tbl_f32(opts, "metallic") {
+            mat.metallic = m.clamp(0.0, 1.0);
+            mat_changed = true;
+        }
+        if mat_changed {
+            mat_update = Some((node.model_id, mat.clone(), scene.msaa_samples));
+        }
+    }
+
     if let Some(vis) = tbl_bool(opts, "visible") {
         scene.world.set_visible(world_node, vis);
     }
@@ -1720,6 +1749,18 @@ fn lua_node_set(
     }
 
     scene.bump();
+    drop(mgr);
+
+    if let Some((model_id, mat, msaa)) = mat_update {
+        let mgr = mgr_rc.borrow();
+        let mut comp = mgr.compositor.borrow_mut();
+        if let Ok(dev) = comp.ensure_device() {
+            let mut gpu = mgr.gpu.borrow_mut();
+            if let Ok(renderer) = gpu.ensure_renderer(dev, msaa) {
+                renderer.update_materials(dev, model_id, &[mat]);
+            }
+        }
+    }
     ok_bool(true)
 }
 

@@ -78,6 +78,11 @@ export type NodeOptions = {
     visible: boolean?,
     parent: (Node | boolean)?,
     physics: boolean?,
+    color: Color?,
+    emissive: Color?,
+    emissive_strength: number?,
+    roughness: number?,
+    metallic: number?,
 }
 
 export type PrimitiveOptions = NodeOptions & {

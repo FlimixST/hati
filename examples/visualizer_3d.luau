@@ -3,6 +3,7 @@
 local ui = require("@hati/ui")
 local audio = require("@hati/audio")
 local fs = require("@hati/fs")
+local m3e = require("@hati/m3e")
 local mpris = require("@hati/mpris")
 local scene = require("@hati/scene")
 
@@ -12,12 +13,32 @@ local OUTER_R = 5.4
 
 audio.monitor.start({ bands = BANDS, smoothing = 0.74, waveform = BANDS, source = "default" })
 
-local function grad(t: number): { number }
-    local r = math.floor(36 + t * 219)
-    local g = math.floor(220 - t * 150)
-    local b = math.floor(255 - t * 80)
-    return { r, g, b, 255 }
+type Rgb = { number }
+
+local function lerp_rgb(a: Rgb, b: Rgb, k: number): Rgb
+    return {
+        math.floor(a[1] + (b[1] - a[1]) * k + 0.5),
+        math.floor(a[2] + (b[2] - a[2]) * k + 0.5),
+        math.floor(a[3] + (b[3] - a[3]) * k + 0.5),
+        255,
+    }
 end
+
+local function palette_from_cover(art_path: string): (Rgb, Rgb, Rgb)
+    -- Light mode accents sit at max-chroma mid tones (25..55) so bloom does not wash them to white.
+    local c = m3e.theme({
+        wallpaper = if art_path ~= "" then art_path else nil,
+        seed = if art_path == "" then "#24dcff" else nil,
+        variant = "vibrant",
+        mode = "light",
+    }).colors
+    return c.primary, c.tertiary, c.secondary
+end
+
+local pal_from_a, pal_from_b, pal_from_c = palette_from_cover("")
+local pal_cur_a, pal_cur_b, pal_cur_c = pal_from_a, pal_from_b, pal_from_c
+local pal_dst_a, pal_dst_b, pal_dst_c = pal_from_a, pal_from_b, pal_from_c
+local pal_t = 1.0
 
 local s = scene.new({
     bg = "#000000",
@@ -44,9 +65,9 @@ s:plane({
     metallic = 0.05,
 })
 
-local bass_light = assert(s:light({ kind = "point", pos = { 0, 1.8, 0 }, color = "#ff3b9a", intensity = 2.5, range = 20 }))
-local rim_a = assert(s:light({ kind = "point", pos = { -7, 2.6, 5 }, color = "#2ee2ff", intensity = 2.2, range = 26 }))
-local rim_b = assert(s:light({ kind = "point", pos = { 7, 2.6, -5 }, color = "#a855f7", intensity = 2.0, range = 26 }))
+local bass_light = assert(s:light({ kind = "point", pos = { 0, 1.8, 0 }, color = pal_cur_b, intensity = 2.5, range = 20 }))
+local rim_a = assert(s:light({ kind = "point", pos = { -7, 2.6, 5 }, color = pal_cur_a, intensity = 2.2, range = 26 }))
+local rim_b = assert(s:light({ kind = "point", pos = { 7, 2.6, -5 }, color = pal_cur_c, intensity = 2.0, range = 26 }))
 
 local bars = {}
 local outer = {}
@@ -54,7 +75,7 @@ for i = 1, BANDS do
     local frac = (i - 1) / BANDS
     local angle = frac * math.pi * 2
     local mirror = 1.0 - math.abs(frac * 2.0 - 1.0)
-    local col = grad(mirror)
+    local col = lerp_rgb(pal_cur_a, pal_cur_b, mirror)
 
     local ix, iz = math.cos(angle) * INNER_R, math.sin(angle) * INNER_R
     local bar = assert(s:box({
@@ -82,6 +103,7 @@ for i = 1, BANDS do
         x = ix,
         z = iz,
         band = math.clamp(math.floor(mirror * (BANDS * 0.85)) + 1, 1, BANDS),
+        mirror = mirror,
         peak = 0.3,
     }
 
@@ -102,6 +124,19 @@ local t, yaw, pulse = 0, 0, 0
 local cover_node: scene.Node? = nil
 local current_art = ""
 
+local function apply_palette(a: Rgb, b: Rgb, c: Rgb)
+    for i = 1, BANDS do
+        local bar = bars[i]
+        local col = lerp_rgb(a, b, bar.mirror)
+        bar.node:set({ emissive = col, emissive_strength = 1.05 })
+        bar.cap:set({ color = col, emissive = col, emissive_strength = 1.75 })
+        outer[i].node:set({ color = col, emissive = col, emissive_strength = 1.1 })
+    end
+    bass_light:color(b)
+    rim_a:color(a)
+    rim_b:color(c)
+end
+
 local function sync_cover(player: mpris.Player?)
     local art = if player and player.active and player.art_path ~= "" and fs.exists(player.art_path)
         then player.art_path
@@ -121,6 +156,9 @@ local function sync_cover(player: mpris.Player?)
             cast_shadow = false,
         })
     end
+    pal_from_a, pal_from_b, pal_from_c = pal_cur_a, pal_cur_b, pal_cur_c
+    pal_dst_a, pal_dst_b, pal_dst_c = palette_from_cover(art)
+    pal_t = 0.0
 end
 
 mpris.start()
@@ -133,6 +171,15 @@ local function update(dt: number)
     yaw += dt * (9 + m.bass * 18)
     pulse = if m.beat then 1.0 else math.max(0, pulse - dt * 4.5)
     local pitch = 10 + math.sin(t * 0.35) * 4 + m.mid * 4
+
+    if pal_t < 1.0 then
+        pal_t = math.min(1.0, pal_t + dt * 1.8)
+        local k = pal_t * pal_t * (3 - 2 * pal_t)
+        pal_cur_a = lerp_rgb(pal_from_a, pal_dst_a, k)
+        pal_cur_b = lerp_rgb(pal_from_b, pal_dst_b, k)
+        pal_cur_c = lerp_rgb(pal_from_c, pal_dst_c, k)
+        apply_palette(pal_cur_a, pal_cur_b, pal_cur_c)
+    end
 
     for i = 1, BANDS do
         local b = bars[i]
