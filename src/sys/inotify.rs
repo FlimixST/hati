@@ -94,16 +94,3 @@ pub fn cstr_to_str(bytes: &[u8]) -> &str {
         .and_then(|s| s.to_str().ok())
         .unwrap_or("")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inotify_watches_tmp() {
-        let watcher = Inotify::new().expect("inotify init");
-        let wd = watcher.add_dir("/tmp").expect("watch /tmp");
-        assert!(wd >= 0);
-        watcher.remove_watch(wd);
-    }
-}

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustix::event::epoll::EventFlags;
 use thiserror::Error;
@@ -94,10 +94,8 @@ pub fn run(options: RunOptions) -> Result<(), AppError> {
     };
 
     app.flush_commands();
-    if options.hot_reload {
-        if let Err(err) = app.setup_hot_reload() {
-            log::warn!("script reload unavailable: {err}");
-        }
+    if options.hot_reload && let Err(err) = app.setup_hot_reload() {
+        log::warn!("script reload unavailable: {err}");
     }
 
     let run_result = app.event_loop();
@@ -587,7 +585,9 @@ impl App {
         }
     }
 
-    fn render_windows(&mut self) {
+    fn render_windows(&mut self) -> Option<f64> {
+        let mut next_paint: Option<f64> = None;
+        let now_s = self.start_time.elapsed().as_secs_f64();
         self.render_frame = self.render_frame.wrapping_add(1).max(1);
         let frame_id = self.render_frame;
         let pairs: Vec<(usize, usize)> = self
@@ -621,19 +621,18 @@ impl App {
                 continue;
             }
 
-            let (has_frame_cb, has_backdrop) = {
-                let wm = self.rt.windows.borrow();
-                (wm.has_frame_callback(ui_idx), wm.has_backdrop(ui_idx))
-            };
-            if has_frame_cb {
-                let seconds = self.start_time.elapsed().as_secs_f64();
-                WindowManager::on_frame(&self.rt.windows, &self.rt.lua, ui_idx, seconds);
-            }
-
-            let animated = has_frame_cb || has_backdrop;
-            let should_paint = self.rt.windows.borrow().needs_paint(ui_idx) || animated;
-            if !should_paint || lw <= 0 || lh <= 0 {
+            if lw <= 0 || lh <= 0 {
                 continue;
+            }
+            let Some(deadline) = self.rt.windows.borrow().paint_deadline(ui_idx) else {
+                continue;
+            };
+            if deadline > now_s + 0.0005 {
+                next_paint = Some(next_paint.map_or(deadline, |next| next.min(deadline)));
+                continue;
+            }
+            if self.rt.windows.borrow().has_frame_callback(ui_idx) {
+                WindowManager::on_frame(&self.rt.windows, &self.rt.lua, ui_idx, now_s);
             }
 
             let pw = ((lw as f64) * scale).round().max(1.0) as u32;
@@ -644,7 +643,6 @@ impl App {
                 conn.request_window_frame(plat_id);
             }
 
-            let now_s = self.start_time.elapsed().as_secs_f64();
             // SAFETY: Wayland display and wl_surface remain valid while in window_map.
             let res = unsafe {
                 self.rt
@@ -664,9 +662,10 @@ impl App {
                 }
             }
         }
+        next_paint
     }
 
-    fn update(&mut self) -> Result<(), AppError> {
+    fn update(&mut self) -> Result<Option<f64>, AppError> {
         let outputs_dirty = self.conn.borrow_mut().take_outputs_dirty();
         let scale_dirty = self.conn.borrow_mut().take_scale_dirty();
         if outputs_dirty || scale_dirty {
@@ -696,12 +695,12 @@ impl App {
         self.rt.pump();
         self.dispatch_wayland_events();
         self.flush_commands();
-        self.render_windows();
+        let next_paint = self.render_windows();
         self.conn.borrow_mut().pump_capture_streaming();
 
         let mut reactor = self.reactor.borrow_mut();
         self.conn.borrow_mut().prepare_wait(&mut reactor)?;
-        Ok(())
+        Ok(next_paint)
     }
 
     fn event_loop(&mut self) -> Result<(), AppError> {
@@ -709,12 +708,16 @@ impl App {
         let mut events = Vec::with_capacity(64);
 
         while self.reactor.borrow().is_running() {
-            self.update()?;
+            let next_paint = self.update()?;
             if !self.reactor.borrow().is_running() {
                 break;
             }
 
-            self.reactor.borrow_mut().poll(None, &mut events)?;
+            // No Wayland callback is pending for a frame deferred by fps_limit.
+            let timeout = next_paint.map(|deadline| {
+                Duration::from_secs_f64((deadline - self.start_time.elapsed().as_secs_f64()).max(0.0))
+            });
+            self.reactor.borrow_mut().poll(timeout, &mut events)?;
 
             let wl_token = self.conn.borrow().fd_token();
             let inotify_token = self.inotify_token;

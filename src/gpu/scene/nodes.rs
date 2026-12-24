@@ -1,12 +1,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use glam::Vec3;
-use mani::anim::{MorphState, Skeleton};
 use mani::core::asset::{Bounds, Material};
 use mani::core::transform::Transform;
-use mani::formats::{gltf as mani_gltf, mmd as mani_mmd, pmx as rmmd_pmx};
-use mani::physics::{MmdPhysicsOptions, MmdPhysicsWorld};
 use mani::scene::world::{ModelId, NodeId};
 use mlua::{Lua, MultiValue, Result as LuaResult, Value};
 
@@ -40,228 +38,58 @@ impl NodeMaterial {
     }
 }
 
+pub(super) struct NodeTransform {
+    transform: Transform,
+    euler_deg: [f32; 3],
+    visible: Option<bool>,
+    parent: Option<u32>,
+}
+
+impl NodeTransform {
+    pub(super) fn from_opts(opts: Option<&mlua::Table>) -> Self {
+        let mut transform = Transform::IDENTITY;
+        let euler_deg = opts.and_then(|t| tbl_vec3(t, "rot")).unwrap_or_default();
+        if let Some(opts) = opts {
+            if let Some(p) = tbl_vec3(opts, "pos") {
+                transform.position = Vec3::from_array(p);
+            }
+            let [x, y, z] = euler_deg.map(f32::to_radians);
+            transform.set_euler(x, y, z);
+            transform.scale = tbl_scale(opts, "scale").unwrap_or(Vec3::ONE);
+        }
+        Self {
+            transform,
+            euler_deg,
+            visible: opts.and_then(|t| tbl_bool(t, "visible")),
+            parent: opts.and_then(|t| t.raw_get::<u32>("parent").ok()),
+        }
+    }
+
+    pub(super) fn spawn(
+        self,
+        scene: &mut super::SceneInstance,
+        model_id: ModelId,
+    ) -> (NodeId, [f32; 3]) {
+        let id = scene.world.spawn(model_id, self.transform);
+        if let Some(visible) = self.visible {
+            scene.world.set_visible(id, visible);
+        }
+        if let Some(parent) = self.parent.and_then(|id| scene.nodes.get(&id)) {
+            scene.world.set_parent(id, parent.world_node);
+        }
+        (id, self.euler_deg)
+    }
+}
+
 pub(super) struct SceneNode {
     pub(super) world_node: NodeId,
     pub(super) model_id: ModelId,
-    pub(super) owns_model: bool,
+    pub(super) cached: Option<Arc<CachedStaticModel>>,
     pub(super) bounds: Bounds,
     pub(super) euler_deg: [f32; 3],
     pub(super) anim: NodeAnim,
     pub(super) materials: Vec<NodeMaterial>,
 }
-
-pub(super) fn lua_add_model(
-    mgr_rc: &Rc<RefCell<SceneManager>>,
-    lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let Some(scene_id) = arg_u32(&args, 0) else {
-        return vm::nil_err(lua, "invalid scene");
-    };
-    let Some(raw_path) = arg_str(&args, 1) else {
-        return vm::nil_err(lua, "expected model path");
-    };
-    let opts = arg_table(&args, 2);
-    let enable_physics = opts.and_then(|t| tbl_bool(t, "physics")).unwrap_or(false);
-
-    let (resolved, msaa) = {
-        let mgr = mgr_rc.borrow();
-        let Some(scene) = mgr.scenes.get(&scene_id) else {
-            return vm::nil_err(lua, "invalid scene");
-        };
-        (mgr.resolve_path(&raw_path), scene.msaa_samples)
-    };
-    let cache_key = resolved.to_string_lossy().into_owned();
-    let ext = resolved
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    let (model_id, owns_model, bounds, anim, materials) = {
-        let mgr = mgr_rc.borrow();
-        let mut comp = mgr.compositor.borrow_mut();
-        let dev = match comp.ensure_device() {
-            Ok(d) => d,
-            Err(err) => return vm::nil_err(lua, err.to_string()),
-        };
-        let mut gpu = mgr.gpu.borrow_mut();
-
-        if ext == "pmx" {
-            let bytes = match std::fs::read(&resolved) {
-                Ok(b) => b,
-                Err(err) => return vm::nil_err(lua, format!("failed to read {cache_key}: {err}")),
-            };
-            let pmx = match rmmd_pmx::parse(&bytes) {
-                Ok(m) => m,
-                Err(err) => return vm::nil_err(lua, format!("pmx parse failed: {err}")),
-            };
-            let res_dir = resolved
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let asset = mani_mmd::from_pmx(&pmx, &res_dir);
-            let base_materials = asset.materials.clone();
-            let node_materials: Vec<NodeMaterial> = asset
-                .materials
-                .iter()
-                .cloned()
-                .map(NodeMaterial::from_material)
-                .collect();
-            let renderer = match gpu.ensure_renderer(dev, msaa) {
-                Ok(r) => r,
-                Err(err) => return vm::nil_err(lua, err),
-            };
-            let model_id = renderer.upload_model(dev, &asset);
-            let bounds = renderer
-                .models
-                .get(model_id)
-                .map(|m| m.bounds)
-                .unwrap_or(Bounds {
-                    min: [-0.5, 0.0, -0.5],
-                    max: [0.5, 1.7, 0.5],
-                });
-            let mut skeleton = Skeleton::from_pmx(&pmx);
-            let morphs = MorphState::from_pmx(&pmx);
-            skeleton.update_before_physics();
-            skeleton.update_after_physics();
-            let physics = if enable_physics {
-                Some(MmdPhysicsWorld::from_pmx(&pmx, MmdPhysicsOptions::default()))
-            } else {
-                None
-            };
-            renderer.update_bones(dev, model_id, &skeleton.skin_matrices);
-            (
-                model_id,
-                true,
-                bounds,
-                NodeAnim::mmd(skeleton, morphs, base_materials, physics),
-                node_materials,
-            )
-        } else if ext == "glb" || ext == "gltf" {
-            if let Some(cached) = gpu.static_models.get(&cache_key) {
-                let node_materials = cached
-                    .materials
-                    .iter()
-                    .cloned()
-                    .map(NodeMaterial::from_material)
-                    .collect();
-                (
-                    cached.model_id,
-                    false,
-                    cached.bounds,
-                    NodeAnim::None,
-                    node_materials,
-                )
-            } else {
-                let loaded = match mani_gltf::load_file(&resolved) {
-                    Ok(l) => l,
-                    Err(err) => return vm::nil_err(lua, err.to_string()),
-                };
-                let renderer = match gpu.ensure_renderer(dev, msaa) {
-                    Ok(r) => r,
-                    Err(err) => return vm::nil_err(lua, err),
-                };
-                let model_id = renderer.upload_model(dev, &loaded.asset);
-                let bounds = renderer
-                    .models
-                    .get(model_id)
-                    .map(|m| m.bounds)
-                    .unwrap_or(Bounds {
-                        min: [-0.5, -0.5, -0.5],
-                        max: [0.5, 0.5, 0.5],
-                    });
-                let node_materials: Vec<NodeMaterial> = loaded
-                    .asset
-                    .materials
-                    .iter()
-                    .cloned()
-                    .map(NodeMaterial::from_material)
-                    .collect();
-                if let Some(rig) = loaded.rig {
-                    (
-                        model_id,
-                        true,
-                        bounds,
-                        NodeAnim::gltf(rig),
-                        node_materials,
-                    )
-                } else {
-                    gpu.static_models.insert(
-                        cache_key,
-                        CachedStaticModel {
-                            model_id,
-                            bounds,
-                            materials: loaded.asset.materials,
-                        },
-                    );
-                    (model_id, false, bounds, NodeAnim::None, node_materials)
-                }
-            }
-        } else {
-            return vm::nil_err(lua, format!("unsupported model format: .{ext}"));
-        }
-    };
-
-    let mut mgr = mgr_rc.borrow_mut();
-    let node_id = mgr.next_node_id;
-    mgr.next_node_id = mgr.next_node_id.wrapping_add(1).max(1);
-
-    let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
-        if owns_model {
-            mgr.gpu.borrow_mut().unload_model(model_id);
-        }
-        return vm::nil_err(lua, "invalid scene");
-    };
-
-    let mut tf = Transform::IDENTITY;
-    let mut euler_deg = [0.0f32; 3];
-    if let Some(opts) = opts {
-        if let Some(p) = tbl_vec3(opts, "pos") {
-            tf.position = Vec3::from_array(p);
-        }
-        if let Some(r) = tbl_vec3(opts, "rot") {
-            euler_deg = r;
-            tf.set_euler(r[0].to_radians(), r[1].to_radians(), r[2].to_radians());
-        }
-        if let Some(s) = tbl_scale(opts, "scale") {
-            tf.scale = s;
-        }
-    }
-
-    let world_node = scene.world.spawn(model_id, tf);
-    if let Some(opts) = opts {
-        if let Some(vis) = tbl_bool(opts, "visible") {
-            scene.world.set_visible(world_node, vis);
-        }
-        if let Ok(Value::Integer(pid)) = opts.raw_get::<Value>("parent")
-            && let Some(parent_node) = scene.nodes.get(&(pid as u32))
-        {
-            scene.world.set_parent(world_node, parent_node.world_node);
-        }
-    }
-
-    if owns_model {
-        scene.retain_model(model_id);
-    }
-    scene.nodes.insert(
-        node_id,
-        SceneNode {
-            world_node,
-            model_id,
-            owns_model,
-            bounds,
-            euler_deg,
-            anim,
-            materials,
-        },
-    );
-    scene.bump();
-
-    Ok(MultiValue::from_vec(vec![Value::Integer(node_id as i32)]))
-}
-
 
 pub(super) fn lua_node_set(
     mgr_rc: &Rc<RefCell<SceneManager>>,
@@ -285,7 +113,9 @@ pub(super) fn lua_node_set(
     };
 
     let parent_world = match opts.raw_get::<Value>("parent") {
-        Ok(Value::Integer(pid)) if pid > 0 => scene.nodes.get(&(pid as u32)).map(|n| Some(n.world_node)),
+        Ok(Value::Integer(pid)) if pid > 0 => {
+            scene.nodes.get(&(pid as u32)).map(|n| Some(n.world_node))
+        }
         Ok(Value::Boolean(false)) | Ok(Value::Integer(0)) => Some(None),
         _ => None,
     };
@@ -357,19 +187,14 @@ pub(super) fn lua_node_set(
     if let Some((model_id, mats, blend_override, msaa)) = mat_update
         && model_id.is_valid()
     {
-        let mgr = mgr_rc.borrow();
-        let mut comp = mgr.compositor.borrow_mut();
-        if let Ok(dev) = comp.ensure_device() {
-            let mut gpu = mgr.gpu.borrow_mut();
-            if let Ok(renderer) = gpu.ensure_renderer(dev, msaa) {
-                renderer.update_materials(dev, model_id, &mats);
-                if let Some(blend) = blend_override {
-                    for i in 0..mats.len() {
-                        renderer.set_material_blend(model_id, i, blend);
-                    }
+        mgr_rc.borrow().with_renderer(msaa, |dev, renderer| {
+            renderer.update_materials(dev, model_id, &mats);
+            if let Some(blend) = blend_override {
+                for i in 0..mats.len() {
+                    renderer.set_material_blend(model_id, i, blend);
                 }
             }
-        }
+        })?;
     }
     ok_bool(true)
 }
@@ -447,11 +272,9 @@ pub(super) fn lua_node_scale(
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
     let args: Vec<Value> = args.into_iter().collect();
-    let (Some(scene_id), Some(node_id), Some(sx)) = (
-        arg_u32(&args, 0),
-        arg_u32(&args, 1),
-        arg_f32(&args, 2),
-    ) else {
+    let (Some(scene_id), Some(node_id), Some(sx)) =
+        (arg_u32(&args, 0), arg_u32(&args, 1), arg_f32(&args, 2))
+    else {
         return vm::nil_err(lua, "invalid arguments");
     };
     let sy = arg_f32(&args, 3).unwrap_or(sx);
@@ -479,11 +302,9 @@ pub(super) fn lua_node_visible(
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
     let args: Vec<Value> = args.into_iter().collect();
-    let (Some(scene_id), Some(node_id), Some(vis)) = (
-        arg_u32(&args, 0),
-        arg_u32(&args, 1),
-        arg_bool(&args, 2),
-    ) else {
+    let (Some(scene_id), Some(node_id), Some(vis)) =
+        (arg_u32(&args, 0), arg_u32(&args, 1), arg_bool(&args, 2))
+    else {
         return vm::nil_err(lua, "invalid arguments");
     };
     let mut mgr = mgr_rc.borrow_mut();
@@ -551,7 +372,11 @@ pub(super) fn lua_node_get_pos(
     let Some(p) = mgr
         .scenes
         .get(&scene_id)
-        .and_then(|s| s.nodes.get(&node_id).and_then(|n| s.world.get_node(n.world_node)))
+        .and_then(|s| {
+            s.nodes
+                .get(&node_id)
+                .and_then(|n| s.world.get_node(n.world_node))
+        })
         .map(|wn| wn.transform.position)
     else {
         return Ok(MultiValue::new());
@@ -601,7 +426,11 @@ pub(super) fn lua_node_get_scale(
     let Some(sc) = mgr
         .scenes
         .get(&scene_id)
-        .and_then(|s| s.nodes.get(&node_id).and_then(|n| s.world.get_node(n.world_node)))
+        .and_then(|s| {
+            s.nodes
+                .get(&node_id)
+                .and_then(|n| s.world.get_node(n.world_node))
+        })
         .map(|wn| wn.transform.scale)
     else {
         return Ok(MultiValue::new());
@@ -644,7 +473,6 @@ pub(super) fn lua_node_bounds(
     out.raw_set("max", max_t)?;
     Ok(MultiValue::from_vec(vec![Value::Table(out)]))
 }
-
 
 pub(super) fn lua_node_materials(
     mgr_rc: &Rc<RefCell<SceneManager>>,
@@ -689,10 +517,10 @@ pub(super) fn lua_node_material(
     };
 
     let mut mgr = mgr_rc.borrow_mut();
-    let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
+    let Some(scene) = mgr.scenes.get(&scene_id) else {
         return vm::nil_err(lua, "invalid scene");
     };
-    let Some(node) = scene.nodes.get_mut(&node_id) else {
+    let Some(node) = scene.nodes.get(&node_id) else {
         return vm::nil_err(lua, "invalid node");
     };
     if node.materials.is_empty() || !node.model_id.is_valid() {
@@ -708,6 +536,32 @@ pub(super) fn lua_node_material(
         0..node.materials.len()
     };
 
+    if scene
+        .owned_model_refs
+        .get(&node.model_id)
+        .is_some_and(|count| *count > 1)
+        && mat_idx_opt.is_none()
+        && opts.clone().pairs::<String, Value>().all(|pair| {
+            pair.is_ok_and(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "color" | "opacity" | "emissive" | "emissive_strength"
+                )
+            })
+        })
+    {
+        let world_node = node.world_node;
+        let scene = mgr.scenes.get_mut(&scene_id).unwrap();
+        if apply_instance_material_opts(&mut scene.world, world_node, opts) {
+            scene.bump();
+        }
+        return ok_bool(true);
+    }
+    if let Err(err) = mgr.make_model_private(scene_id, node_id) {
+        return vm::nil_err(lua, err);
+    }
+    let scene = mgr.scenes.get_mut(&scene_id).unwrap();
+    let node = scene.nodes.get_mut(&node_id).unwrap();
     let mut updates: Vec<(usize, Material, Option<bool>)> = Vec::new();
     for i in range {
         let (changed, blend) = apply_material_opts(&mut node.materials[i], opts);
@@ -726,23 +580,17 @@ pub(super) fn lua_node_material(
     drop(mgr);
 
     if !updates.is_empty() {
-        let mgr = mgr_rc.borrow();
-        let mut comp = mgr.compositor.borrow_mut();
-        if let Ok(dev) = comp.ensure_device() {
-            let mut gpu = mgr.gpu.borrow_mut();
-            if let Ok(renderer) = gpu.ensure_renderer(dev, msaa) {
-                for (i, mat, blend) in updates {
-                    renderer.update_material(dev, model_id, i, &mat);
-                    if let Some(b) = blend {
-                        renderer.set_material_blend(model_id, i, b);
-                    }
+        mgr_rc.borrow().with_renderer(msaa, |dev, renderer| {
+            for (i, mat, blend) in updates {
+                renderer.update_material(dev, model_id, i, &mat);
+                if let Some(b) = blend {
+                    renderer.set_material_blend(model_id, i, b);
                 }
             }
-        }
+        })?;
     }
     ok_bool(true)
 }
-
 
 pub(super) fn lua_node_remove(
     mgr_rc: &Rc<RefCell<SceneManager>>,
@@ -767,7 +615,7 @@ pub(super) fn lua_node_remove(
     scene.physics.remove_body(node_id);
     scene.world.despawn(node.world_node);
     scene.bump();
-    if node.owns_model && scene.release_model(node.model_id) {
+    if node.cached.is_none() && scene.release_model(node.model_id) {
         mgr.gpu.borrow_mut().unload_model(node.model_id);
     }
     ok_bool(true)
@@ -793,11 +641,8 @@ fn apply_instance_material_opts(
     let has_emissive = tbl_rgb(opts, "emissive");
     let has_strength = tbl_f32(opts, "emissive_strength");
     if has_emissive.is_some() || has_strength.is_some() {
-        let base_rgb = has_emissive.unwrap_or([
-            wn.emissive_add[0],
-            wn.emissive_add[1],
-            wn.emissive_add[2],
-        ]);
+        let base_rgb =
+            has_emissive.unwrap_or([wn.emissive_add[0], wn.emissive_add[1], wn.emissive_add[2]]);
         let strength = has_strength.unwrap_or(1.0).max(0.0);
         wn.emissive_add = [
             base_rgb[0] * strength,
@@ -844,41 +689,17 @@ fn spawn_instance_node(
     scene: &mut super::SceneInstance,
     node_id: u32,
     model_id: ModelId,
-    owns_model: bool,
+    cached: Option<Arc<CachedStaticModel>>,
     bounds: Bounds,
     materials: Vec<NodeMaterial>,
     opts: Option<&mlua::Table>,
 ) {
-    let mut tf = Transform::IDENTITY;
-    let mut euler_deg = [0.0f32; 3];
+    let (world_node, euler_deg) = NodeTransform::from_opts(opts).spawn(scene, model_id);
     if let Some(opts) = opts {
-        if let Some(p) = tbl_vec3(opts, "pos") {
-            tf.position = Vec3::from_array(p);
-        }
-        if let Some(r) = tbl_vec3(opts, "rot") {
-            euler_deg = r;
-            tf.set_euler(r[0].to_radians(), r[1].to_radians(), r[2].to_radians());
-        }
-        if let Some(s) = tbl_scale(opts, "scale") {
-            tf.scale = s;
-        }
-    }
-
-    let world_node = scene.world.spawn(model_id, tf);
-    if let Some(opts) = opts {
-        if let Some(vis) = tbl_bool(opts, "visible") {
-            scene.world.set_visible(world_node, vis);
-        }
-        if let Ok(Value::Integer(pid)) = opts.raw_get::<Value>("parent")
-            && pid > 0
-            && let Some(parent_node) = scene.nodes.get(&(pid as u32))
-        {
-            scene.world.set_parent(world_node, parent_node.world_node);
-        }
         apply_instance_material_opts(&mut scene.world, world_node, opts);
     }
 
-    if owns_model {
+    if cached.is_none() {
         scene.retain_model(model_id);
     }
     scene.nodes.insert(
@@ -886,7 +707,7 @@ fn spawn_instance_node(
         SceneNode {
             world_node,
             model_id,
-            owns_model,
+            cached,
             bounds,
             euler_deg,
             anim: NodeAnim::None,
@@ -919,10 +740,14 @@ pub(super) fn lua_node_clone(
     let Some(src) = scene.nodes.get(&source_id) else {
         return vm::nil_err(lua, "invalid node");
     };
-    let (model_id, owns_model, bounds, materials) =
-        (src.model_id, src.owns_model, src.bounds, src.materials.clone());
+    let (model_id, cached, bounds, materials) = (
+        src.model_id,
+        src.cached.clone(),
+        src.bounds,
+        src.materials.clone(),
+    );
 
-    spawn_instance_node(scene, node_id, model_id, owns_model, bounds, materials, opts);
+    spawn_instance_node(scene, node_id, model_id, cached, bounds, materials, opts);
     scene.bump();
     Ok(MultiValue::from_vec(vec![Value::Integer(node_id as i32)]))
 }
@@ -944,11 +769,18 @@ pub(super) fn lua_add_instances(
     };
 
     let mut mgr = mgr_rc.borrow_mut();
-    let Some((model_id, owns_model, bounds, materials)) = mgr
+    let Some((model_id, cached, bounds, materials)) = mgr
         .scenes
         .get(&scene_id)
         .and_then(|s| s.nodes.get(&source_id))
-        .map(|src| (src.model_id, src.owns_model, src.bounds, src.materials.clone()))
+        .map(|src| {
+            (
+                src.model_id,
+                src.cached.clone(),
+                src.bounds,
+                src.materials.clone(),
+            )
+        })
     else {
         return vm::nil_err(lua, "invalid scene or node");
     };
@@ -968,7 +800,7 @@ pub(super) fn lua_add_instances(
             scene,
             node_id,
             model_id,
-            owns_model,
+            cached.clone(),
             bounds,
             materials.clone(),
             item_opts,
@@ -982,4 +814,3 @@ pub(super) fn lua_add_instances(
     }
     Ok(MultiValue::from_vec(vec![Value::Table(out)]))
 }
-

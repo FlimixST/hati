@@ -593,114 +593,82 @@ mod tests {
     use super::*;
     use crate::runtime::{Reactor, ReactorOptions};
 
-    #[test]
-    fn layout_engine_computes_row_children_boxes() {
+    fn layout(lua: &Lua, source: &str, width: f32, height: f32) -> Table {
         let reactor = Reactor::new(ReactorOptions {
             handle_signals: false,
         })
-        .expect("reactor");
+        .unwrap();
         let mut assets = UiAssets::new(reactor.waker());
-        let mut engine = LayoutEngine::new();
-        let lua = Lua::new();
-
-        let root: Table = lua
-            .load(
-                r#"
-                return {
-                    kind = "box",
-                    style = { direction = "row", width = 200, height = 40, padding = 10, gap = 8 },
-                    children = {
-                        { kind = "box", style = { width = 50, height = 20 } },
-                        { kind = "box", style = { flex_grow = 1, height = 20 } },
-                    },
-                }
-                "#,
+        let root: Table = lua.load(source).eval().unwrap();
+        LayoutEngine::new()
+            .layout_tree(
+                &mut assets,
+                lua,
+                Value::Table(root.clone()),
+                Some(width),
+                Some(height),
             )
-            .eval()
-            .expect("eval");
-
-        let res = engine
-            .layout_tree(&mut assets, &lua, Value::Table(root.clone()), Some(200.0), Some(40.0))
-            .expect("layout");
-        assert_eq!(res.front(), Some(&Value::Boolean(true)));
-
-        let rbox: Table = root.get("_box").expect("root _box");
-        assert_eq!(rbox.get::<f64>("w").unwrap(), 200.0);
-        assert_eq!(rbox.get::<f64>("h").unwrap(), 40.0);
-
-        let children: Table = root.get("children").unwrap();
-        let c1: Table = children.get::<Table>(1).unwrap().get("_box").unwrap();
-        let c2: Table = children.get::<Table>(2).unwrap().get("_box").unwrap();
-        assert_eq!(c1.get::<f64>("x").unwrap(), 10.0);
-        assert_eq!(c1.get::<f64>("y").unwrap(), 10.0);
-        assert_eq!(c1.get::<f64>("w").unwrap(), 50.0);
-        assert_eq!(c2.get::<f64>("x").unwrap(), 68.0);
-        assert_eq!(c2.get::<f64>("w").unwrap(), 122.0);
+            .unwrap();
+        root.get("children").unwrap()
     }
 
     #[test]
-    fn flex_cards_with_flex_columns_split_row_evenly() {
-        let reactor = Reactor::new(ReactorOptions {
-            handle_signals: false,
-        })
-        .expect("reactor");
-        let mut assets = UiAssets::new(reactor.waker());
-        let mut engine = LayoutEngine::new();
+    fn row_padding_and_gap_reduce_remaining_width() {
         let lua = Lua::new();
+        let children = layout(
+            &lua,
+            r#"
+            return {
+                kind = "box",
+                style = { direction = "row", width = 200, height = 40, padding = 10, gap = 8 },
+                children = {
+                    { kind = "box", style = { width = 50, height = 20 } },
+                    { kind = "box", style = { flex_grow = 1, height = 20 } },
+                },
+            }
+        "#,
+            200.0,
+            40.0,
+        );
+        let first: Table = children.get::<Table>(1).unwrap().get("_box").unwrap();
+        let second: Table = children.get::<Table>(2).unwrap().get("_box").unwrap();
+        assert_eq!(first.get::<f64>("x").unwrap(), 10.0);
+        assert_eq!(first.get::<f64>("y").unwrap(), 10.0);
+        assert_eq!(second.get::<f64>("x").unwrap(), 68.0);
+        assert_eq!(second.get::<f64>("w").unwrap(), 122.0);
+    }
 
-        let root: Table = lua
-            .load(
-                r#"
+    #[test]
+    fn flex_cards_with_different_text_split_row_evenly() {
+        let lua = Lua::new();
+        let children = layout(
+            &lua,
+            r#"
+            local function card(value, label)
                 return {
                     kind = "box",
-                    style = { direction = "row", width = 340, height = 56, gap = 4 },
+                    style = { direction = "row", flex = 1, height = 56, padding_left = 8, padding_right = 10, gap = 10 },
                     children = {
-                        {
-                            kind = "box",
-                            style = { direction = "row", flex = 1, height = 56, padding_left = 8, padding_right = 10, gap = 10 },
-                            children = {
-                                { kind = "box", style = { width = 36, height = 36 } },
-                                {
-                                    kind = "box",
-                                    style = { flex = 1 },
-                                    children = {
-                                        { kind = "text", text = "0.0 mm", font_size = 13 },
-                                        { kind = "text", text = "Precipitation", font_size = 11 },
-                                    },
-                                },
-                            },
-                        },
-                        {
-                            kind = "box",
-                            style = { direction = "row", flex = 1, height = 56, padding_left = 8, padding_right = 10, gap = 10 },
-                            children = {
-                                { kind = "box", style = { width = 36, height = 36 } },
-                                {
-                                    kind = "box",
-                                    style = { flex = 1 },
-                                    children = {
-                                        { kind = "text", text = "95%", font_size = 13 },
-                                        { kind = "text", text = "Humidity", font_size = 11 },
-                                    },
-                                },
-                            },
-                        },
+                        { kind = "box", style = { width = 36, height = 36 } },
+                        { kind = "box", style = { flex = 1 }, children = {
+                            { kind = "text", text = value, font_size = 13 },
+                            { kind = "text", text = label, font_size = 11 },
+                        } },
                     },
                 }
-                "#,
-            )
-            .eval()
-            .expect("eval");
-
-        let res = engine
-            .layout_tree(&mut assets, &lua, Value::Table(root.clone()), Some(340.0), Some(56.0))
-            .expect("layout");
-        assert_eq!(res.front(), Some(&Value::Boolean(true)));
-
-        let children: Table = root.get("children").unwrap();
-        let c1: Table = children.get::<Table>(1).unwrap().get("_box").unwrap();
-        let c2: Table = children.get::<Table>(2).unwrap().get("_box").unwrap();
-        assert_eq!(c1.get::<f64>("w").unwrap(), 168.0);
-        assert_eq!(c2.get::<f64>("w").unwrap(), 168.0);
+            end
+            return {
+                kind = "box",
+                style = { direction = "row", width = 340, height = 56, gap = 4 },
+                children = { card("0.0 mm", "Precipitation"), card("95%", "Humidity") },
+            }
+        "#,
+            340.0,
+            56.0,
+        );
+        for i in 1..=2 {
+            let card: Table = children.get::<Table>(i).unwrap().get("_box").unwrap();
+            assert_eq!(card.get::<f64>("w").unwrap(), 168.0);
+        }
     }
 }

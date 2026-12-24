@@ -202,6 +202,7 @@ pub struct UiWindow {
     pub surface_target: Option<SurfaceTarget>,
     pub backdrop: Option<LayerHook>,
     pub backdrop_scene: Option<u32>,
+    presented_scene_frame: u64,
     pub on_press: Option<RegistryKey>,
     pub on_release: Option<RegistryKey>,
     pub on_move: Option<RegistryKey>,
@@ -234,6 +235,7 @@ impl UiWindow {
             surface_target: None,
             backdrop: None,
             backdrop_scene: None,
+            presented_scene_frame: 0,
             on_press: None,
             on_release: None,
             on_move: None,
@@ -509,16 +511,21 @@ impl WindowManager {
     }
 
     pub fn needs_paint(&self, index: usize) -> bool {
-        self.windows.get(index).is_some_and(|w| {
-            if !w.active {
-                return false;
+        self.paint_deadline(index).is_some()
+    }
+
+    pub(crate) fn paint_deadline(&self, index: usize) -> Option<f64> {
+        let w = self.windows.get(index).filter(|w| w.active)?;
+        if w.dirty || w.backdrop.is_some() {
+            return Some(0.0);
+        }
+        if let Some(id) = w.backdrop_scene {
+            let scenes = self.scenes.borrow();
+            if scenes.has_scene(id) {
+                return scenes.backdrop_deadline(id, w.presented_scene_frame, w.on_frame.is_some());
             }
-            if w.dirty || w.backdrop.is_some() {
-                return true;
-            }
-            w.backdrop_scene
-                .is_some_and(|id| self.scenes.borrow().backdrop_is_active(id))
-        })
+        }
+        w.on_frame.is_some().then_some(0.0)
     }
 
     /// Renders a window's draw list to its Wayland presentation surface.
@@ -570,23 +577,12 @@ impl WindowManager {
         let target = unsafe {
             comp.ensure_surface(&mut win.surface_target, display, surface, w, h)?
         };
-        if let Some(scene_id) = win.backdrop_scene {
-            let scenes_rc = Rc::clone(&self.scenes);
-            let mut hook = LayerHook {
-                encode: Box::new(move |dev, encoder, back_view, bw, bh, premul| {
-                    scenes_rc.borrow_mut().present_backdrop(
-                        scene_id,
-                        dev,
-                        encoder,
-                        back_view,
-                        [bw, bh],
-                        premul,
-                        now_s,
-                        frame_id,
-                    )
-                }),
-            };
-            comp.render_ui(target, ui_layer, Some(&mut hook))?;
+        if let Some(scene_id) = win.backdrop_scene.filter(|id| self.scenes.borrow().has_scene(*id)) {
+            let mut scenes = self.scenes.borrow_mut();
+            comp.render_ui_with(target, ui_layer, Some(&mut |dev, encoder, view, bw, bh, premul| {
+                scenes.present_backdrop(scene_id, dev, encoder, view, [bw, bh], premul, now_s, frame_id)
+            }))?;
+            win.presented_scene_frame = scenes.backdrop_frame(scene_id);
         } else {
             comp.render_ui(target, ui_layer, win.backdrop.as_mut())?;
         }
@@ -992,6 +988,12 @@ impl WindowManager {
     }
 
     pub fn on_frame(this: &Rc<RefCell<Self>>, lua: &Lua, index: usize, seconds: f64) {
+        // Windows sharing a capped scene observe the same timestamp for one step.
+        let seconds = {
+            let mgr = this.borrow();
+            mgr.windows.get(index).and_then(|w| w.backdrop_scene)
+                .map_or(seconds, |id| mgr.scenes.borrow().frame_time(id, seconds))
+        };
         let func = take_window_fn(this, lua, index, |w| w.on_frame.as_ref());
         if let Some(f) = func
             && let Err(err) = f.call::<()>(seconds)
@@ -1331,6 +1333,7 @@ fn lua_new_window(
         surface_target: None,
         backdrop: None,
         backdrop_scene: None,
+        presented_scene_frame: 0,
         on_press: read_hook(lua, &opts_tbl, "on_press")?,
         on_release: read_hook(lua, &opts_tbl, "on_release")?,
         on_move: read_hook(lua, &opts_tbl, "on_move")?,
@@ -1419,6 +1422,7 @@ fn lua_window_scene(
     };
     win.backdrop = None;
     win.backdrop_scene = scene_opt;
+    win.presented_scene_frame = 0;
     win.dirty = true;
     mgr.wake();
     ok_bool(true)
@@ -2187,38 +2191,19 @@ fn lua_ui_on_images_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{Reactor, ReactorOptions};
 
     #[test]
-    fn native_table_creates_window_and_dispatches_callbacks_without_reentrant_borrow_panic() {
-        let reactor = Reactor::new(ReactorOptions {
-            handle_signals: false,
-        })
-        .expect("reactor");
-        let assets = Rc::new(RefCell::new(UiAssets::new(reactor.waker())));
-        let compositor = Rc::new(RefCell::new(Compositor::new()));
-        let scene_gpu = Rc::new(RefCell::new(crate::gpu::SceneGpu::new()));
-        let scenes = Rc::new(RefCell::new(SceneManager::new(
-            Rc::clone(&compositor),
-            scene_gpu,
-            Rc::new(RefCell::new(".".to_string())),
-            reactor.waker(),
-        )));
-        let mgr = Rc::new(RefCell::new(WindowManager::new(
-            assets,
-            compositor,
-            scenes,
-            None,
-            120,
-        )));
-
-        let lua = Lua::new();
-        let native = WindowManager::create_native_table(Rc::clone(&mgr), &lua).expect("table");
+    fn press_callback_can_reenter_window_bindings() {
+        let rt = crate::runtime::test_runtime();
+        let mgr = &rt.windows;
+        let lua = &rt.lua;
+        let native = WindowManager::create_native_table(Rc::clone(mgr), lua).expect("table");
         lua.globals().set("native", native).expect("set");
 
-        let raw_id: i32 = lua
+        let (raw_id, result): (i32, Table) = lua
             .load(
                 r#"
+                local result = {}
                 local id, scale = native.window({ width = 320, height = 80 })
                 assert(id ~= nil and scale == 1)
                 native.window_on(id, "press", function(x, y, btn)
@@ -2226,24 +2211,25 @@ mod tests {
                     native.window_clear(id)
                     native.window_rect(id, x, y, 20, 20, 255, 0, 0, 255, 4)
                     native.window_paint(id)
-                    _G.clicked = btn
+                    result.clicked = btn
                 end)
-                return id
+                return id, result
                 "#,
             )
             .eval()
             .expect("eval");
 
+        assert!(WindowId::decode(0).is_none());
         let win_id = WindowId::decode(raw_id).expect("decode");
         WindowManager::on_press(
-            &mgr,
-            &lua,
+            mgr,
+            lua,
             win_id.index as usize,
             0x110,
             Position { x: 12.0, y: 8.0 },
         );
 
-        let clicked: String = lua.globals().get("clicked").expect("clicked");
+        let clicked: String = result.get("clicked").expect("clicked");
         assert_eq!(clicked, "left");
         assert!(mgr.borrow().needs_paint(win_id.index as usize));
     }

@@ -1,17 +1,17 @@
 use std::f32::consts::{PI, TAU};
 use std::io::Cursor;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::unbounded;
+use crossbeam_channel::{RecvTimeoutError, bounded};
 use pipewire as pw;
 use pipewire::spa;
 use pw::channel as pw_channel;
 use pw::context::ContextRc;
 use pw::main_loop::MainLoopRc;
 use pw::properties::properties;
-use pw::stream::{StreamBox, StreamFlags};
+use pw::stream::{StreamBox, StreamFlags, StreamState};
 use spa::param::ParamType;
 use spa::param::audio::{AudioFormat, AudioInfoRaw};
 use spa::param::format::{MediaSubtype, MediaType};
@@ -23,8 +23,6 @@ use spa::utils::{Direction, SpaTypes};
 const FFT_SIZE: usize = 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const BEAT_COOLDOWN: Duration = Duration::from_millis(120);
-
-static PW_MONITOR_INIT: Once = Once::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MonitorSource {
@@ -107,24 +105,25 @@ impl AudioMonitor {
         cfg.bands = cfg.bands.clamp(4, 128);
         cfg.smoothing = cfg.smoothing.clamp(0.0, 0.98);
         cfg.waveform_len = cfg.waveform_len.clamp(16, 256);
-        self.bands = cfg.bands;
-        self.waveform_len = cfg.waveform_len;
-
         let shared = Arc::new(Mutex::new(MonitorFrame::empty(cfg.bands, cfg.waveform_len)));
-        self.shared = Arc::clone(&shared);
+        let worker_frame = Arc::clone(&shared);
+        let (bands, waveform_len) = (cfg.bands, cfg.waveform_len);
 
         let (quit_tx, quit_rx) = pw_channel::channel::<()>();
-        let (ready_tx, ready_rx) = unbounded::<Result<(), String>>();
+        let (ready_tx, ready_rx) = bounded(1);
 
         let handle = thread::Builder::new()
             .name("hati-pw-mon".to_string())
             .spawn(move || {
-                run_monitor_thread(cfg, quit_rx, shared, ready_tx);
+                run_monitor_thread(cfg, quit_rx, worker_frame, ready_tx);
             })
             .map_err(|e| e.to_string())?;
 
         match ready_rx.recv_timeout(CONNECT_TIMEOUT) {
             Ok(Ok(())) => {
+                self.bands = bands;
+                self.waveform_len = waveform_len;
+                self.shared = shared;
                 self.quit_tx = Some(quit_tx);
                 self.thread = Some(handle);
                 Ok(())
@@ -133,10 +132,15 @@ impl AudioMonitor {
                 let _ = handle.join();
                 Err(err)
             }
-            Err(_) => {
+            Err(RecvTimeoutError::Timeout) => {
+                // Startup may still be blocked. The worker owns its own frame and
+                // will consume this quit request if it reaches the main loop.
                 let _ = quit_tx.send(());
-                let _ = handle.join();
                 Err("PipeWire monitor connect timeout".to_string())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                Err("PipeWire monitor exited during startup".to_string())
             }
         }
     }
@@ -211,12 +215,20 @@ impl Analyzer {
         }
     }
 
-    fn push_interleaved(&mut self, bytes: &[u8]) {
+    fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.ring_pos = 0;
+        self.smoothed.fill(0.0);
+        self.bass_avg = 0.05;
+        self.last_beat = Instant::now() - BEAT_COOLDOWN;
+        if let Ok(mut out) = self.shared.lock() {
+            *out = MonitorFrame::empty(self.cfg.bands, self.cfg.waveform_len);
+        }
+    }
+
+    fn push_interleaved(&mut self, bytes: &[u8]) -> Option<(f32, f32)> {
         let ch = self.channels.max(1) as usize;
         let frame_bytes = ch * 4;
-        if frame_bytes == 0 || bytes.len() < frame_bytes {
-            return;
-        }
         let mut sum_sq = 0.0f32;
         let mut peak = 0.0f32;
         let mut frames = 0usize;
@@ -244,10 +256,10 @@ impl Analyzer {
         }
 
         if frames == 0 {
-            return;
+            return None;
         }
         let rms = (sum_sq / (frames as f32)).sqrt().clamp(0.0, 1.0);
-        self.compute_spectrum(rms, peak.clamp(0.0, 1.0));
+        Some((rms, peak.clamp(0.0, 1.0)))
     }
 
     fn compute_spectrum(&mut self, rms: f32, peak: f32) {
@@ -298,33 +310,30 @@ impl Analyzer {
         let treble = band_range_avg(&self.smoothed, 0.65, 1.0);
 
         self.bass_avg = self.bass_avg * 0.96 + bass * 0.04;
+        // The UI may be reading a snapshot. Skip publication instead of waiting.
+        let Ok(mut out) = self.shared.try_lock() else {
+            return;
+        };
         let now = Instant::now();
-        let beat = bass > 0.28
+        out.beat = bass > 0.28
             && bass > self.bass_avg * 1.32
             && now.duration_since(self.last_beat) >= BEAT_COOLDOWN;
-        if beat {
+        if out.beat {
             self.last_beat = now;
         }
 
-        let wf_len = self.cfg.waveform_len;
-        let mut waveform = Vec::with_capacity(wf_len);
-        let step = FFT_SIZE / wf_len;
-        for i in 0..wf_len {
+        let step = FFT_SIZE / self.cfg.waveform_len;
+        for (i, sample) in out.waveform.iter_mut().enumerate() {
             let idx = (self.ring_pos + i * step) & (FFT_SIZE - 1);
-            waveform.push(self.ring[idx].clamp(-1.0, 1.0));
+            *sample = self.ring[idx].clamp(-1.0, 1.0);
         }
-
-        if let Ok(mut out) = self.shared.lock() {
-            out.active = true;
-            out.bands.clone_from(&self.smoothed);
-            out.waveform = waveform;
-            out.bass = bass;
-            out.mid = mid;
-            out.treble = treble;
-            out.rms = rms;
-            out.peak = peak;
-            out.beat = beat;
-        }
+        out.active = true;
+        out.bands.copy_from_slice(&self.smoothed);
+        out.bass = bass;
+        out.mid = mid;
+        out.treble = treble;
+        out.rms = rms;
+        out.peak = peak;
     }
 }
 
@@ -391,9 +400,7 @@ fn run_monitor_thread(
     shared: Arc<Mutex<MonitorFrame>>,
     ready_tx: crossbeam_channel::Sender<Result<(), String>>,
 ) {
-    PW_MONITOR_INIT.call_once(|| {
-        pw::init();
-    });
+    pw::init();
 
     let mainloop = match MainLoopRc::new(None) {
         Ok(m) => m,
@@ -445,6 +452,11 @@ fn run_monitor_thread(
     let analyzer = Analyzer::new(cfg, shared);
     let _listener = match stream
         .add_local_listener_with_user_data(analyzer)
+        .state_changed(|_, st, old, new| {
+            if old == StreamState::Streaming && new != StreamState::Streaming {
+                st.reset();
+            }
+        })
         .param_changed(|_, st, id, param| {
             let Some(param) = param else {
                 return;
@@ -472,17 +484,19 @@ fn run_monitor_thread(
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
-            let datas = buffer.datas_mut();
-            if datas.is_empty() {
+            let Some(data) = buffer.datas_mut().first_mut() else {
                 return;
-            }
-            let data = &mut datas[0];
+            };
             let size = data.chunk().size() as usize;
             let offset = data.chunk().offset() as usize;
-            if let Some(slice) = data.data()
-                && offset + size <= slice.len()
-            {
-                st.push_interleaved(&slice[offset..offset + size]);
+            let levels = data
+                .data()
+                .and_then(|bytes| bytes.get(offset..)?.get(..size))
+                .and_then(|bytes| st.push_interleaved(bytes));
+            // Return the PipeWire buffer before doing the FFT.
+            drop(buffer);
+            if let Some((rms, peak)) = levels {
+                st.compute_spectrum(rms, peak);
             }
         })
         .register()
@@ -516,7 +530,8 @@ fn run_monitor_thread(
     if let Err(err) = stream.connect(
         Direction::Input,
         None,
-        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS | StreamFlags::RT_PROCESS,
+        // Keep analysis on this dedicated main loop, outside the realtime graph.
+        StreamFlags::AUTOCONNECT | StreamFlags::MAP_BUFFERS,
         &mut params,
     ) {
         let _ = ready_tx.send(Err(err.to_string()));
@@ -537,6 +552,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn busy_reader_skips_a_snapshot_and_pause_clears_history() {
+        let monitor = AudioMonitor::new();
+        let mut an = Analyzer::new(MonitorConfig::default(), Arc::clone(&monitor.shared));
+        let reader = monitor.shared.lock().unwrap();
+        let bytes = 0.5f32.to_le_bytes().repeat(FFT_SIZE * 2);
+        let (rms, peak) = an.push_interleaved(&bytes).unwrap();
+        an.compute_spectrum(rms, peak);
+        assert!(!reader.active);
+        drop(reader);
+        an.compute_spectrum(rms, peak);
+        assert!(monitor.read().active);
+        an.reset();
+        assert!(!monitor.read().active);
+        assert!(an.ring.iter().all(|&s| s == 0.0));
+        assert!(an.smoothed.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
     fn fft_detects_440hz_sine_in_mid_bands() {
         let cfg = MonitorConfig {
             bands: 16,
@@ -554,7 +587,8 @@ mod tests {
             let s = (TAU * 440.0 * (i as f32) / 48_000.0).sin() * 0.8;
             bytes.extend_from_slice(&s.to_le_bytes());
         }
-        an.push_interleaved(&bytes);
+        let (rms, peak) = an.push_interleaved(&bytes).unwrap();
+        an.compute_spectrum(rms, peak);
 
         let frame = shared.lock().unwrap();
         assert!(frame.active);

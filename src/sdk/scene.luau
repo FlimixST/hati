@@ -73,6 +73,12 @@ end
 local Node = {}
 Node.__index = Node
 
+local function register_node(scene: any, id: number): any
+    local node = setmetatable({ _id = id, _scene = scene }, Node)
+    scene._nodes[id] = node
+    return node
+end
+
 function Node:set(opts: { [string]: any })
     if type(opts) ~= "table" then
         return self
@@ -132,9 +138,9 @@ end
 
 function Node:material(index_or_opts: any, opts: { [string]: any }?)
     if type(index_or_opts) == "table" then
-        native.node_material(self._scene._id, self._id, map_material_opts(index_or_opts))
+        assert(native.node_material(self._scene._id, self._id, map_material_opts(index_or_opts)))
     elseif type(index_or_opts) == "number" and type(opts) == "table" then
-        native.node_material(self._scene._id, self._id, index_or_opts, map_material_opts(opts))
+        assert(native.node_material(self._scene._id, self._id, index_or_opts, map_material_opts(opts)))
     end
     return self
 end
@@ -144,7 +150,7 @@ function Node:shader(sh: any?, mat_index: number?)
         then sh._id
         elseif type(sh) == "number" then sh
         else nil
-    native.node_shader(self._scene._id, self._id, sid, mat_index)
+    assert(native.node_shader(self._scene._id, self._id, sid, mat_index))
     return self
 end
 
@@ -195,12 +201,7 @@ function Node:clone(opts: { [string]: any }?): (any?, string?)
     if not node_id then
         return nil, err
     end
-    local node = setmetatable({
-        _id = node_id,
-        _scene = self._scene,
-    }, Node)
-    self._scene._nodes[node_id] = node
-    return node, nil
+    return register_node(self._scene, node_id), nil
 end
 
 function Node:body(opts: any)
@@ -462,7 +463,7 @@ function Scene:post(opts: { [string]: any })
     if type(opts.shader) == "table" and opts.shader._id ~= nil then
         out.shader = opts.shader._id
     end
-    native.set_post(self._id, out)
+    assert(native.set_post(self._id, out))
     return self
 end
 
@@ -486,12 +487,7 @@ function Scene:add(path: string, opts: { [string]: any }?): (any?, string?)
     if not node_id then
         return nil, err
     end
-    local node = setmetatable({
-        _id = node_id,
-        _scene = self,
-    }, Node)
-    self._nodes[node_id] = node
-    return node, nil
+    return register_node(self, node_id), nil
 end
 
 function Scene:add_async(path: string, opts_or_cb: any, cb: ((any?, string?) -> ())?): (boolean, string?)
@@ -511,12 +507,7 @@ function Scene:add_async(path: string, opts_or_cb: any, cb: ((any?, string?) -> 
     end
     local wrapped = function(node_id: number?, err: string?)
         if node_id ~= nil then
-            local node = setmetatable({
-                _id = node_id,
-                _scene = self,
-            }, Node)
-            self._nodes[node_id] = node
-            user_cb(node, nil)
+            user_cb(register_node(self, node_id), nil)
         else
             user_cb(nil, err)
         end
@@ -550,13 +541,7 @@ function Scene:instances(source: any, transforms: { { [string]: any } }): ({ any
     end
     local out = {}
     for i = 1, #ids do
-        local nid = ids[i]
-        local node = setmetatable({
-            _id = nid,
-            _scene = self,
-        }, Node)
-        self._nodes[nid] = node
-        out[i] = node
+        out[i] = register_node(self, ids[i])
     end
     return out, nil
 end
@@ -597,12 +582,7 @@ local function add_primitive(self: any, kind: string, opts: { [string]: any }?):
     if not node_id then
         return nil, err
     end
-    local node = setmetatable({
-        _id = node_id,
-        _scene = self,
-    }, Node)
-    self._nodes[node_id] = node
-    return node, nil
+    return register_node(self, node_id), nil
 end
 
 function Scene:box(opts: { [string]: any }?): (any?, string?)
@@ -627,12 +607,7 @@ function Scene:group(opts: { [string]: any }?): (any?, string?)
     if not node_id then
         return nil, err
     end
-    local node = setmetatable({
-        _id = node_id,
-        _scene = self,
-    }, Node)
-    self._nodes[node_id] = node
-    return node, nil
+    return register_node(self, node_id), nil
 end
 
 function Scene:mesh(opts: { [string]: any }): (any?, string?)
@@ -643,12 +618,7 @@ function Scene:mesh(opts: { [string]: any }): (any?, string?)
     if not node_id then
         return nil, err
     end
-    local node = setmetatable({
-        _id = node_id,
-        _scene = self,
-    }, Node)
-    self._nodes[node_id] = node
-    return node, nil
+    return register_node(self, node_id), nil
 end
 
 function Scene:shader(source_or_path: string, opts: { [string]: any }?): (any?, string?)

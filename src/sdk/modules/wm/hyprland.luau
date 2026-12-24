@@ -257,9 +257,21 @@ local workspaces_raw_sig = state.signal({} :: { any })
 local devices_raw_sig = state.signal(nil :: any)
 
 local ev_watchers: { [string]: { (string, string) -> () } } = {}
-local active_emit: any = nil
+type Emit = {
+    outputs: (({ any }) -> ())?,
+    workspaces: (({ any }) -> ())?,
+    windows: (({ any }) -> ())?,
+    active_window: ((any) -> ())?,
+    keyboard: ((any) -> ())?,
+    layers: (({ any }) -> ())?,
+    cursor: (({ x: number, y: number }) -> ())?,
+    bell: ((any) -> ())?,
+    snapshot: ((any) -> ())?,
+}
+local active_emit: Emit? = nil
 local ev_conn: any = nil
 local started = false
+local reconnect_timer: number? = nil
 local refresh_timer: number? = nil
 local pending_dirty: { [string]: boolean } = {}
 local urgent_addrs: { [string]: boolean } = {}
@@ -397,7 +409,7 @@ local function build_workspaces(): { any }
         end
     end
 
-    table.sort(out, function(a, b)
+    table.sort(out, function(a: { id: number, name: string }, b: { id: number, name: string })
         if a.id ~= b.id then return a.id < b.id end
         return a.name < b.name
     end)
@@ -477,7 +489,7 @@ local function build_keyboard(): any
     end
 
     local picked: any = nil
-    for _, k in ipairs(raw_devices.keyboards) do
+    for _, k in ipairs(raw_devices.keyboards :: { any }) do
         if k.main == true then
             picked = k
             break
@@ -511,7 +523,7 @@ local function build_layers(): { any }
             for level_key, list in pairs(mon_data.levels) do
                 if type(list) == "table" then
                     local layer_name = LAYER_NAMES[tostring(level_key)] or tostring(level_key)
-                    for _, item in ipairs(list) do
+                    for _, item in ipairs(list :: { any }) do
                         out[#out + 1] = {
                             address = norm_addr(item.address),
                             namespace = tostring(item.namespace or ""),
@@ -547,6 +559,38 @@ local function emit_snapshot()
     })
 end
 
+local ALL_FIELDS = {
+    monitors = true,
+    workspaces = true,
+    clients = true,
+    devices = true,
+    layers = true,
+    cursor = true,
+    submap = true,
+}
+
+local function emit_changes(changed: { [string]: boolean })
+    local emit = active_emit
+    if changed.monitors then
+        -- build_outputs also updates the Hyprland-specific monitor signals.
+        local outs = build_outputs()
+        if emit and emit.outputs then emit.outputs(outs) end
+    end
+    if not emit then return end
+    if changed.workspaces or changed.monitors or changed.clients then
+        if emit.workspaces then emit.workspaces(build_workspaces()) end
+    end
+    if changed.clients or changed.monitors then
+        local wins, active = build_windows()
+        if emit.windows then emit.windows(wins) end
+        if emit.active_window then emit.active_window(active) end
+    end
+    if changed.devices and emit.keyboard then emit.keyboard(build_keyboard()) end
+    if changed.layers and emit.layers then emit.layers(build_layers()) end
+    if changed.cursor and emit.cursor then emit.cursor(raw_cursor) end
+    emit_snapshot()
+end
+
 local function flush_refresh()
     refresh_timer = nil
     local dirty = pending_dirty
@@ -554,125 +598,69 @@ local function flush_refresh()
 
     local cmds: { string } = {}
     local slots: { string } = {}
-    local function add(slot: string, cmd: string)
+    local function add(slot: string, cmd: string?)
         slots[#slots + 1] = slot
-        cmds[#cmds + 1] = cmd
+        cmds[#cmds + 1] = "j/" .. (cmd or slot)
     end
 
-    if dirty.monitors then add("monitors", "j/monitors all") end
+    if dirty.monitors then add("monitors", "monitors all") end
     if dirty.workspaces then
-        add("workspaces", "j/workspaces")
-        add("activeworkspace", "j/activeworkspace")
+        add("workspaces")
+        add("activeworkspace")
     end
     if dirty.clients then
-        add("clients", "j/clients")
-        add("activewindow", "j/activewindow")
+        add("clients")
+        add("activewindow")
     end
-    if dirty.devices then add("devices", "j/devices") end
-    if dirty.layers then add("layers", "j/layers") end
-    if dirty.cursor then add("cursor", "j/cursorpos") end
-    if dirty.submap then add("submap", "j/submap") end
+    if dirty.devices then add("devices") end
+    if dirty.layers then add("layers") end
+    if dirty.cursor then add("cursor", "cursorpos") end
+    if dirty.submap then add("submap") end
 
     if #cmds == 0 then return end
 
+    local stream = ev_conn
     hyprland.batch(cmds, function(replies: { string }?, err: string?)
-        if err or not replies then return end
-
-        local changed_monitors = false
-        local changed_workspaces = false
-        local changed_clients = false
-        local changed_devices = false
-        local changed_layers = false
-        local changed_cursor = false
-
-        for i, slot in ipairs(slots) do
-            local body = replies[i]
-            if slot == "monitors" then
-                local v = decode_json_safe(body)
-                if type(v) == "table" then
-                    raw_monitors = v
-                    monitors_raw_sig:set(v)
-                    changed_monitors = true
-                end
-            elseif slot == "workspaces" then
-                local v = decode_json_safe(body)
-                if type(v) == "table" then
-                    raw_workspaces = v
-                    workspaces_raw_sig:set(v)
-                    changed_workspaces = true
-                end
-            elseif slot == "activeworkspace" then
-                local v = decode_json_safe(body)
-                if type(v) == "table" then
-                    raw_active_workspace = v
-                    changed_workspaces = true
-                end
-            elseif slot == "clients" then
-                local v = decode_json_safe(body)
-                if type(v) == "table" then
-                    raw_clients = v
-                    clients_raw_sig:set(v)
-                    changed_clients = true
-                end
-            elseif slot == "activewindow" then
-                local v = decode_json_safe(body)
-                if type(v) == "table" then
-                    raw_active_window = v
-                    changed_clients = true
-                end
-            elseif slot == "devices" then
-                local v = decode_json_safe(body)
-                if type(v) == "table" then
-                    raw_devices = v
-                    devices_raw_sig:set(v)
-                    changed_devices = true
-                end
-            elseif slot == "layers" then
-                local v = decode_json_safe(body)
-                if type(v) == "table" then
-                    raw_layers = v
-                    changed_layers = true
-                end
-            elseif slot == "cursor" then
-                local v = decode_json_safe(body)
-                if type(v) == "table" then
-                    raw_cursor = {
-                        x = tonumber(v.x) or 0,
-                        y = tonumber(v.y) or 0,
-                    }
-                    changed_cursor = true
-                end
-            elseif slot == "submap" then
-                local v = decode_json_safe(body)
-                if type(v) == "string" then
-                    submap_sig:set(if v == "default" then "" else v)
-                end
-            end
-        end
+        if not started or stream ~= ev_conn or err or not replies then return end
 
         state.batch(function()
-            if changed_monitors then
-                local outs = build_outputs()
-                if active_emit and active_emit.outputs then active_emit.outputs(outs) end
+            local changed: { [string]: boolean } = {}
+            for i, slot in ipairs(slots) do
+                local v = decode_json_safe(replies[i])
+                if slot == "submap" then
+                    if type(v) == "string" then
+                        submap_sig:set(if v == "default" then "" else v)
+                    end
+                    continue
+                end
+                if type(v) ~= "table" then continue end
+
+                if slot == "monitors" then
+                    raw_monitors = v
+                    monitors_raw_sig:set(v)
+                elseif slot == "workspaces" then
+                    raw_workspaces = v
+                    workspaces_raw_sig:set(v)
+                elseif slot == "activeworkspace" then
+                    raw_active_workspace = v
+                    changed.workspaces = true
+                elseif slot == "clients" then
+                    raw_clients = v
+                    clients_raw_sig:set(v)
+                elseif slot == "activewindow" then
+                    raw_active_window = v
+                    changed.clients = true
+                elseif slot == "devices" then
+                    raw_devices = v
+                    devices_raw_sig:set(v)
+                elseif slot == "layers" then
+                    raw_layers = v
+                elseif slot == "cursor" then
+                    raw_cursor = { x = tonumber(v.x) or 0, y = tonumber(v.y) or 0 }
+                end
+                changed[slot] = true
             end
-            if changed_workspaces or changed_monitors or changed_clients then
-                if active_emit and active_emit.workspaces then active_emit.workspaces(build_workspaces()) end
-            end
-            if changed_clients or changed_monitors then
-                local wins, active = build_windows()
-                if active_emit and active_emit.windows then active_emit.windows(wins) end
-                if active_emit and active_emit.active_window then active_emit.active_window(active) end
-            end
-            if changed_devices then
-                if active_emit and active_emit.keyboard then active_emit.keyboard(build_keyboard()) end
-            end
-            if changed_layers then
-                if active_emit and active_emit.layers then active_emit.layers(build_layers()) end
-            end
-            if changed_cursor then
-                if active_emit and active_emit.cursor then active_emit.cursor(raw_cursor) end
-            end
-            emit_snapshot()
+            emit_changes(changed)
         end)
     end)
 end
@@ -696,18 +684,6 @@ local function schedule_refresh(flags: { [string]: boolean }, immediate: boolean
     end
 end
 
-local function refresh_all(immediate: boolean?)
-    schedule_refresh({
-        monitors = true,
-        workspaces = true,
-        clients = true,
-        devices = true,
-        layers = true,
-        cursor = true,
-        submap = true,
-    }, immediate)
-end
-
 local function fire_watchers(name: string, data: string)
     local specific = ev_watchers[name]
     if specific then
@@ -728,23 +704,14 @@ local function handle_s2_event(name: string, data: string)
 
     if name == "submap" then
         submap_sig:set(if data == "default" then "" else data)
-    elseif name == "activespecial" then
-        local comma = data:find(",", 1, true)
-        if comma then
-            local ws_name = data:sub(1, comma - 1)
-            local mon_name = data:sub(comma + 1)
-            local next_map = table.clone(special_sig:peek())
-            next_map[mon_name] = if ws_name ~= "" then ws_name else nil
-            special_sig:set(next_map)
-        end
-        schedule_refresh({ monitors = true })
-    elseif name == "activespecialv2" then
-        local first = data:find(",", 1, true)
-        local second = if first then data:find(",", first + 1, true) else nil
-        if first and second then
-            local ws_name = data:sub(first + 1, second - 1)
-            local mon_name = data:sub(second + 1)
-            local next_map = table.clone(special_sig:peek())
+    elseif name == "activespecial" or name == "activespecialv2" then
+        -- v2 prefixes the workspace name with a numeric id.
+        local payload = if name == "activespecialv2" then data:match("^[^,]*,(.*)$") else data
+        local comma = payload and payload:find(",", 1, true)
+        if payload and comma then
+            local ws_name = payload:sub(1, comma - 1)
+            local mon_name = payload:sub(comma + 1)
+            local next_map = table.clone(special_sig:peek() :: { [string]: string })
             next_map[mon_name] = if ws_name ~= "" then ws_name else nil
             special_sig:set(next_map)
         end
@@ -762,11 +729,7 @@ local function handle_s2_event(name: string, data: string)
         or name == "renameworkspace"
     then
         schedule_refresh({ monitors = true, workspaces = true, clients = true })
-    elseif name == "activewindowv2" then
-        local addr = norm_addr(data)
-        if addr ~= "" then urgent_addrs[addr] = nil end
-        schedule_refresh({ clients = true, workspaces = true })
-    elseif name == "closewindow" then
+    elseif name == "activewindowv2" or name == "closewindow" then
         local addr = norm_addr(data)
         if addr ~= "" then urgent_addrs[addr] = nil end
         schedule_refresh({ clients = true, workspaces = true })
@@ -808,17 +771,22 @@ local function handle_s2_event(name: string, data: string)
     elseif name == "activelayout" then
         schedule_refresh({ devices = true })
     elseif name == "configreloaded" then
-        refresh_all(false)
+        schedule_refresh(ALL_FIELDS)
     end
 end
 
-local function ensure_started()
-    if started then return end
-    local _, s2 = socket_paths()
-    if not s2 then return end
-    started = true
+local function connect_events()
+    reconnect_timer = nil
+    if not started or ev_conn then return end
 
-    if fs.exists(s2) then
+    local function retry()
+        if started and not reconnect_timer then
+            reconnect_timer = time.after(250, connect_events)
+        end
+    end
+
+    local _, s2 = socket_paths()
+    if s2 and fs.exists(s2) then
         local buf = ""
         ev_conn = ipc.connect(s2, {
             data = function(chunk: string)
@@ -839,11 +807,24 @@ local function ensure_started()
             end,
             close = function()
                 ev_conn = nil
+                retry()
             end,
         })
     end
 
-    refresh_all(true)
+    if ev_conn then
+        -- Events may have been missed while the stream was down.
+        schedule_refresh(ALL_FIELDS, true)
+    else
+        retry()
+    end
+end
+
+local function ensure_started()
+    if started or not hyprland.available() then return end
+    started = true
+    connect_events()
+    if not ev_conn then schedule_refresh(ALL_FIELDS, true) end
 end
 
 hyprland.submap = state.lazy(submap_sig, ensure_started)
@@ -874,20 +855,10 @@ function hyprland.on_event(event: string, cb: (string, string) -> ()): () -> ()
     end
 end
 
-function hyprland.connect(emit: any): any
+function hyprland.connect(emit: Emit): any
     active_emit = emit
     if started then
-        state.batch(function()
-            if emit.outputs then emit.outputs(build_outputs()) end
-            if emit.workspaces then emit.workspaces(build_workspaces()) end
-            local wins, active = build_windows()
-            if emit.windows then emit.windows(wins) end
-            if emit.active_window then emit.active_window(active) end
-            if emit.keyboard then emit.keyboard(build_keyboard()) end
-            if emit.layers then emit.layers(build_layers()) end
-            if emit.cursor then emit.cursor(raw_cursor) end
-            emit_snapshot()
-        end)
+        state.batch(function() emit_changes(ALL_FIELDS) end)
     else
         ensure_started()
     end
@@ -967,9 +938,16 @@ function hyprland.connect(emit: any): any
             hyprland.dispatch(table.concat(parts, " "))
         end,
         refresh = function()
-            refresh_all(true)
+            schedule_refresh(ALL_FIELDS, true)
         end,
         close = function()
+            started = false
+            active_emit = nil
+            pending_dirty = {}
+            if reconnect_timer then
+                time.cancel(reconnect_timer)
+                reconnect_timer = nil
+            end
             if refresh_timer then
                 time.cancel(refresh_timer)
                 refresh_timer = nil
@@ -978,8 +956,6 @@ function hyprland.connect(emit: any): any
                 ev_conn:close()
                 ev_conn = nil
             end
-            started = false
-            active_emit = nil
         end,
     }
 end

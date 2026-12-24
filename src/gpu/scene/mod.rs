@@ -1,4 +1,5 @@
 mod anim;
+mod camera;
 mod geometry;
 mod loader;
 mod lua_args;
@@ -12,6 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mani::audio::{AudioClock, AudioEngine, EngineConfig};
@@ -25,14 +27,19 @@ use mlua::{Lua, MultiValue, Result as LuaResult, Table};
 use crate::gpu::{Compositor, CompositorError};
 use crate::runtime::Waker;
 
-use anim::{lua_node_clips, lua_node_morph, lua_node_morphs, lua_node_play, lua_node_stop, step_scene};
+use anim::{
+    lua_node_clips, lua_node_morph, lua_node_morphs, lua_node_play, lua_node_stop, step_scene,
+};
+use camera::{
+    OrbitState, VmdCameraTrack, lua_pick, lua_project, lua_set_camera, lua_set_camera_vmd,
+};
 use geometry::{lua_add_group, lua_add_mesh, lua_add_primitive};
-use loader::{AsyncLoader, lua_add_model_async, pump_async_loads};
+use loader::{AsyncLoader, lua_add_model, lua_add_model_async, pump_async_loads};
 use nodes::{
-    SceneNode, lua_add_instances, lua_add_model, lua_node_bounds, lua_node_clone,
-    lua_node_get_pos, lua_node_get_rot, lua_node_get_scale, lua_node_look_at, lua_node_material,
-    lua_node_materials, lua_node_pos, lua_node_remove, lua_node_rot, lua_node_scale, lua_node_set,
-    lua_node_tint, lua_node_visible,
+    SceneNode, lua_add_instances, lua_node_bounds, lua_node_clone, lua_node_get_pos,
+    lua_node_get_rot, lua_node_get_scale, lua_node_look_at, lua_node_material, lua_node_materials,
+    lua_node_pos, lua_node_remove, lua_node_rot, lua_node_scale, lua_node_set, lua_node_tint,
+    lua_node_visible,
 };
 use particles::{
     ParticleStore, lua_add_particles, lua_particles_burst, lua_particles_clear,
@@ -47,8 +54,7 @@ use shaders::{
     lua_unregister_shader,
 };
 use world::{
-    OrbitState, VmdCameraTrack, lua_add_light, lua_create, lua_destroy, lua_fps, lua_light_remove,
-    lua_light_set, lua_pick, lua_project, lua_set_bg, lua_set_camera, lua_set_camera_vmd,
+    lua_add_light, lua_create, lua_destroy, lua_fps, lua_light_remove, lua_light_set, lua_set_bg,
     lua_set_env, lua_set_fog, lua_set_fps_limit, lua_set_msaa, lua_set_music, lua_set_paused,
     lua_set_post, lua_set_shadows, lua_set_sky, lua_set_sun, lua_step,
 };
@@ -60,7 +66,28 @@ fn next_rt_generation() -> u64 {
     NEXT_RT_GEN.fetch_add(1, Ordering::Relaxed)
 }
 
+const MAX_STATIC_MODELS: usize = 16;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ModelKey {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+impl ModelKey {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = path.metadata().ok()?;
+        Some(Self {
+            path: path.to_owned(),
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        })
+    }
+}
+
 struct CachedStaticModel {
+    key: ModelKey,
     model_id: ModelId,
     bounds: Bounds,
     materials: Vec<Material>,
@@ -69,14 +96,14 @@ struct CachedStaticModel {
 /// Long-lived 3D GPU renderer and static model cache preserved across Luau hot reloads.
 pub struct SceneGpu {
     renderer: Option<Renderer>,
-    static_models: HashMap<String, CachedStaticModel>,
+    static_models: Vec<Arc<CachedStaticModel>>,
 }
 
 impl SceneGpu {
     pub fn new() -> Self {
         Self {
             renderer: None,
-            static_models: HashMap::new(),
+            static_models: Vec::new(),
         }
     }
 
@@ -85,13 +112,40 @@ impl SceneGpu {
         self.renderer = None;
     }
 
+    fn cached_model(&self, key: &ModelKey) -> Option<Arc<CachedStaticModel>> {
+        self.static_models
+            .iter()
+            .find(|model| model.key == *key)
+            .cloned()
+    }
+
+    // A node or queued callback pins its entry. If all slots are pinned the
+    // caller keeps ownership of the new model and releases it with the scene.
+    fn cache_model(&mut self, model: CachedStaticModel) -> Option<Arc<CachedStaticModel>> {
+        if self.static_models.len() >= MAX_STATIC_MODELS {
+            let idx = self
+                .static_models
+                .iter()
+                .position(|m| Arc::strong_count(m) == 1)?;
+            let old = self.static_models.remove(idx);
+            self.unload_model(old.model_id);
+        }
+        let model = Arc::new(model);
+        self.static_models.push(Arc::clone(&model));
+        Some(model)
+    }
+
     fn destroy_ibl(&mut self, id: u32) {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.destroy_ibl(id);
         }
     }
 
-    fn ensure_renderer(&mut self, device: &Device, msaa_samples: u8) -> Result<&mut Renderer, String> {
+    fn ensure_renderer(
+        &mut self,
+        device: &Device,
+        msaa_samples: u8,
+    ) -> Result<&mut Renderer, String> {
         if self.renderer.is_none() {
             let rt = RenderTarget::new(device, 1, 1, msaa_samples);
             let renderer = Renderer::new(device, &rt).map_err(|e| e.to_string())?;
@@ -154,7 +208,13 @@ impl ViewportTarget {
         }
     }
 
-    fn ensure_size(&mut self, device: &Device, width_px: u32, height_px: u32, msaa_samples: u8) -> bool {
+    fn ensure_size(
+        &mut self,
+        device: &Device,
+        width_px: u32,
+        height_px: u32,
+        msaa_samples: u8,
+    ) -> bool {
         let w = width_px.max(1);
         let h = height_px.max(1);
         if self.width_px == w && self.height_px == h && self.msaa_samples == msaa_samples {
@@ -174,7 +234,11 @@ impl ViewportTarget {
     }
 }
 
-fn create_output_texture(device: &Device, width_px: u32, height_px: u32) -> (wgpu::Texture, wgpu::TextureView) {
+fn create_output_texture(
+    device: &Device,
+    width_px: u32,
+    height_px: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("hati-scene-viewport"),
         size: wgpu::Extent3d {
@@ -282,11 +346,34 @@ impl SceneInstance {
     }
 
     fn is_shared_model(&self, node: &SceneNode) -> bool {
-        !node.owns_model || self.owned_model_refs.get(&node.model_id).copied().unwrap_or(0) > 1
+        node.cached.is_some()
+            || self
+                .owned_model_refs
+                .get(&node.model_id)
+                .copied()
+                .unwrap_or(0)
+                > 1
     }
 
     fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1).max(1);
+    }
+
+    fn needs_frame(&self) -> bool {
+        if self.last_render_frame == 0 || self.backdrop_last_rev != self.revision {
+            return true;
+        }
+        if self.paused {
+            return false;
+        }
+        self.camera_vmd.is_some()
+            || self.world.post.glitch > 0.0
+            || self.world.post.grain > 0.0
+            || self.world.post.custom_shader.is_some()
+            || !self.mesh_shaders.is_empty()
+            || self.physics.is_active()
+            || self.particles.is_active()
+            || self.nodes.values().any(|node| node.anim.is_active())
     }
 
     fn clear_color_is_opaque(&self) -> bool {
@@ -311,18 +398,24 @@ impl Drop for SceneManager {
     fn drop(&mut self) {
         let mut gpu = self.gpu.borrow_mut();
         for scene in self.scenes.values() {
-            for &model_id in scene.owned_model_refs.keys() {
-                gpu.unload_model(model_id);
-            }
-            for &shader_id in &scene.mesh_shaders {
-                gpu.unregister_custom_shader(shader_id);
-            }
-            for &shader_id in &scene.post_shaders {
-                gpu.unregister_post_shader(shader_id);
-            }
-            if let Some(ibl_id) = scene.ibl_id {
-                gpu.destroy_ibl(ibl_id);
-            }
+            scene.release_gpu(&mut gpu);
+        }
+    }
+}
+
+impl SceneInstance {
+    fn release_gpu(&self, gpu: &mut SceneGpu) {
+        for &id in self.owned_model_refs.keys() {
+            gpu.unload_model(id);
+        }
+        for &id in &self.mesh_shaders {
+            gpu.unregister_custom_shader(id);
+        }
+        for &id in &self.post_shaders {
+            gpu.unregister_post_shader(id);
+        }
+        if let Some(id) = self.ibl_id {
+            gpu.destroy_ibl(id);
         }
     }
 }
@@ -348,9 +441,62 @@ impl SceneManager {
     }
 
     pub fn pump(this: &Rc<RefCell<Self>>, lua: &Lua) {
-        if this.borrow().loader.has_pending() {
-            pump_async_loads(this, lua);
+        pump_async_loads(this, lua);
+    }
+
+    // Material buffers and shader slots belong to the GPU model. Transfer an
+    // exclusively used cache entry to the scene before editing those buffers.
+    fn make_model_private(&mut self, scene_id: u32, node_id: u32) -> Result<(), String> {
+        let scene = self.scenes.get_mut(&scene_id).ok_or("invalid scene")?;
+        let node = scene.nodes.get_mut(&node_id).ok_or("invalid node")?;
+        let id = node.model_id;
+        if let Some(model) = &node.cached {
+            let mut gpu = self.gpu.borrow_mut();
+            if Arc::strong_count(model) == 2 {
+                gpu.static_models.retain(|m| !Arc::ptr_eq(m, model));
+            } else {
+                // Re-upload only on first edit. Keep the shared original intact.
+                if ModelKey::read(&model.key.path).as_ref() != Some(&model.key) {
+                    return Err("model changed on disk, reload before editing".into());
+                }
+                let data =
+                    mani::formats::gltf::load_file(&model.key.path).map_err(|e| e.to_string())?;
+                let mut comp = self.compositor.borrow_mut();
+                let dev = comp.ensure_device().map_err(|e| e.to_string())?;
+                let renderer = gpu.ensure_renderer(dev, scene.msaa_samples)?;
+                let wn = scene
+                    .world
+                    .get_node_mut(node.world_node)
+                    .ok_or("invalid world node")?;
+                node.model_id = renderer.upload_model(dev, &data.asset);
+                wn.model = node.model_id;
+            }
+            node.cached = None;
+            let private_id = node.model_id;
+            scene.retain_model(private_id);
+        } else if scene
+            .owned_model_refs
+            .get(&id)
+            .is_some_and(|count| *count > 1)
+        {
+            return Err("shared model: use node:tint() or edit the material before cloning".into());
         }
+        Ok(())
+    }
+
+    fn with_renderer(
+        &self,
+        msaa: u8,
+        update: impl FnOnce(&Device, &mut Renderer),
+    ) -> LuaResult<()> {
+        let mut comp = self.compositor.borrow_mut();
+        let dev = comp.ensure_device().map_err(mlua::Error::external)?;
+        let mut gpu = self.gpu.borrow_mut();
+        let renderer = gpu
+            .ensure_renderer(dev, msaa)
+            .map_err(mlua::Error::runtime)?;
+        update(dev, renderer);
+        Ok(())
     }
 
     fn ensure_audio(&mut self) -> Result<&mut AudioEngine, String> {
@@ -374,13 +520,40 @@ impl SceneManager {
     }
 
     pub fn backdrop_is_active(&self, scene_id: u32) -> bool {
-        let Some(scene) = self.scenes.get(&scene_id) else {
-            return false;
-        };
-        if !scene.paused {
-            return true;
+        self.scenes
+            .get(&scene_id)
+            .is_some_and(SceneInstance::needs_frame)
+    }
+
+    pub(crate) fn backdrop_frame(&self, id: u32) -> u64 {
+        self.scenes.get(&id).map_or(0, |s| s.last_render_frame)
+    }
+
+    pub(crate) fn frame_time(&self, id: u32, now_s: f64) -> f64 {
+        match self.scenes.get(&id) {
+            Some(scene)
+                if scene.fps_limit.is_some() && !step_due(scene.next_auto_step_s, now_s) =>
+            {
+                scene.last_auto_step_s
+            }
+            _ => now_s,
         }
-        scene.backdrop_rt.is_none() || scene.backdrop_last_rev != scene.revision
+    }
+
+    pub(crate) fn backdrop_deadline(&self, id: u32, presented: u64, callback: bool) -> Option<f64> {
+        let scene = self.scenes.get(&id)?;
+        if presented != scene.last_render_frame {
+            // Another output already rendered the next frame of this scene.
+            return Some(0.0);
+        }
+        if !callback && !scene.needs_frame() {
+            return None;
+        }
+        Some(if scene.fps_limit.is_some() {
+            scene.next_auto_step_s
+        } else {
+            0.0
+        })
     }
 
     /// Renders a scene into its offscreen viewport texture when resized or dirty, returning the view and opacity flag.
@@ -511,8 +684,9 @@ impl SceneManager {
             Some(fps) if fps > 0.0 => 1.0 / f64::from(fps),
             _ => MIN_BACKDROP_STEP_SECONDS,
         };
-        let due_for_step = rt_changed || step_due(scene.next_auto_step_s, now_s);
-        if (scene.last_render_frame != frame_id && due_for_step) || rt_changed {
+        let due_for_step = step_due(scene.next_auto_step_s, now_s);
+        let step = scene.last_render_frame != frame_id && due_for_step;
+        if step {
             let dt = if scene.last_auto_step_s > 0.0 {
                 (now_s - scene.last_auto_step_s).clamp(0.0, 0.1) as f32
             } else {
@@ -523,19 +697,19 @@ impl SceneManager {
             if !scene.paused {
                 step_scene(scene, Some((dev, renderer)), dt);
             }
-            if rt_changed || scene.backdrop_last_rev != scene.revision {
-                renderer.shadows_enabled = scene.shadows_enabled;
-                let rt = scene.backdrop_rt.as_ref().unwrap();
-                renderer.render_offscreen(
-                    dev,
-                    rt,
-                    &mut scene.world,
-                    Some(scene.particles.pool()),
-                    alpha_mode,
-                );
-                scene.backdrop_last_rev = scene.revision;
-            }
             scene.last_render_frame = frame_id;
+        }
+        if rt_changed || (step && scene.backdrop_last_rev != scene.revision) {
+            renderer.shadows_enabled = scene.shadows_enabled;
+            let rt = scene.backdrop_rt.as_ref().unwrap();
+            renderer.render_offscreen(
+                dev,
+                rt,
+                &mut scene.world,
+                Some(scene.particles.pool()),
+                alpha_mode,
+            );
+            scene.backdrop_last_rev = scene.revision;
         }
 
         let rt = scene.backdrop_rt.as_ref().unwrap();
@@ -653,8 +827,6 @@ fn sync_scene_env(
     Ok(())
 }
 
-
-
 fn step_due(next_step_s: f64, now_s: f64) -> bool {
     next_step_s == 0.0 || now_s + 0.0005 >= next_step_s
 }
@@ -668,234 +840,4 @@ fn advance_step_schedule(next_step_s: &mut f64, now_s: f64, min_step_s: f64) {
 }
 
 #[cfg(test)]
-mod tests {
-    use glam::Vec3;
-
-    use super::*;
-    use crate::runtime::{Host, Reactor, ReactorOptions, Runtime};
-
-    #[test]
-    fn luau_scene_api_configures_world_lights_viewport_and_window_backdrop() {
-        let reactor = Rc::new(RefCell::new(
-            Reactor::new(ReactorOptions {
-                handle_signals: false,
-            })
-            .expect("reactor"),
-        ));
-        let host = Host::new(reactor.borrow().waker());
-        let mut rt = Runtime::new(Rc::clone(&reactor), &host, None, 120).expect("runtime");
-
-        rt.load_and_run_buffer(
-            r##"
-            local ui = require("@hati/ui")
-            local scene = require("@hati/scene")
-
-            local s = scene.new({
-                bg = "transparent",
-                camera = { orbit = { target = { 0, 1, 0 }, distance = 4, yaw = 30, pitch = 15 }, fov = 50 },
-                sun = { dir = { 0, -1, 0 }, color = "#ffeedd", intensity = 1.5, ambient = "#202030" },
-                sky = { zenith = "#102040", horizon = "#80a0c0", ibl = 0.8 },
-                post = { tone = "aces", bloom = 0.3, vignette = 0.25 },
-                shadows = false,
-                msaa = 1,
-            })
-            assert(s ~= nil)
-
-            s:camera({ orbit = { yaw = 90 } })
-            local l, lerr = s:light({ kind = "point", pos = { 1, 2, 3 }, color = "#00ff88", intensity = 2.0, range = 10 })
-            assert(l ~= nil and lerr == nil)
-            l:pos(2, 3, 4):intensity(3.0):color("#ff00aa")
-            assert(l:remove() == true)
-
-            local missing, merr = s:add("nonexistent.glb")
-            assert(missing == nil and type(merr) == "string")
-
-            local g, gerr = s:group({ pos = { 1, 2, 3 }, rot = { 10, 20, 30 }, scale = { 2, 3, 4 } })
-            assert(g ~= nil and gerr == nil)
-            local gx, gy, gz = g:get_pos()
-            assert(gx == 1 and gy == 2 and gz == 3)
-            g:pos(4, 5, 6):rot(0, 90, 0):scale(2):visible(false)
-            gx, gy, gz = g:get_pos()
-            assert(gx == 4 and gy == 5 and gz == 6)
-            local rp, ry, rr = g:get_rot()
-            assert(rp == 0 and ry == 90 and rr == 0)
-            local sx, sy, sz = g:get_scale()
-            assert(sx == 2 and sy == 2 and sz == 2)
-            g:look_at(4, 5, 16)
-            local lp, ly, lr = g:get_rot()
-            assert(math.abs(lp) < 0.01 and math.abs(ly) < 0.01 and lr == 0)
-            assert(#g:materials() == 0 and #g:morphs() == 0)
-
-            s:camera({ pos = { 0, 0, 5 }, target = { 0, 0, 0 }, fov = 60 })
-            local px, py, pz = s:project(0, 0, 0, 200, 100)
-            assert(px ~= nil and math.abs(px - 100) < 0.5 and math.abs(py - 50) < 0.5 and pz ~= nil)
-            local bx = s:project(0, 0, 10, 200, 100)
-            assert(bx == nil)
-
-            local p, perr = s:particles({ capacity = 64, additive = true, rate = 60, shape = "star", color_start = "#ffaa00ff", color_end = "#ff000000" })
-            assert(p ~= nil and perr == nil)
-            p:burst(10, { pos = { 0, 1, 0 }, life_min = 0.5, life_max = 0.5 })
-            assert(p:count() == 10)
-            s:step(0.05)
-            assert(p:count() > 10)
-            p:clear()
-            assert(p:count() == 0)
-            assert(p:remove() == true)
-
-            local bad_sh, sh_err = s:shader("nonexistent_shader.wgsl")
-            assert(bad_sh == nil and type(sh_err) == "string")
-
-            local bad_post, post_err = s:post_shader("nonexistent_post.wgsl")
-            assert(bad_post == nil and type(post_err) == "string")
-
-            s:fog({ color = "#101828", start = 5, end_dist = 40, mode = "linear" })
-            s:fog({ color = "#080c14", density = 0.03, mode = "exp2" })
-            s:fog(false)
-            s:post({ shader = false, params = { 0.5, 1.0, 2.0, 3.0 } })
-
-            local bad_mesh, mesh_err = s:mesh({ positions = { 0, 0, 0, 1, 0, 0, 0, 1, 0 }, indices = { 0, 1, 9 } })
-            assert(bad_mesh == nil and type(mesh_err) == "string")
-
-            local cloned, cerr = g:clone({ pos = { 2, 3, 4 }, scale = 3, color = "#ff3366", emissive = "#00ff88", emissive_strength = 2.0 })
-            assert(cloned ~= nil and cerr == nil)
-            cloned:tint("#33aaff"):tint({ color = "#ffaa00", opacity = 0.75, emissive = "#ffaa00", emissive_strength = 1.5 })
-            local cx, cy, cz = cloned:get_pos()
-            assert(cx == 2 and cy == 3 and cz == 4)
-            local batch, berr = s:instances(g, {
-                { pos = { 1, 0, 0 }, color = "#ff0000" },
-                { pos = { 2, 0, 0 }, scale = 0.5, color = "#00ff00", emissive = "#00ff00", emissive_strength = 3.0 },
-            })
-            assert(batch ~= nil and berr == nil and #batch == 2)
-            assert(cloned:remove() == true)
-            assert(batch[1]:remove() == true and batch[2]:remove() == true)
-
-            s:physics({ gravity = { 0, -9.81, 0 } })
-            local floor_g = s:group({ pos = { 0, -0.5, 0 } })
-            floor_g:body({ motion = "static", shape = "box", size = { 20, 1, 20 } })
-            local ball_g = s:group({ pos = { 0, 3, 0 } })
-            ball_g:body({ motion = "dynamic", shape = "sphere", radius = 0.5, restitution = 0.1 })
-            for _ = 1, 90 do
-                s:step(1 / 60)
-            end
-            local _, by, _ = ball_g:get_pos()
-            assert(by < 1.5 and by > 0.3)
-            ball_g:velocity(1, 2, 3)
-            local vx, vy, vz = ball_g:get_velocity()
-            assert(vx ~= nil and math.abs(vx - 1) < 0.01 and math.abs(vy - 2) < 0.01 and math.abs(vz - 3) < 0.01)
-            ball_g:impulse(0, 1, 0)
-            local hit = s:raycast({ 0, 5, 0 }, { 0, -1, 0 }, 10)
-            assert(hit ~= nil and hit.node == ball_g and hit.distance > 0)
-            ball_g:body(false)
-            assert(ball_g:get_velocity() == nil)
-            assert(ball_g:remove() == true and floor_g:remove() == true)
-
-            local bad_ext_ok, bad_ext_err = s:add_async("model.obj", function() end)
-            assert(bad_ext_ok == false and type(bad_ext_err) == "string")
-
-            s:fps_limit(60)
-            s:fps_limit(false)
-            s:step(0.016)
-            assert(s:pick(100, 100, 200, 200) == nil)
-            assert(g:remove() == true)
-
-            local win = ui.window({
-                width = 400,
-                height = 300,
-                scene = s,
-            }, function()
-                return ui.viewport(s, { width = 200, height = 150, radius = 12 })
-            end)
-            assert(win ~= nil)
-
-            win:scene(nil)
-            win:delete()
-            assert(s:destroy() == true)
-            "##,
-            "@test_scene",
-        )
-        .expect("luau scene script");
-
-        drop(rt);
-        host.shutdown();
-    }
-
-    #[test]
-    fn luau_scene_add_async_dispatches_callback_via_pump() {
-        let reactor = Rc::new(RefCell::new(
-            Reactor::new(ReactorOptions {
-                handle_signals: false,
-            })
-            .expect("reactor"),
-        ));
-        let host = Host::new(reactor.borrow().waker());
-        let mut rt = Runtime::new(Rc::clone(&reactor), &host, None, 120).expect("runtime");
-
-        let state = rt.lua.create_table().expect("state table");
-        state.set("done", false).expect("set done");
-        rt.lua.globals().set("test_state", state).expect("set test_state");
-
-        rt.load_and_run_buffer(
-            r##"
-            local scene = require("@hati/scene")
-            local s = scene.new()
-            test_state.scene = s
-            local ok, err = s:add_async("nonexistent_async_model.glb", { pos = { 1, 2, 3 } }, function(node, load_err)
-                test_state.done = true
-                test_state.node = node
-                test_state.err = load_err
-            end)
-            assert(ok == true and err == nil)
-            "##,
-            "@test_scene_async",
-        )
-        .expect("luau async script");
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let mut done = false;
-        while std::time::Instant::now() < deadline {
-            rt.pump();
-            let tbl: Table = rt.lua.globals().get("test_state").expect("test_state");
-            done = tbl.get::<bool>("done").unwrap_or(false);
-            if done {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(done, "async load callback did not fire");
-        let tbl: Table = rt.lua.globals().get("test_state").expect("test_state");
-        let async_err: Option<String> = tbl.get("err").expect("err");
-        assert!(async_err.is_some());
-
-        drop(rt);
-        host.shutdown();
-    }
-
-    #[test]
-    fn ray_sphere_hit_returns_nearest_positive_distance() {
-        let hit = world::ray_sphere_hit(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z, Vec3::ZERO, 1.0);
-        assert!(hit.is_some());
-        assert!((hit.unwrap() - 4.0).abs() < 1e-4);
-
-        let miss = world::ray_sphere_hit(Vec3::new(3.0, 0.0, 5.0), Vec3::NEG_Z, Vec3::ZERO, 1.0);
-        assert!(miss.is_none());
-    }
-
-    #[test]
-    fn step_schedule_holds_60fps_on_100hz_and_144hz_vblanks() {
-        for refresh_hz in [100.0_f64, 144.0_f64, 165.0_f64] {
-            let mut next_s = 0.0_f64;
-            let mut steps = 0_u32;
-            let ticks = (refresh_hz * 2.0) as u32;
-            for i in 1..=ticks {
-                let now_s = f64::from(i) / refresh_hz;
-                if step_due(next_s, now_s) {
-                    advance_step_schedule(&mut next_s, now_s, 1.0 / 60.0);
-                    steps += 1;
-                }
-            }
-            let avg_fps = f64::from(steps) / 2.0;
-            assert!((avg_fps - 60.0).abs() <= 1.0, "refresh={refresh_hz} avg_fps={avg_fps}");
-        }
-    }
-}
-
+mod tests;

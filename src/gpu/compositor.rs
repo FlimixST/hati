@@ -19,14 +19,15 @@ pub enum CompositorError {
     LayerHook(String),
 }
 
-pub type LayerEncodeFn = dyn FnMut(
+pub type LayerEncodeFn = LayerEncoder<'static>;
+pub(crate) type LayerEncoder<'a> = dyn FnMut(
     &Device,
     &mut wgpu::CommandEncoder,
     &wgpu::TextureView,
     u32,
     u32,
     bool,
-) -> Result<(), CompositorError>;
+) -> Result<(), CompositorError> + 'a;
 
 /// Optional background pass encoded before the 2D UI overlay draws on top.
 pub struct LayerHook {
@@ -116,6 +117,19 @@ impl Compositor {
         ui_layer: UiLayer<'_>,
         backdrop: Option<&mut LayerHook>,
     ) -> Result<(), CompositorError> {
+        self.render_ui_with(
+            target,
+            ui_layer,
+            backdrop.map(|hook| hook.encode.as_mut() as &mut LayerEncoder<'_>),
+        )
+    }
+
+    pub(crate) fn render_ui_with(
+        &mut self,
+        target: &mut SurfaceTarget,
+        ui_layer: UiLayer<'_>,
+        backdrop: Option<&mut LayerEncoder<'_>>,
+    ) -> Result<(), CompositorError> {
         let (dev, ur) = self.ensure_ui_renderer()?;
         let Some(hook) = backdrop else {
             ur.render_to_surface(dev, target, ui_layer, [0.0, 0.0, 0.0, 0.0])?;
@@ -135,7 +149,7 @@ impl Compositor {
             });
 
         let premul = target.alpha_mode == AlphaMode::Premultiplied;
-        (hook.encode)(
+        hook(
             dev,
             &mut encoder,
             &back_view,

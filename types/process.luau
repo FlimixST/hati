@@ -13,13 +13,17 @@ export type ExecResult = {
     stderr: string,
 }
 
+export type SpawnOptions = {
+    detached: boolean?,
+    cwd: string?,
+    stdout: ((chunk: string) -> ())?,
+    stderr: ((chunk: string) -> ())?,
+    exit: ((code: number?, signal: number?) -> ())?,
+}
+
 export type Process = {
-    spawn: (argv: { string }, opts: {
-        cwd: string?,
-        stdout: ((chunk: string) -> ())?,
-        stderr: ((chunk: string) -> ())?,
-        exit: ((code: number?, signal: number?) -> ())?,
-    }?) -> (ChildProcess?, string?),
+    -- Detached launches have no child handle or stream callbacks.
+    spawn: (argv: { string }, opts: SpawnOptions?) -> (ChildProcess | true | nil, string?),
     exec: (argv: { string }, callback: (ok: boolean, result: ExecResult) -> ()) -> (boolean?, string?),
 }
 

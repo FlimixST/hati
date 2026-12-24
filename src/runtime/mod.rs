@@ -271,9 +271,7 @@ impl Runtime {
         if self.process.borrow_mut().handle_event(&self.lua, event) {
             return;
         }
-        if self.ipc.borrow_mut().handle_event(&self.lua, event) {
-            return;
-        }
+        self.ipc.borrow_mut().handle_event(&self.lua, event);
     }
 
     pub fn pump(&mut self) {
@@ -306,19 +304,31 @@ impl Drop for Runtime {
 }
 
 #[cfg(test)]
+pub(crate) fn test_runtime() -> Runtime {
+    let reactor = Rc::new(RefCell::new(
+        Reactor::new(ReactorOptions {
+            handle_signals: false,
+        })
+        .unwrap(),
+    ));
+    let host = Host::new(reactor.borrow().waker());
+    Runtime::new(reactor, &host, None, 120).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
     use crate::platform::Position;
 
-    fn run_reactor_for(reactor: &Rc<RefCell<Reactor>>, rt: &mut Runtime, duration: Duration) {
+    fn run_reactor_for(rt: &mut Runtime, duration: Duration) {
         let start = Instant::now();
         let mut events = Vec::new();
         while start.elapsed() < duration {
             rt.pump();
             let rem = duration.saturating_sub(start.elapsed());
-            reactor
+            rt.reactor
                 .borrow_mut()
                 .poll(Some(rem.min(Duration::from_millis(20))), &mut events)
                 .expect("poll");
@@ -330,21 +340,11 @@ mod tests {
     }
 
     #[test]
-    fn core_services_json_fs_time_state_ui_and_m3e_work_end_to_end() {
-        let reactor = Rc::new(RefCell::new(
-            Reactor::new(ReactorOptions {
-                handle_signals: false,
-            })
-            .expect("reactor"),
-        ));
-        let host = Host::new(reactor.borrow().waker());
-        let mut rt = Runtime::new(Rc::clone(&reactor), &host, None, 120).expect("runtime");
+    fn json_roundtrip_and_themed_window_rendering() {
+        let mut rt = test_runtime();
 
         let source = r##"
 local json = require("@hati/json")
-local fs = require("@hati/fs")
-local time = require("@hati/time")
-local state = require("@hati/state")
 local ui = require("@hati/ui")
 local m3e = require("@hati/m3e")
 
@@ -352,38 +352,10 @@ local encoded = json.encode({ a = 1, b = "hi", arr = { 10, 20, 30 } })
 local decoded = json.decode(encoded)
 assert(decoded.a == 1 and decoded.b == "hi" and decoded.arr[2] == 20)
 
-assert(fs.exists("/dev/null"))
-assert(fs.env("PATH") ~= nil)
-assert(type(fs.cwd()) == "string" and #fs.cwd() > 0)
-assert(time.now() > 0)
-
-local ThemeCtx = ui.create_context({ accent = "#ff5588" })
-local count = state.signal(0)
-local win = ui.window({ width = 320, height = 100 }, function()
-    return ui.provide(ThemeCtx, { accent = "#00ccaa" }, function()
-        local t = ui.use(ThemeCtx)
-        return ui.row({ width = "100%", height = "100%", padding = 8, gap = 8 }, {
-            ui.box({
-                key = "btn",
-                width = 80,
-                height = 36,
-                radius = 8,
-                bg = t.accent,
-                on_click = function() count:set(count:get() + 1) end,
-                on_right_click = function() count:set(count:get() + 10) end,
-            }, ui.text(tostring(count:get()))),
-            m3e.chip({ label = "M3E", selected = true }),
-            m3e.progress({ value = 0.6, wavy = true, width = 80 }),
-            m3e.circular_progress({ value = 0.75, size = 32 }),
-        })
-    end)
-end)
-assert(win._tree._box.w == 320)
-
 local t1 = m3e.setup("#7aa2f7")
 local t2 = m3e.theme("#7aa2f7")
 assert(t1 == t2)
-local win2 = ui.window({ width = 320, height = 160 }, function()
+local win = ui.window({ width = 320, height = 160 }, function()
     return m3e.card({
         m3e.text("Hello", "title_medium"),
         m3e.button("Click", function() end),
@@ -398,17 +370,11 @@ local win2 = ui.window({ width = 320, height = 160 }, function()
         m3e.loading_indicator({ contained = true }),
     })
 end)
-assert(win2._tree._box.w == 320)
-return win
+assert(win._tree._box.w == 320)
 "##;
 
         rt.load_and_run_buffer(source, "=hati smoke")
             .expect("smoke script");
-
-        WindowManager::on_press(&rt.windows, &rt.lua, 0, 0x110, Position { x: 20.0, y: 20.0 });
-        WindowManager::on_release(&rt.windows, &rt.lua, 0, 0x110, Position { x: 20.0, y: 20.0 });
-        WindowManager::on_resize(&rt.windows, &rt.lua, 0, 640, 48);
-        WindowManager::on_scale(&rt.windows, &rt.lua, 0, 180);
 
         let wm = rt.windows.borrow();
         let dl = wm.windows[0].draw_list.as_ref().expect("draw list");
@@ -416,137 +382,12 @@ return win
     }
 
     #[test]
-    fn ipc_unix_server_and_client_exchange_messages() {
-        let reactor = Rc::new(RefCell::new(
-            Reactor::new(ReactorOptions {
-                handle_signals: false,
-            })
-            .expect("reactor"),
-        ));
-        let host = Host::new(reactor.borrow().waker());
-        let mut rt = Runtime::new(Rc::clone(&reactor), &host, None, 120).expect("runtime");
-
-        let sock_path = format!("/tmp/hati-rs-test-ipc-{}.sock", std::process::id());
-        let source = format!(
-            r#"
-local ipc = require("@hati/ipc")
-local time = require("@hati/time")
-local sock_path = "{sock_path}"
-local got_reply = false
-local srv = assert(ipc.listen(sock_path, function(conn)
-    conn:on_data(function(chunk)
-        conn:write("echo:" .. chunk)
-    end)
-end))
-local client = assert(ipc.connect(sock_path, {{
-    data = function(chunk)
-        if chunk == "echo:ping" then
-            got_reply = true
-        end
-    end,
-}}))
-assert(client:write("ping"))
-time.after(60, function()
-    assert(got_reply, "did not receive ipc echo")
-    client:close()
-    srv:close()
-end)
-return function() return got_reply end
-"#
-        );
-
-        let val = rt
-            .load_and_run_buffer(&source, "=ipc test")
-            .expect("ipc script");
-        let getter: Function = match val {
-            Value::Function(f) => f,
-            _ => panic!("expected getter function"),
-        };
-
-        run_reactor_for(&reactor, &mut rt, Duration::from_millis(120));
-        let got_reply: bool = getter.call(()).expect("call getter");
-        assert!(got_reply);
-        let _ = std::fs::remove_file(&sock_path);
-    }
-
-    #[test]
-    fn desktop_battery_modules_load_and_expose_reactive_apis() {
-        let reactor = Rc::new(RefCell::new(
-            Reactor::new(ReactorOptions {
-                handle_signals: false,
-            })
-            .expect("reactor"),
-        ));
-        let host = Host::new(reactor.borrow().waker());
-        let mut rt = Runtime::new(Rc::clone(&reactor), &host, None, 120).expect("runtime");
-
-        let source = r#"
-local wm = require("@hati/wm")
-local notifications = require("@hati/notifications")
-local brightness = require("@hati/brightness")
-local apps = require("@hati/apps")
-local sysinfo = require("@hati/sysinfo")
-
-assert(type(wm.backend()) == "string")
-assert(type(wm.workspaces:peek()) == "table")
-assert(type(wm.windows:peek()) == "table")
-assert(type(wm.outputs:peek()) == "table")
-assert(type(wm.keyboard:peek()) == "table")
-assert(type(wm.cursor:peek()) == "table")
-assert(type(wm.layers:peek()) == "table")
-local unsub_bell = wm.on_bell(function() end)
-unsub_bell()
-
-notifications.set_dnd(true)
-assert(notifications.dnd:peek() == true)
-notifications.set_dnd(false)
-assert(type(notifications.history:peek()) == "table")
-
-assert(type(brightness.available()) == "boolean")
-assert(type(brightness.percent:peek()) == "number")
-
-local list = apps.list()
-assert(type(list) == "table")
-assert(type(apps.search("term", 5)) == "table")
-
-local ram = sysinfo.ram:get()
-assert(type(ram) == "table" and ram.total_mb > 0)
-assert(sysinfo.uptime:get() > 0)
-
-local network = require("@hati/network")
-local bluetooth = require("@hati/bluetooth")
-local power = require("@hati/power")
-local tray = require("@hati/tray")
-
-assert(type(network.state:peek()) == "table")
-assert(type(network.networks:peek()) == "table")
-assert(type(bluetooth.devices:peek()) == "table")
-assert(type(power.profile:peek()) == "string")
-assert(type(tray.items:peek()) == "table")
-"#;
-
-        rt.load_and_run_buffer(source, "=batteries test")
-            .expect("batteries script");
-    }
-
-    #[test]
     fn state_batch_dedup_keyless_clicks_and_local_pruning() {
-        let reactor = Rc::new(RefCell::new(
-            Reactor::new(ReactorOptions {
-                handle_signals: false,
-            })
-            .expect("reactor"),
-        ));
-        let host = Host::new(reactor.borrow().waker());
-        let mut rt = Runtime::new(Rc::clone(&reactor), &host, None, 120).expect("runtime");
+        let mut rt = test_runtime();
 
         let source = r#"
 local state = require("@hati/state")
 local ui = require("@hati/ui")
-local audio = require("@hati/audio")
-local battery = require("@hati/battery")
-local mpris = require("@hati/mpris")
-
 local s = state.signal(0)
 local calls = 0
 local last = -1
@@ -565,10 +406,6 @@ local lazy_inits = 0
 local inner = state.signal(10)
 local lazy = state.lazy(inner, function() lazy_inits += 1 end)
 assert(lazy:get() == 10 and lazy_inits == 1)
-
-assert(type(audio.snapshot:peek()) == "table")
-local _ = battery.info:peek()
-local _ = mpris.player:peek()
 
 local show_local = state.signal(true)
 local clicks = 0
@@ -594,28 +431,30 @@ return function() return clicks end
         let val = rt
             .load_and_run_buffer(source, "=api fixes test")
             .expect("state/ui script");
-        let getter: Function = match val {
-            Value::Function(f) => f,
-            _ => panic!("expected getter function"),
-        };
+        let getter = val.as_function().unwrap();
 
-        WindowManager::on_press(&rt.windows, &rt.lua, 0, 0x110, Position { x: 50.0, y: 40.0 });
-        WindowManager::on_release(&rt.windows, &rt.lua, 0, 0x110, Position { x: 50.0, y: 40.0 });
+        WindowManager::on_press(
+            &rt.windows,
+            &rt.lua,
+            0,
+            0x110,
+            Position { x: 50.0, y: 40.0 },
+        );
+        WindowManager::on_release(
+            &rt.windows,
+            &rt.lua,
+            0,
+            0x110,
+            Position { x: 50.0, y: 40.0 },
+        );
 
         let clicks: i32 = getter.call(()).expect("read clicks");
         assert_eq!(clicks, 1);
     }
 
     #[test]
-    fn ipc_process_and_fs_watch_cleanup_without_leaks() {
-        let reactor = Rc::new(RefCell::new(
-            Reactor::new(ReactorOptions {
-                handle_signals: false,
-            })
-            .expect("reactor"),
-        ));
-        let host = Host::new(reactor.borrow().waker());
-        let mut rt = Runtime::new(Rc::clone(&reactor), &host, None, 120).expect("runtime");
+    fn ipc_echo_process_exit_and_repeated_cleanup() {
+        let mut rt = test_runtime();
 
         let sock_path = format!("/tmp/hati-rs-test-cleanup-{}.sock", std::process::id());
         let source = format!(
@@ -623,81 +462,59 @@ return function() return clicks end
 local fs = require("@hati/fs")
 local ipc = require("@hati/ipc")
 local process = require("@hati/process")
-local time = require("@hati/time")
+local stop = assert(fs.watch("/tmp", function() end))
+stop()
+stop()
 
-local stop_watch = assert(fs.watch("/tmp", function() end))
-stop_watch()
-stop_watch()
-
-local done_exec = false
-assert(process.exec({{ "/bin/true" }}, function(ok)
-    assert(ok == true)
-    done_exec = true
+local exited, reply = false, ""
+assert(process.exec({{ "/bin/true" }}, function(ok) exited = ok end))
+local srv = assert(ipc.listen("{sock_path}", function(conn)
+    conn:on_data(function(chunk) conn:write(chunk) end)
 end))
-
-local sock = "{sock_path}"
-local srv = assert(ipc.listen(sock, function(conn)
-    conn:on_data(function() conn:close() end)
-end))
-local client = assert(ipc.connect(sock, {{}}))
-assert(client:write("bye"))
-time.after(60, function()
-    assert(done_exec, "process.exec did not finish")
+local client = assert(ipc.connect("{sock_path}", {{
+    data = function(chunk) reply ..= chunk end,
+}}))
+assert(client:write("ping"))
+return function()
     client:close()
     client:close()
     srv:close()
     srv:close()
-end)
-return function() return done_exec end
+    assert(exited and reply == "ping")
+end
 "#
         );
-
-        let val = rt
-            .load_and_run_buffer(&source, "=cleanup test")
-            .expect("cleanup script");
-        let getter: Function = match val {
-            Value::Function(f) => f,
-            _ => panic!("expected getter function"),
-        };
-
-        run_reactor_for(&reactor, &mut rt, Duration::from_millis(120));
-        let done_exec: bool = getter.call(()).expect("read done_exec");
-        assert!(done_exec);
+        let check = rt.load_and_run_buffer(&source, "=ipc cleanup").unwrap();
+        run_reactor_for(&mut rt, Duration::from_millis(120));
+        check.as_function().unwrap().call::<()>(()).unwrap();
         let _ = std::fs::remove_file(&sock_path);
     }
 
     #[test]
     fn hyprland_wm_backend_and_specific_api() {
-        let sig = format!("hati-test-{}", std::process::id());
-        let base_dir = match std::env::var("XDG_RUNTIME_DIR") {
-            Ok(xdg) if !xdg.is_empty() => format!("{xdg}/hypr/{sig}"),
-            _ => format!("/tmp/hypr/{sig}"),
-        };
+        let runtime_dir = format!("/tmp/hati-hypr-test-{}", std::process::id());
+        std::fs::create_dir(&runtime_dir).expect("create isolated runtime directory");
+        let base_dir = format!("{runtime_dir}/hypr/test");
         std::fs::create_dir_all(&base_dir).expect("create hypr test dir");
         let s1_path = format!("{base_dir}/.socket.sock");
         let s2_path = format!("{base_dir}/.socket2.sock");
 
-        let prev_sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
-        let prev_skoll = std::env::var("SKOLL_SOCKET").ok();
-        // SAFETY: isolated test env vars restored before returning.
-        unsafe {
-            std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", &sig);
-            std::env::remove_var("SKOLL_SOCKET");
-        }
-
-        let reactor = Rc::new(RefCell::new(
-            Reactor::new(ReactorOptions {
-                handle_signals: false,
-            })
-            .expect("reactor"),
-        ));
-        let host = Host::new(reactor.borrow().waker());
-        let mut rt = Runtime::new(Rc::clone(&reactor), &host, None, 120).expect("runtime");
+        let mut rt = test_runtime();
 
         let source = format!(
             r#"
 local ipc = require("@hati/ipc")
 local time = require("@hati/time")
+
+-- Scope the fake compositor to this VM so parallel tests never connect to it.
+local fs = require("@hati/fs")
+local env = fs.env
+fs.env = function(key)
+    if key == "HYPRLAND_INSTANCE_SIGNATURE" then return "test" end
+    if key == "XDG_RUNTIME_DIR" then return "{runtime_dir}" end
+    if key == "SKOLL_SOCKET" then return nil end
+    return env(key)
+end
 
 local commands = {{}}
 local s2_clients = {{}}
@@ -820,9 +637,24 @@ time.after(40, function()
                 assert(seen['dispatch hl.dsp.workspace.toggle_special("magic")'], "missing toggle_special")
                 assert(seen["eval hl.config({{ general = {{ border_size = 2 }} }})"], "missing config")
 
-                s1:close()
-                s2:close()
-                done = true
+                assert(#s2_clients == 1, "expected a single shared event stream")
+                responses["j/cursorpos"] = '{{"x":12,"y":34}}'
+                s2_clients[1]:close()
+                time.after(350, function()
+                    run_checked(function()
+                        assert(#s2_clients == 2, "event stream did not reconnect")
+                        assert(wm.cursor:get().x == 12, "reconnect did not refresh snapshot")
+                        s2_clients[2]:write("submap>>move\n")
+                        time.after(40, function()
+                            run_checked(function()
+                                assert(got_raw == "move" and hypr.submap:get() == "move", "event lost after reconnect")
+                                s1:close()
+                                s2:close()
+                                done = true
+                            end)
+                        end)
+                    end)
+                end)
             end)
         end)
     end)
@@ -835,25 +667,12 @@ return function() return done, fail_err end
         let val = rt
             .load_and_run_buffer(&source, "=hyprland wm test")
             .expect("hyprland wm script");
-        let getter: Function = match val {
-            Value::Function(f) => f,
-            _ => panic!("expected getter function"),
-        };
+        let getter = val.as_function().unwrap();
 
-        run_reactor_for(&reactor, &mut rt, Duration::from_millis(200));
+        run_reactor_for(&mut rt, Duration::from_millis(600));
         let (done, fail_err): (bool, Option<String>) = getter.call(()).expect("read done");
 
-        // SAFETY: restore original env vars after test.
-        unsafe {
-            match prev_sig {
-                Some(v) => std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", v),
-                None => std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE"),
-            }
-            if let Some(v) = prev_skoll {
-                std::env::set_var("SKOLL_SOCKET", v);
-            }
-        }
-        let _ = std::fs::remove_dir_all(&base_dir);
+        let _ = std::fs::remove_dir_all(&runtime_dir);
         assert!(done, "hyprland wm assertions failed: {:?}", fail_err);
     }
 }

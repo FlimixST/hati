@@ -5,7 +5,6 @@ use glam::Vec3;
 use mani::core::asset::{
     AssetData, Bounds, Material, Submesh, TextureColorSpace, TextureData, TextureSource, Vertex,
 };
-use mani::core::transform::Transform;
 use mani::scene::world::ModelId;
 use mlua::{Lua, MultiValue, Result as LuaResult, Value};
 
@@ -14,7 +13,7 @@ use crate::runtime::vm;
 use super::SceneManager;
 use super::anim::NodeAnim;
 use super::lua_args::*;
-use super::nodes::{NodeMaterial, SceneNode};
+use super::nodes::{NodeMaterial, NodeTransform, SceneNode};
 
 pub(super) fn lua_add_primitive(
     mgr_rc: &Rc<RefCell<SceneManager>>,
@@ -47,8 +46,14 @@ pub(super) fn lua_add_primitive(
     };
 
     let mut nm = NodeMaterial::from_material(Material {
-        roughness: opts.and_then(|t| tbl_f32(t, "roughness")).unwrap_or(0.4).clamp(0.04, 1.0),
-        metallic: opts.and_then(|t| tbl_f32(t, "metallic")).unwrap_or(0.0).clamp(0.0, 1.0),
+        roughness: opts
+            .and_then(|t| tbl_f32(t, "roughness"))
+            .unwrap_or(0.4)
+            .clamp(0.04, 1.0),
+        metallic: opts
+            .and_then(|t| tbl_f32(t, "metallic"))
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0),
         ..Default::default()
     });
     if texture_path.is_some() {
@@ -61,9 +66,7 @@ pub(super) fn lua_add_primitive(
 
     let mut asset = match kind.as_str() {
         "box" => {
-            let s = opts
-                .and_then(|t| tbl_scale(t, "size"))
-                .unwrap_or(Vec3::ONE);
+            let s = opts.and_then(|t| tbl_scale(t, "size")).unwrap_or(Vec3::ONE);
             build_box_asset(s.x.max(0.001), s.y.max(0.001), s.z.max(0.001), mat)
         }
         "sphere" => {
@@ -126,6 +129,18 @@ pub(super) fn lua_add_primitive(
         });
     }
 
+    upload_geometry(mgr_rc, lua, scene_id, msaa, asset, nm, opts)
+}
+
+fn upload_geometry(
+    mgr_rc: &Rc<RefCell<SceneManager>>,
+    lua: &Lua,
+    scene_id: u32,
+    msaa: u8,
+    asset: AssetData,
+    mut nm: NodeMaterial,
+    opts: Option<&mlua::Table>,
+) -> LuaResult<MultiValue> {
     let bounds = asset.bounds;
     if let Some(built_mat) = asset.materials.first() {
         nm.mat = built_mat.clone();
@@ -154,40 +169,14 @@ pub(super) fn lua_add_primitive(
         return vm::nil_err(lua, "invalid scene");
     };
 
-    let mut tf = Transform::IDENTITY;
-    let mut euler_deg = [0.0f32; 3];
-    if let Some(opts) = opts {
-        if let Some(p) = tbl_vec3(opts, "pos") {
-            tf.position = Vec3::from_array(p);
-        }
-        if let Some(r) = tbl_vec3(opts, "rot") {
-            euler_deg = r;
-            tf.set_euler(r[0].to_radians(), r[1].to_radians(), r[2].to_radians());
-        }
-        if let Some(s) = tbl_scale(opts, "scale") {
-            tf.scale = s;
-        }
-    }
-
-    let world_node = scene.world.spawn(model_id, tf);
-    if let Some(opts) = opts {
-        if let Some(vis) = tbl_bool(opts, "visible") {
-            scene.world.set_visible(world_node, vis);
-        }
-        if let Ok(Value::Integer(pid)) = opts.raw_get::<Value>("parent")
-            && let Some(parent_node) = scene.nodes.get(&(pid as u32))
-        {
-            scene.world.set_parent(world_node, parent_node.world_node);
-        }
-    }
-
+    let (world_node, euler_deg) = NodeTransform::from_opts(opts).spawn(scene, model_id);
     scene.retain_model(model_id);
     scene.nodes.insert(
         node_id,
         SceneNode {
             world_node,
             model_id,
-            owns_model: true,
+            cached: None,
             bounds,
             euler_deg,
             anim: NodeAnim::None,
@@ -202,12 +191,45 @@ pub(super) fn lua_add_primitive(
 fn build_box_asset(w: f32, h: f32, d: f32, mat: Material) -> AssetData {
     let (hx, hy, hz) = (w * 0.5, h * 0.5, d * 0.5);
     let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
-        ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]]),
-        ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]]),
-        ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]]),
-        ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]]),
-        ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]]),
-        ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]]),
+        (
+            [0.0, 0.0, 1.0],
+            [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]],
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            [
+                [hx, -hy, -hz],
+                [-hx, -hy, -hz],
+                [-hx, hy, -hz],
+                [hx, hy, -hz],
+            ],
+        ),
+        (
+            [1.0, 0.0, 0.0],
+            [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            [
+                [-hx, -hy, -hz],
+                [-hx, -hy, hz],
+                [-hx, hy, hz],
+                [-hx, hy, -hz],
+            ],
+        ),
+        (
+            [0.0, 1.0, 0.0],
+            [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]],
+        ),
+        (
+            [0.0, -1.0, 0.0],
+            [
+                [-hx, -hy, -hz],
+                [hx, -hy, -hz],
+                [hx, -hy, hz],
+                [-hx, -hy, hz],
+            ],
+        ),
     ];
     let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
     let mut vertices = Vec::with_capacity(24);
@@ -244,10 +266,30 @@ fn build_plane_asset(w: f32, d: f32, mut mat: Material) -> AssetData {
     mat.double_sided = true;
     let (hx, hz) = (w * 0.5, d * 0.5);
     let vertices = vec![
-        Vertex { position: [-hx, 0.0, hz], normal: [0.0, 1.0, 0.0], uv: [0.0, 1.0], ..Default::default() },
-        Vertex { position: [hx, 0.0, hz], normal: [0.0, 1.0, 0.0], uv: [1.0, 1.0], ..Default::default() },
-        Vertex { position: [hx, 0.0, -hz], normal: [0.0, 1.0, 0.0], uv: [1.0, 0.0], ..Default::default() },
-        Vertex { position: [-hx, 0.0, -hz], normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0], ..Default::default() },
+        Vertex {
+            position: [-hx, 0.0, hz],
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 1.0],
+            ..Default::default()
+        },
+        Vertex {
+            position: [hx, 0.0, hz],
+            normal: [0.0, 1.0, 0.0],
+            uv: [1.0, 1.0],
+            ..Default::default()
+        },
+        Vertex {
+            position: [hx, 0.0, -hz],
+            normal: [0.0, 1.0, 0.0],
+            uv: [1.0, 0.0],
+            ..Default::default()
+        },
+        Vertex {
+            position: [-hx, 0.0, -hz],
+            normal: [0.0, 1.0, 0.0],
+            uv: [0.0, 0.0],
+            ..Default::default()
+        },
     ];
     let indices = vec![0, 1, 2, 0, 2, 3];
     let bounds = AssetData::compute_bounds(&vertices);
@@ -420,39 +462,13 @@ pub(super) fn lua_add_group(
         return vm::nil_err(lua, "invalid scene");
     };
 
-    let mut tf = Transform::IDENTITY;
-    let mut euler_deg = [0.0f32; 3];
-    if let Some(opts) = opts {
-        if let Some(p) = tbl_vec3(opts, "pos") {
-            tf.position = Vec3::from_array(p);
-        }
-        if let Some(r) = tbl_vec3(opts, "rot") {
-            euler_deg = r;
-            tf.set_euler(r[0].to_radians(), r[1].to_radians(), r[2].to_radians());
-        }
-        if let Some(s) = tbl_scale(opts, "scale") {
-            tf.scale = s;
-        }
-    }
-
-    let world_node = scene.world.spawn(ModelId::INVALID, tf);
-    if let Some(opts) = opts {
-        if let Some(vis) = tbl_bool(opts, "visible") {
-            scene.world.set_visible(world_node, vis);
-        }
-        if let Ok(Value::Integer(pid)) = opts.raw_get::<Value>("parent")
-            && let Some(parent_node) = scene.nodes.get(&(pid as u32))
-        {
-            scene.world.set_parent(world_node, parent_node.world_node);
-        }
-    }
-
+    let (world_node, euler_deg) = NodeTransform::from_opts(opts).spawn(scene, ModelId::INVALID);
     scene.nodes.insert(
         node_id,
         SceneNode {
             world_node,
             model_id: ModelId::INVALID,
-            owns_model: false,
+            cached: None,
             bounds: Bounds {
                 min: [0.0; 3],
                 max: [0.0; 3],
@@ -465,7 +481,6 @@ pub(super) fn lua_add_group(
     scene.bump();
     Ok(MultiValue::from_vec(vec![Value::Integer(node_id as i32)]))
 }
-
 
 pub(super) fn lua_add_mesh(
     mgr_rc: &Rc<RefCell<SceneManager>>,
@@ -593,67 +608,5 @@ pub(super) fn lua_add_mesh(
         });
     }
 
-    let model_id = {
-        let mgr = mgr_rc.borrow();
-        let mut comp = mgr.compositor.borrow_mut();
-        let dev = match comp.ensure_device() {
-            Ok(d) => d,
-            Err(err) => return vm::nil_err(lua, err.to_string()),
-        };
-        let mut gpu = mgr.gpu.borrow_mut();
-        let renderer = match gpu.ensure_renderer(dev, msaa) {
-            Ok(r) => r,
-            Err(err) => return vm::nil_err(lua, err),
-        };
-        renderer.upload_model(dev, &asset)
-    };
-
-    let mut mgr = mgr_rc.borrow_mut();
-    let node_id = mgr.next_node_id;
-    mgr.next_node_id = mgr.next_node_id.wrapping_add(1).max(1);
-
-    let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
-        mgr.gpu.borrow_mut().unload_model(model_id);
-        return vm::nil_err(lua, "invalid scene");
-    };
-
-    let mut tf = Transform::IDENTITY;
-    let mut euler_deg = [0.0f32; 3];
-    if let Some(p) = tbl_vec3(opts, "pos") {
-        tf.position = Vec3::from_array(p);
-    }
-    if let Some(r) = tbl_vec3(opts, "rot") {
-        euler_deg = r;
-        tf.set_euler(r[0].to_radians(), r[1].to_radians(), r[2].to_radians());
-    }
-    if let Some(s) = tbl_scale(opts, "scale") {
-        tf.scale = s;
-    }
-
-    let world_node = scene.world.spawn(model_id, tf);
-    if let Some(vis) = tbl_bool(opts, "visible") {
-        scene.world.set_visible(world_node, vis);
-    }
-    if let Ok(Value::Integer(pid)) = opts.raw_get::<Value>("parent")
-        && let Some(parent_node) = scene.nodes.get(&(pid as u32))
-    {
-        scene.world.set_parent(world_node, parent_node.world_node);
-    }
-
-    scene.retain_model(model_id);
-    scene.nodes.insert(
-        node_id,
-        SceneNode {
-            world_node,
-            model_id,
-            owns_model: true,
-            bounds,
-            euler_deg,
-            anim: NodeAnim::None,
-            materials: vec![nm],
-        },
-    );
-    scene.bump();
-    Ok(MultiValue::from_vec(vec![Value::Integer(node_id as i32)]))
+    upload_geometry(mgr_rc, lua, scene_id, msaa, asset, nm, Some(opts))
 }
-

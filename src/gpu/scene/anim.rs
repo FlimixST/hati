@@ -53,6 +53,14 @@ pub(super) enum NodeAnim {
 }
 
 impl NodeAnim {
+    pub(super) fn is_active(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Gltf(state) => state.clip.is_some(),
+            Self::Mmd(state) => state.playing || state.physics.is_some() || state.morphs_dirty,
+        }
+    }
+
     pub(super) fn gltf(rig: GltfRig) -> Self {
         Self::Gltf(Box::new(GltfAnimState {
             rig,

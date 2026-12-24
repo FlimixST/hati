@@ -27,6 +27,21 @@ fn poll_wgpu_error_scope(device: &wgpu::Device) -> Option<wgpu::Error> {
     None
 }
 
+fn shader_source(mgr: &SceneManager, scene_id: u32, raw: String) -> Result<(u8, String), String> {
+    let scene = mgr.scenes.get(&scene_id).ok_or("invalid scene")?;
+    let source = if raw.contains('\n')
+        || raw.contains("@vertex")
+        || raw.contains("@fragment")
+        || raw.contains("fn ")
+    {
+        raw
+    } else {
+        std::fs::read_to_string(mgr.resolve_path(&raw))
+            .map_err(|err| format!("failed to read shader: {err}"))?
+    };
+    Ok((scene.msaa_samples, source))
+}
+
 pub(super) fn lua_register_shader(
     mgr_rc: &Rc<RefCell<SceneManager>>,
     lua: &Lua,
@@ -41,25 +56,9 @@ pub(super) fn lua_register_shader(
     };
     let opts = arg_table(&args, 2);
 
-    let (msaa, wgsl_source) = {
-        let mgr = mgr_rc.borrow();
-        let Some(scene) = mgr.scenes.get(&scene_id) else {
-            return vm::nil_err(lua, "invalid scene");
-        };
-        let is_inline = raw_src.contains('\n')
-            || raw_src.contains("@vertex")
-            || raw_src.contains("@fragment")
-            || raw_src.contains("fn ");
-        let src = if is_inline {
-            raw_src
-        } else {
-            let path = mgr.resolve_path(&raw_src);
-            match std::fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(err) => return vm::nil_err(lua, format!("failed to read shader: {err}")),
-            }
-        };
-        (scene.msaa_samples, src)
+    let (msaa, wgsl_source) = match shader_source(&mgr_rc.borrow(), scene_id, raw_src) {
+        Ok(pair) => pair,
+        Err(err) => return vm::nil_err(lua, err),
     };
 
     let cull_mode = match opts.and_then(|t| tbl_str(t, "cull")).as_deref() {
@@ -72,7 +71,9 @@ pub(super) fn lua_register_shader(
         Some("premul") | Some("premultiplied") => BlendKind::Premultiplied,
         _ => BlendKind::None,
     };
-    let depth_write = opts.and_then(|t| tbl_bool(t, "depth_write")).unwrap_or(true);
+    let depth_write = opts
+        .and_then(|t| tbl_bool(t, "depth_write"))
+        .unwrap_or(true);
 
     let shader_id = {
         let mgr = mgr_rc.borrow();
@@ -126,9 +127,13 @@ pub(super) fn lua_unregister_shader(
         return ok_bool(false);
     };
     let mut mgr = mgr_rc.borrow_mut();
-    if let Some(scene) = mgr.scenes.get_mut(&scene_id) {
-        scene.mesh_shaders.retain(|&id| id != shader_id);
+    if let Some(scene) = mgr.scenes.get_mut(&scene_id)
+        && let Some(idx) = scene.mesh_shaders.iter().position(|&id| id == shader_id)
+    {
+        scene.mesh_shaders.swap_remove(idx);
         scene.bump();
+    } else {
+        return ok_bool(false);
     }
     let removed = mgr.gpu.borrow_mut().unregister_custom_shader(shader_id);
     ok_bool(removed)
@@ -147,25 +152,9 @@ pub(super) fn lua_register_post_shader(
         return vm::nil_err(lua, "expected WGSL source or file path");
     };
 
-    let (msaa, wgsl_source) = {
-        let mgr = mgr_rc.borrow();
-        let Some(scene) = mgr.scenes.get(&scene_id) else {
-            return vm::nil_err(lua, "invalid scene");
-        };
-        let is_inline = raw_src.contains('\n')
-            || raw_src.contains("@vertex")
-            || raw_src.contains("@fragment")
-            || raw_src.contains("fn ");
-        let src = if is_inline {
-            raw_src
-        } else {
-            let path = mgr.resolve_path(&raw_src);
-            match std::fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(err) => return vm::nil_err(lua, format!("failed to read shader: {err}")),
-            }
-        };
-        (scene.msaa_samples, src)
+    let (msaa, wgsl_source) = match shader_source(&mgr_rc.borrow(), scene_id, raw_src) {
+        Ok(pair) => pair,
+        Err(err) => return vm::nil_err(lua, err),
     };
 
     let shader_id = {
@@ -212,12 +201,16 @@ pub(super) fn lua_unregister_post_shader(
         return ok_bool(false);
     };
     let mut mgr = mgr_rc.borrow_mut();
-    if let Some(scene) = mgr.scenes.get_mut(&scene_id) {
-        scene.post_shaders.retain(|&id| id != shader_id);
+    if let Some(scene) = mgr.scenes.get_mut(&scene_id)
+        && let Some(idx) = scene.post_shaders.iter().position(|&id| id == shader_id)
+    {
+        scene.post_shaders.swap_remove(idx);
         if scene.world.post.custom_shader == Some(shader_id) {
             scene.world.post.custom_shader = None;
         }
         scene.bump();
+    } else {
+        return ok_bool(false);
     }
     let removed = mgr.gpu.borrow_mut().unregister_post_shader(shader_id);
     ok_bool(removed)
@@ -255,27 +248,27 @@ pub(super) fn lua_node_shader(
         {
             return vm::nil_err(lua, "material index out of bounds");
         }
-        let mid = node.model_id;
+        if shader_id.is_some_and(|id| !scene.mesh_shaders.contains(&id)) {
+            return vm::nil_err(lua, "shader does not belong to this scene");
+        }
+        if let Err(err) = mgr.make_model_private(scene_id, node_id) {
+            return vm::nil_err(lua, err);
+        }
+        let scene = mgr.scenes.get_mut(&scene_id).unwrap();
+        let mid = scene.nodes[&node_id].model_id;
         let msaa = scene.msaa_samples;
         scene.bump();
         (mid, count, msaa)
     };
 
-    let mgr = mgr_rc.borrow();
-    let mut comp = mgr.compositor.borrow_mut();
-    if let Ok(dev) = comp.ensure_device() {
-        let mut gpu = mgr.gpu.borrow_mut();
-        if let Ok(renderer) = gpu.ensure_renderer(dev, msaa) {
-            if let Some(idx) = mat_idx_opt {
-                renderer.set_material_custom_shader(model_id, (idx - 1) as usize, shader_id);
-            } else {
-                for i in 0..mat_count {
-                    renderer.set_material_custom_shader(model_id, i, shader_id);
-                }
-            }
+    mgr_rc.borrow().with_renderer(msaa, |_, renderer| {
+        let range = match mat_idx_opt {
+            Some(idx) => (idx - 1) as usize..idx as usize,
+            None => 0..mat_count,
+        };
+        for i in range {
+            renderer.set_material_custom_shader(model_id, i, shader_id);
         }
-    }
+    })?;
     ok_bool(true)
 }
-
-

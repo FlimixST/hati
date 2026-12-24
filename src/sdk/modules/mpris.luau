@@ -127,7 +127,6 @@ local refresh_timer: number? = nil
 local stop_props_watch: (() -> ())? = nil
 local stop_owner_watch: (() -> ())? = nil
 local downloading: { [string]: boolean } = {}
-local art_cache: { [string]: string } = {}
 local seek_guard_until: { [string]: number } = {}
 local vol_guard_until: { [string]: number } = {}
 
@@ -146,7 +145,7 @@ local function sync_primary(primary: Player?)
 end
 
 local function update_player_state(name: string, fn: (Player) -> ())
-    local list = players_sig:peek()
+    local list: { Player } = players_sig:peek()
     local next_list: { Player } = {}
     local changed = false
     for _, p in ipairs(list) do
@@ -179,7 +178,7 @@ local function art_cache_dir(): string
 end
 
 local function prune_art_cache(cache_dir: string, keep_path: string)
-    local files = fs.list(cache_dir)
+    local files: { string }? = fs.list(cache_dir)
     if type(files) ~= "table" or #files <= MAX_CACHED_COVERS then
         return
     end
@@ -194,7 +193,7 @@ local function prune_art_cache(cache_dir: string, keep_path: string)
             }
         end
     end
-    table.sort(entries, function(a, b)
+    table.sort(entries, function(a: { mtime: number }, b: { mtime: number })
         return a.mtime < b.mtime
     end)
     local to_remove = #files - MAX_CACHED_COVERS
@@ -216,20 +215,16 @@ local function resolve_art_path(url: string): string
     if url:sub(1, 1) == "/" then
         return url
     end
-    if art_cache[url] ~= nil and fs.exists(art_cache[url]) then
-        return art_cache[url]
-    end
     if url:sub(1, 7) == "http://" or url:sub(1, 8) == "https://" then
         local cache_dir = art_cache_dir()
-        ensure_dir(cache_dir)
         local target = cache_dir .. "/" .. hash_url(url)
         if fs.exists(target) then
-            art_cache[url] = target
             return target
         end
         if not downloading[url] then
+            ensure_dir(cache_dir)
             downloading[url] = true
-            net.get(url, function(ok: boolean, res: any)
+            local queued = net.get(url, function(ok: boolean, res: any)
                 downloading[url] = nil
                 if
                     ok
@@ -240,9 +235,8 @@ local function resolve_art_path(url: string): string
                     and #res.body > 0
                     and fs.write(target, res.body)
                 then
-                    art_cache[url] = target
                     prune_art_cache(cache_dir, target)
-                    local list = players_sig:peek()
+                    local list: { Player } = players_sig:peek()
                     local next_list: { Player } = {}
                     local changed = false
                     for _, p in ipairs(list) do
@@ -266,13 +260,16 @@ local function resolve_art_path(url: string): string
                     end
                 end
             end)
+            if not queued then
+                downloading[url] = nil
+            end
         end
     end
     return ""
 end
 
 local function poll_positions()
-    local list = players_sig:peek()
+    local list: { Player } = players_sig:peek()
     for _, p in ipairs(list) do
         if p.active and p.playing and p.name ~= "" then
             local target_name = p.name
@@ -350,7 +347,7 @@ local function refresh_players_from_dbus()
 
         table.sort(found)
         local prev_by_name: { [string]: Player } = {}
-        for _, p in ipairs(players_sig:peek()) do
+        for _, p in ipairs(players_sig:peek() :: { Player }) do
             prev_by_name[p.name] = p
         end
 
@@ -369,9 +366,8 @@ local function refresh_players_from_dbus()
                     local title = if type(meta["xesam:title"]) == "string" then meta["xesam:title"] else ""
                     local status = if type(props.PlaybackStatus) == "string" then props.PlaybackStatus else "Stopped"
                     local art_url = if type(meta["mpris:artUrl"]) == "string" then meta["mpris:artUrl"] else ""
-                    local tid = if type(meta["mpris:trackid"]) == "string" and meta["mpris:trackid"]:sub(1, 1) == "/"
-                        then meta["mpris:trackid"]
-                        else ""
+                    local track_id = meta["mpris:trackid"]
+                    local tid = if type(track_id) == "string" and track_id:sub(1, 1) == "/" then track_id else ""
                     local pos_us = tonumber(props.Position)
                     local len_us = tonumber(meta["mpris:length"])
                     local vol_raw = tonumber(props.Volume)
@@ -501,7 +497,7 @@ local function start_watcher()
     end)
     refresh_players_from_dbus()
     poll_timer = time.every(1000, function()
-        local list = players_sig:peek()
+        local list: { Player } = players_sig:peek()
         local any_playing = false
         for _, p in ipairs(list) do
             if p.playing then
@@ -521,7 +517,7 @@ local function find_player(player_name: string?): Player?
         local cur = data_sig:peek()
         return if cur.active then cur else nil
     end
-    for _, p in ipairs(players_sig:peek()) do
+    for _, p in ipairs(players_sig:peek() :: { Player }) do
         if p.name == target then
             return p
         end

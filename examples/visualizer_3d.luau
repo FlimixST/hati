@@ -90,9 +90,9 @@ local outer_proto = assert(s:box({
     visible = false,
 }))
 
-local bar_xforms = {}
-local cap_xforms = {}
-local outer_xforms = {}
+local bar_xforms: { scene.NodeOptions } = {}
+local cap_xforms: { scene.NodeOptions } = {}
+local outer_xforms: { scene.NodeOptions } = {}
 local meta = {}
 for i = 1, BANDS do
     local frac = (i - 1) / BANDS
@@ -237,13 +237,18 @@ local function update(dt: number)
 end
 
 local last_t = 0
-local next_t = 0
-local fps_last = 0
 local windows = {}
 local outputs = ui.outputs()
-local targets: { string? } = if #outputs == 0 then { nil } else outputs :: any
 
-for _, name in ipairs(targets) do
+-- All outputs share a scene and receive the same timestamp for each step.
+local function on_frame(seconds: number, _dt: number)
+    if seconds <= last_t then return end
+    local dt = if last_t > 0 then seconds - last_t else 1 / 60
+    last_t = seconds
+    update(math.min(dt, 0.05))
+end
+
+for i = 1, math.max(1, #outputs) do
     table.insert(windows, ui.window({
         layer = "background",
         anchor = { "top", "bottom", "left", "right" },
@@ -252,23 +257,9 @@ for _, name in ipairs(targets) do
         height = 1080,
         background = "#060711",
         namespace = "hati-visualizer-3d",
-        output = name,
+        output = outputs[i],
         scene = s,
-        on_frame = function(seconds, _)
-            if next_t > 0 and seconds + 0.0005 < next_t then return end
-            local dt = if last_t > 0 then (seconds - last_t) else (1 / 60)
-            last_t = seconds
-            if next_t == 0 or seconds - next_t > (1 / 60) then
-                next_t = seconds + (1 / 60)
-            else
-                next_t += (1 / 60)
-            end
-            update(math.min(dt, 0.05))
-            if seconds - fps_last >= 1.0 then
-                fps_last = seconds
-                print(string.format("fps: %.1f", s:fps()))
-            end
-        end,
+        on_frame = on_frame,
     }))
 end
 

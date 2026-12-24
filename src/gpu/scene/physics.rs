@@ -39,6 +39,10 @@ impl PhysicsStore {
         }
     }
 
+    pub(super) fn is_active(&self) -> bool {
+        self.enabled && self.bodies.values().any(|body| body.motion == MotionType::Dynamic)
+    }
+
     fn ensure_world(&mut self) -> &mut WorldPhysics {
         self.world
             .get_or_insert_with(|| WorldPhysics::new(DEFAULT_GRAVITY))

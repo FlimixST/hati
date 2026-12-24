@@ -206,15 +206,14 @@ impl ProcessInner {
                 Ok(n) => child.stdin_pos += n,
                 Err(Errno::INTR) => continue,
                 Err(Errno::AGAIN) => {
-                    if child.stdin_token.is_none() {
-                        if let Ok(tok) = self
+                    if child.stdin_token.is_none()
+                        && let Ok(tok) = self
                             .reactor
                             .borrow_mut()
                             .add_fd(fd.as_raw_fd(), EventFlags::OUT)
-                        {
-                            child.stdin_token = Some(tok);
-                            self.tokens.insert(tok, (id, WatchKind::Stdin));
-                        }
+                    {
+                        child.stdin_token = Some(tok);
+                        self.tokens.insert(tok, (id, WatchKind::Stdin));
                     }
                     return;
                 }
@@ -570,7 +569,7 @@ fn create_child_handle(
             "kill",
             lua.create_function(move |_, (_self, sig): (Value, Value)| {
                 let sig = match sig {
-                    Value::Integer(i) if (1..=63).contains(&i) => i as i32,
+                    Value::Integer(i) if (1..=63).contains(&i) => i,
                     Value::Number(f) if f.is_finite() && (1.0..=63.0).contains(&f) => f as i32,
                     _ => libc::SIGTERM,
                 };
@@ -648,12 +647,11 @@ fn parse_argv(argv_val: Value) -> Result<Vec<String>, String> {
 }
 
 fn apply_cwd(cmd: &mut Command, opts_val: Option<&Table>) {
-    if let Some(opts) = opts_val {
-        if let Ok(Value::String(cwd)) = opts.get::<Value>("cwd") {
-            if let Ok(dir) = cwd.to_str() {
-                cmd.current_dir(&*dir);
-            }
-        }
+    if let Some(opts) = opts_val
+        && let Ok(Value::String(cwd)) = opts.get::<Value>("cwd")
+        && let Ok(dir) = cwd.to_str()
+    {
+        cmd.current_dir(&*dir);
     }
 }
 

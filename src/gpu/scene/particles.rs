@@ -36,6 +36,11 @@ impl ParticleStore {
         &self.pool
     }
 
+    pub(super) fn is_active(&self) -> bool {
+        self.handles.values().any(|entry| entry.rate > 0.0)
+            || self.pool.iter().any(|(_, system)| system.count() > 0)
+    }
+
     pub(super) fn step(&mut self, dt: f32) -> bool {
         if self.handles.is_empty() {
             return false;

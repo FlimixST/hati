@@ -253,6 +253,8 @@ export type Node = {
     bounds: (self: Node) -> Bounds?,
     morphs: (self: Node) -> { string },
     materials: (self: Node) -> { string },
+    -- For shared primitives use tint for per-instance color and emission.
+    -- Set other material properties and shaders before cloning.
     material: ((self: Node, opts: MaterialOptions) -> Node) & ((self: Node, index: number, opts: MaterialOptions) -> Node),
     tint: (self: Node, opts_or_color: Color | TintOptions) -> Node,
     shader: (self: Node, sh: Shader?, mat_index: number?) -> Node,

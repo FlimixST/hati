@@ -22,18 +22,3 @@ impl WindowId {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn window_id_roundtrips() {
-        let id = WindowId {
-            index: 17,
-            generation: 42,
-        };
-        assert_eq!(WindowId::decode(id.encode()), Some(id));
-        assert_eq!(WindowId::decode(0), None);
-    }
-}

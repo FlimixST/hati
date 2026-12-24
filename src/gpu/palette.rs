@@ -158,34 +158,14 @@ mod tests {
 
     #[test]
     fn extract_seed_picks_dominant_vibrant_accent() {
-        let mut img = [0u8; 16 * 16 * 4];
-        for i in 0..(16 * 16) {
-            let off = i * 4;
-            if i < 160 {
-                img[off] = 32;
-                img[off + 1] = 34;
-                img[off + 2] = 38;
-                img[off + 3] = 255;
-            } else {
-                img[off] = 64;
-                img[off + 1] = 140;
-                img[off + 2] = 240;
-                img[off + 3] = 255;
-            }
-        }
+        let mut img = [32, 34, 38, 255].repeat(160);
+        img.extend([64, 140, 240, 255].repeat(96));
         assert_eq!(extract_seed_from_rgba(&img, 16, 16), [64, 140, 240]);
     }
 
     #[test]
     fn extract_seed_falls_back_to_default_for_grayscale() {
-        let mut img = [0u8; 4 * 4 * 4];
-        for i in 0..16 {
-            let off = i * 4;
-            img[off] = 100;
-            img[off + 1] = 100;
-            img[off + 2] = 100;
-            img[off + 3] = 255;
-        }
+        let img = [100, 100, 100, 255].repeat(16);
         assert_eq!(extract_seed_from_rgba(&img, 4, 4), DEFAULT_SEED);
     }
 }
