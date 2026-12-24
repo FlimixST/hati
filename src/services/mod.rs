@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod audio_monitor;
 pub mod dbus;
 pub mod fs;
 pub mod ipc;

@@ -1,0 +1,163 @@
+--!strict
+
+local ui = require("@hati/ui")
+local audio = require("@hati/audio")
+local scene = require("@hati/scene")
+
+local BANDS = 36
+local INNER_R = 3.8
+local OUTER_R = 5.4
+
+audio.monitor.start({ bands = BANDS, smoothing = 0.74, waveform = BANDS, source = "default" })
+
+local function grad(t: number): { number }
+    local r = math.floor(36 + t * 219)
+    local g = math.floor(220 - t * 150)
+    local b = math.floor(255 - t * 80)
+    return { r, g, b, 255 }
+end
+
+local s = scene.new({
+    bg = "#000000",
+    msaa = 1,
+    shadows = false,
+    sky = { enabled = false, ibl = 0.0 },
+    camera = { orbit = { target = { 0, 1.4, 0 }, distance = 11.2, yaw = 0, pitch = 13 }, fov = 40 },
+    sun = { dir = { -0.35, -0.7, -0.5 }, color = "#000000", intensity = 0.0, ambient = "#000000" },
+    post = {
+        tone = "aces",
+        exposure = 1.0,
+        bloom_threshold = 0.7,
+        bloom = 0.45,
+        saturation = 1.25,
+        vignette = 0.45,
+    },
+})
+
+-- Zero far-field floor radiance matches pure-black bg, leaving only the neon pool of light.
+s:plane({
+    size = 300,
+    color = "#080a18",
+    roughness = 0.65,
+    metallic = 0.05,
+})
+
+local bass_light = assert(s:light({ kind = "point", pos = { 0, 1.8, 0 }, color = "#ff3b9a", intensity = 2.5, range = 20 }))
+local rim_a = assert(s:light({ kind = "point", pos = { -7, 2.6, 5 }, color = "#2ee2ff", intensity = 2.2, range = 26 }))
+local rim_b = assert(s:light({ kind = "point", pos = { 7, 2.6, -5 }, color = "#a855f7", intensity = 2.0, range = 26 }))
+
+local bars = {}
+local outer = {}
+for i = 1, BANDS do
+    local frac = (i - 1) / BANDS
+    local angle = frac * math.pi * 2
+    local mirror = 1.0 - math.abs(frac * 2.0 - 1.0)
+    local col = grad(mirror)
+
+    local ix, iz = math.cos(angle) * INNER_R, math.sin(angle) * INNER_R
+    local bar = assert(s:box({
+        size = { 0.22, 1.0, 0.34 },
+        pos = { ix, 0.2, iz },
+        rot = { 0, -math.deg(angle), 0 },
+        color = "#0e1020",
+        emissive = col,
+        emissive_strength = 1.05,
+        roughness = 0.25,
+        metallic = 0.2,
+    }))
+    local cap = assert(s:box({
+        size = { 0.24, 0.07, 0.36 },
+        pos = { ix, 0.5, iz },
+        rot = { 0, -math.deg(angle), 0 },
+        color = col,
+        emissive = col,
+        emissive_strength = 1.75,
+        roughness = 0.15,
+    }))
+    bars[i] = {
+        node = bar,
+        cap = cap,
+        x = ix,
+        z = iz,
+        band = math.clamp(math.floor(mirror * (BANDS * 0.85)) + 1, 1, BANDS),
+        peak = 0.3,
+    }
+
+    local ox, oz = math.cos(angle) * OUTER_R, math.sin(angle) * OUTER_R
+    local tick = assert(s:box({
+        size = { 0.12, 1.0, 0.12 },
+        pos = { ox, 0.2, oz },
+        rot = { 0, -math.deg(angle), 0 },
+        color = col,
+        emissive = col,
+        emissive_strength = 1.1,
+        roughness = 0.25,
+    }))
+    outer[i] = { node = tick, x = ox, z = oz }
+end
+
+local t, yaw, pulse = 0, 0, 0
+
+local function update(dt: number)
+    t += dt
+    local m = audio.monitor.read()
+    yaw += dt * (9 + m.bass * 18)
+    pulse = if m.beat then 1.0 else math.max(0, pulse - dt * 4.5)
+
+    for i = 1, BANDS do
+        local b = bars[i]
+        local idle = 0.05 + 0.03 * math.sin(t * 2.2 + i * 0.35)
+        local h = 0.18 + math.max(m.bands[b.band] or 0, idle) * 4.4
+        b.node:scale(1, h, 1):pos(b.x, h * 0.5, b.z)
+
+        b.peak = if h + 0.16 > b.peak then (h + 0.16) else math.max(h + 0.16, b.peak - dt * 2.4)
+        b.cap:pos(b.x, b.peak, b.z)
+
+        local o = outer[i]
+        local wf = math.abs(m.waveform[i] or 0)
+        local oh = 0.12 + wf * 2.4 + idle * 0.6
+        o.node:scale(1, oh, 1):pos(o.x, oh * 0.5, o.z)
+    end
+
+    local la = t * 0.45
+    bass_light:intensity(2.0 + m.bass * 5.0 + pulse * 2.5)
+    rim_a:pos(math.cos(la) * 7.5, 2.4 + m.treble * 1.6, math.sin(la) * 7.5):intensity(1.8 + m.treble * 2.4)
+    rim_b:pos(math.cos(la + math.pi) * 7.5, 2.4 + m.mid * 1.6, math.sin(la + math.pi) * 7.5):intensity(1.8 + m.mid * 2.4)
+
+    s:post({ bloom = 0.42 + m.bass * 0.2 + pulse * 0.15 })
+    s:camera({
+        orbit = {
+            target = { 0, 1.35 + m.bass * 0.25, 0 },
+            yaw = yaw,
+            pitch = 10 + math.sin(t * 0.35) * 4 + m.mid * 4,
+            distance = 11.2 - m.bass * 1.2 - pulse * 0.3,
+        },
+    })
+end
+
+local last_t = 0
+local windows = {}
+local outputs = ui.outputs()
+local targets: { string? } = if #outputs == 0 then { nil } else outputs :: any
+
+for _, name in ipairs(targets) do
+    table.insert(windows, ui.window({
+        layer = "background",
+        anchor = { "top", "bottom", "left", "right" },
+        exclusive_zone = -1,
+        width = 1920,
+        height = 1080,
+        background = "#060711",
+        namespace = "hati-visualizer-3d",
+        output = name,
+        scene = s,
+        on_frame = function(seconds, _)
+            local dt = if last_t > 0 then (seconds - last_t) else (1 / 60)
+            if dt < (1 / 180) then return end
+            last_t = seconds
+            update(math.min(dt, 0.05))
+        end,
+    }))
+end
+
+return windows

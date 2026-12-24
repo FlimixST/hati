@@ -28,6 +28,7 @@ use spa::sys;
 use spa::utils::dict::DictRef;
 
 use crate::runtime::{Waker, vm};
+use crate::services::audio_monitor::{AudioMonitor, MonitorConfig, MonitorSource};
 
 pub const VOLUME_MAX: u16 = 500;
 const CHANNELS_MAX: usize = 64;
@@ -136,6 +137,7 @@ struct AudioInner {
     next_watcher_id: u64,
     watchers: Vec<WatcherEntry>,
     mixer_watchers: Vec<WatcherEntry>,
+    monitor: AudioMonitor,
 }
 
 impl AudioInner {
@@ -445,6 +447,7 @@ impl AudioService {
                 next_watcher_id: 1,
                 watchers: Vec::new(),
                 mixer_watchers: Vec::new(),
+                monitor: AudioMonitor::new(),
             })),
         }
     }
@@ -688,6 +691,97 @@ impl AudioService {
             )?;
         }
 
+        {
+            let inner_c = Rc::clone(&inner);
+            tbl.set(
+                "monitor_start",
+                lua.create_function(move |lua, opts: Option<Table>| -> LuaResult<MultiValue> {
+                    let mut cfg = MonitorConfig::default();
+                    if let Some(t) = opts {
+                        if let Ok(LuaValue::Integer(n)) = t.raw_get::<LuaValue>("bands") {
+                            cfg.bands = n.max(1) as usize;
+                        } else if let Ok(LuaValue::Number(n)) = t.raw_get::<LuaValue>("bands")
+                            && n.is_finite()
+                            && n >= 1.0
+                        {
+                            cfg.bands = n as usize;
+                        }
+                        if let Ok(LuaValue::Number(s)) = t.raw_get::<LuaValue>("smoothing")
+                            && s.is_finite()
+                        {
+                            cfg.smoothing = s as f32;
+                        } else if let Ok(LuaValue::Integer(s)) = t.raw_get::<LuaValue>("smoothing")
+                        {
+                            cfg.smoothing = s as f32;
+                        }
+                        if let Ok(LuaValue::Integer(w)) = t.raw_get::<LuaValue>("waveform") {
+                            cfg.waveform_len = w.max(16) as usize;
+                        }
+                        match t.raw_get::<LuaValue>("source") {
+                            Ok(LuaValue::String(s)) => {
+                                if let Ok(s) = s.to_str() {
+                                    cfg.source = match &*s {
+                                        "default" | "sink" => MonitorSource::DefaultSink,
+                                        "mic" | "source" => MonitorSource::DefaultMic,
+                                        other => MonitorSource::Target(other.to_string()),
+                                    };
+                                }
+                            }
+                            Ok(LuaValue::Integer(id)) if id > 0 => {
+                                cfg.source = MonitorSource::Target(id.to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                    let res = inner_c.borrow_mut().monitor.start(cfg);
+                    match res {
+                        Ok(()) => Ok(MultiValue::from_vec(vec![LuaValue::Boolean(true)])),
+                        Err(err) => vm::nil_err(lua, err),
+                    }
+                })?,
+            )?;
+        }
+
+        {
+            let inner_c = Rc::clone(&inner);
+            tbl.set(
+                "monitor_stop",
+                lua.create_function(move |_, ()| {
+                    inner_c.borrow_mut().monitor.stop();
+                    Ok(true)
+                })?,
+            )?;
+        }
+
+        {
+            let inner_c = Rc::clone(&inner);
+            tbl.set(
+                "monitor_read",
+                lua.create_function(move |lua, ()| {
+                    let frame = inner_c.borrow().monitor.read();
+                    let out = lua.create_table_with_capacity(0, 9)?;
+                    out.set("active", frame.active)?;
+                    out.set("bass", frame.bass)?;
+                    out.set("mid", frame.mid)?;
+                    out.set("treble", frame.treble)?;
+                    out.set("rms", frame.rms)?;
+                    out.set("peak", frame.peak)?;
+                    out.set("beat", frame.beat)?;
+                    let bands = lua.create_table_with_capacity(frame.bands.len(), 0)?;
+                    for (i, &v) in frame.bands.iter().enumerate() {
+                        bands.raw_set(i + 1, v)?;
+                    }
+                    out.set("bands", bands)?;
+                    let wf = lua.create_table_with_capacity(frame.waveform.len(), 0)?;
+                    for (i, &v) in frame.waveform.iter().enumerate() {
+                        wf.raw_set(i + 1, v)?;
+                    }
+                    out.set("waveform", wf)?;
+                    Ok(out)
+                })?,
+            )?;
+        }
+
         Ok(tbl)
     }
 
@@ -771,6 +865,7 @@ impl AudioService {
 
     pub fn shutdown(&mut self) {
         let mut st = self.inner.borrow_mut();
+        st.monitor.stop();
         st.watchers.clear();
         st.mixer_watchers.clear();
         st.disconnect();

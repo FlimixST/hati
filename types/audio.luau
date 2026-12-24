@@ -52,11 +52,37 @@ export type AudioMixer = {
     stop: () -> (),
 }
 
+export type AudioMonitorOptions = {
+    bands: number?,
+    smoothing: number?,
+    waveform: number?,
+    source: ("default" | "mic" | string | number)?,
+}
+
+export type AudioMonitorFrame = {
+    active: boolean,
+    bands: { number },
+    waveform: { number },
+    bass: number,
+    mid: number,
+    treble: number,
+    rms: number,
+    peak: number,
+    beat: boolean,
+}
+
+export type AudioMonitor = {
+    start: (opts: AudioMonitorOptions?) -> (boolean, string?),
+    stop: () -> (),
+    read: () -> AudioMonitorFrame,
+}
+
 export type Audio = {
     snapshot: state.ReadonlySignal<AudioSnapshot>,
     toggle_mute: () -> boolean,
     adjust_volume: (delta: number, limit: number?) -> boolean,
     mixer: AudioMixer,
+    monitor: AudioMonitor,
 }
 
 return (nil :: any) :: Audio

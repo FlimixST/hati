@@ -290,4 +290,24 @@ end
 
 audio.mixer = mixer
 
+local monitor = {}
+
+function monitor.start(opts: { [string]: any }?): (boolean, string?)
+    local ok, err = raw.monitor_start(opts)
+    if not ok then
+        return false, err
+    end
+    return true, nil
+end
+
+function monitor.stop()
+    raw.monitor_stop()
+end
+
+function monitor.read(): any
+    return raw.monitor_read()
+end
+
+audio.monitor = monitor
+
 return audio
