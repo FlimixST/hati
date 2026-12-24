@@ -45,7 +45,7 @@ Even at this early stage, `hati` is already driving my daily desktop shell:
 
 What is still missing or rough:
 - **3D scenes (`@hati/scene`) are experimental and unfinished** - core rendering, models, and animations work, but not everything from `mani` is exposed yet (particles, custom shaders, runtime material edits, async model loading) and GPU/CPU optimization is still ongoing
-- **More compositor backends** under `@hati/wm` (right now `skoll` and generic `wayland` backends are included; the shared `@hati/wm` interface is kept generic so Hyprland, Niri, and Sway backends can be added incrementally)
+- **More compositor backends** under `@hati/wm` (`skoll`, `hyprland`, and generic `wayland` backends are included; the shared `@hati/wm` interface is kept generic so Niri, Sway, etc. can be added incrementally)
 - **API stability and complete Luau types** (expect breaking changes as the SDK settles)
 
 ## Requirements
@@ -149,7 +149,7 @@ Luau SDK batteries:
 - `@hati/notifications`, `@hati/tray` - `org.freedesktop.Notifications` and SNI/`dbusmenu` tray
 - `@hati/apps` - `.desktop` index, search, and launch
 - `@hati/hotkeys` - global hotkeys via `xx-hotkey-v1` and `hyprland-global-shortcuts-v1`
-- `@hati/wm` - shared WM interface and window previews (`skoll` and generic `wayland` backends)
+- `@hati/wm` - shared WM interface and window previews (`skoll`, `hyprland`, and generic `wayland` backends, plus Hyprland-specific IPC under `@hati/wm/hyprland`)
 
 Luau type definitions live in `types/` (aliased as `@hati` in `.luaurc`).
 
