@@ -17,12 +17,57 @@ local function parse_rgb(value: any): { number }?
     return { c[1], c[2], c[3] }
 end
 
+local function parse_rgba(value: any): { number }?
+    if value == nil then
+        return nil
+    end
+    local c = color.parse(value, nil)
+    if not c then
+        return nil
+    end
+    return { c[1], c[2], c[3], c[4] }
+end
+
 local function copy_table(src: { [string]: any }): { [string]: any }
     local out: { [string]: any } = {}
     for k, v in pairs(src) do
         out[k] = v
     end
     return out
+end
+
+local function map_material_opts(opts: { [string]: any }): { [string]: any }
+    local needs_copy = (type(opts.parent) == "table" and opts.parent._id ~= nil)
+        or opts.color ~= nil
+        or opts.emissive ~= nil
+    if not needs_copy then
+        return opts
+    end
+    local mapped = copy_table(opts)
+    if type(opts.parent) == "table" and opts.parent._id ~= nil then
+        mapped.parent = opts.parent._id
+    end
+    if opts.color ~= nil then
+        mapped.color = parse_rgba(opts.color)
+    end
+    if opts.emissive ~= nil then
+        mapped.emissive = parse_rgb(opts.emissive)
+    end
+    return mapped
+end
+
+local function map_particle_opts(opts: { [string]: any }): { [string]: any }
+    if opts.color_start == nil and opts.color_end == nil then
+        return opts
+    end
+    local mapped = copy_table(opts)
+    if opts.color_start ~= nil then
+        mapped.color_start = parse_rgba(opts.color_start)
+    end
+    if opts.color_end ~= nil then
+        mapped.color_end = parse_rgba(opts.color_end)
+    end
+    return mapped
 end
 
 local Node = {}
@@ -32,44 +77,74 @@ function Node:set(opts: { [string]: any })
     if type(opts) ~= "table" then
         return self
     end
-    local mapped = opts
-    local needs_copy = (type(opts.parent) == "table" and opts.parent._id ~= nil)
-        or opts.color ~= nil
-        or opts.emissive ~= nil
-    if needs_copy then
-        mapped = copy_table(opts)
-        if type(opts.parent) == "table" and opts.parent._id ~= nil then
-            mapped.parent = opts.parent._id
-        end
-        if opts.color ~= nil then
-            mapped.color = parse_rgb(opts.color)
-        end
-        if opts.emissive ~= nil then
-            mapped.emissive = parse_rgb(opts.emissive)
-        end
-    end
-    native.node_set(self._scene._id, self._id, mapped)
+    native.node_set(self._scene._id, self._id, map_material_opts(opts))
     return self
 end
 
 function Node:pos(x: number, y: number, z: number)
-    native.node_set(self._scene._id, self._id, { pos = { x, y, z } })
+    native.node_pos(self._scene._id, self._id, x, y, z)
     return self
 end
 
 function Node:rot(pitch: number, yaw: number, roll: number)
-    native.node_set(self._scene._id, self._id, { rot = { pitch, yaw, roll } })
+    native.node_rot(self._scene._id, self._id, pitch, yaw, roll)
     return self
 end
 
 function Node:scale(sx: number, sy: number?, sz: number?)
-    local s: any = if sy ~= nil then { sx, sy, sz or sy } else sx
-    native.node_set(self._scene._id, self._id, { scale = s })
+    native.node_scale(self._scene._id, self._id, sx, sy, sz)
     return self
 end
 
 function Node:visible(v: boolean)
-    native.node_set(self._scene._id, self._id, { visible = v })
+    native.node_visible(self._scene._id, self._id, v)
+    return self
+end
+
+function Node:look_at(x: number, y: number, z: number)
+    native.node_look_at(self._scene._id, self._id, x, y, z)
+    return self
+end
+
+function Node:get_pos(): (number, number, number)
+    return native.node_get_pos(self._scene._id, self._id)
+end
+
+function Node:get_rot(): (number, number, number)
+    return native.node_get_rot(self._scene._id, self._id)
+end
+
+function Node:get_scale(): (number, number, number)
+    return native.node_get_scale(self._scene._id, self._id)
+end
+
+function Node:bounds(): { min: { number }, max: { number } }?
+    return native.node_bounds(self._scene._id, self._id)
+end
+
+function Node:morphs(): { string }
+    return native.node_morphs(self._scene._id, self._id) or {}
+end
+
+function Node:materials(): { string }
+    return native.node_materials(self._scene._id, self._id) or {}
+end
+
+function Node:material(index_or_opts: any, opts: { [string]: any }?)
+    if type(index_or_opts) == "table" then
+        native.node_material(self._scene._id, self._id, map_material_opts(index_or_opts))
+    elseif type(index_or_opts) == "number" and type(opts) == "table" then
+        native.node_material(self._scene._id, self._id, index_or_opts, map_material_opts(opts))
+    end
+    return self
+end
+
+function Node:shader(sh: any?, mat_index: number?)
+    local sid: number? = if type(sh) == "table" and sh._id ~= nil
+        then sh._id
+        elseif type(sh) == "number" then sh
+        else nil
+    native.node_shader(self._scene._id, self._id, sid, mat_index)
     return self
 end
 
@@ -155,6 +230,64 @@ end
 
 function Light:remove(): boolean
     return native.light_remove(self._scene._id, self._id) == true
+end
+
+local Particles = {}
+Particles.__index = Particles
+
+function Particles:burst(count: number, opts: { [string]: any }?)
+    local mapped = if type(opts) == "table" then map_particle_opts(opts) else nil
+    native.particles_burst(self._scene._id, self._id, count, mapped)
+    return self
+end
+
+function Particles:set(opts: { [string]: any })
+    if type(opts) == "table" then
+        native.particles_set(self._scene._id, self._id, map_particle_opts(opts))
+    end
+    return self
+end
+
+function Particles:pos(x: number, y: number, z: number)
+    native.particles_set(self._scene._id, self._id, { pos = { x, y, z } })
+    return self
+end
+
+function Particles:rate(v: number)
+    native.particles_set(self._scene._id, self._id, { rate = v })
+    return self
+end
+
+function Particles:visible(v: boolean)
+    native.particles_set(self._scene._id, self._id, { visible = v })
+    return self
+end
+
+function Particles:clear()
+    native.particles_clear(self._scene._id, self._id)
+    return self
+end
+
+function Particles:count(): number
+    return native.particles_count(self._scene._id, self._id) or 0
+end
+
+function Particles:remove(): boolean
+    return native.particles_remove(self._scene._id, self._id) == true
+end
+
+local Shader = {}
+Shader.__index = Shader
+
+function Shader:remove(): boolean
+    return native.unregister_shader(self._scene._id, self._id) == true
+end
+
+local PostShader = {}
+PostShader.__index = PostShader
+
+function PostShader:remove(): boolean
+    return native.unregister_post_shader(self._scene._id, self._id) == true
 end
 
 local Scene = {}
@@ -252,6 +385,22 @@ function Scene:env(path: string?)
     return self
 end
 
+function Scene:fog(opts: any)
+    if type(opts) == "boolean" then
+        native.set_fog(self._id, opts)
+        return self
+    end
+    if type(opts) ~= "table" then
+        return self
+    end
+    local out = copy_table(opts)
+    if opts.color ~= nil then
+        out.color = parse_rgb(opts.color)
+    end
+    native.set_fog(self._id, out)
+    return self
+end
+
 function Scene:post(opts: { [string]: any })
     if type(opts) ~= "table" then
         return self
@@ -259,6 +408,9 @@ function Scene:post(opts: { [string]: any })
     local out = copy_table(opts)
     if opts.tint ~= nil then
         out.tint = parse_rgb(opts.tint)
+    end
+    if type(opts.shader) == "table" and opts.shader._id ~= nil then
+        out.shader = opts.shader._id
     end
     native.set_post(self._id, out)
     return self
@@ -293,19 +445,7 @@ function Scene:add(path: string, opts: { [string]: any }?): (any?, string?)
 end
 
 local function add_primitive(self: any, kind: string, opts: { [string]: any }?): (any?, string?)
-    local mapped: { [string]: any }? = nil
-    if type(opts) == "table" then
-        mapped = copy_table(opts)
-        if type(opts.parent) == "table" and opts.parent._id ~= nil then
-            mapped.parent = opts.parent._id
-        end
-        if opts.color ~= nil then
-            mapped.color = parse_rgb(opts.color)
-        end
-        if opts.emissive ~= nil then
-            mapped.emissive = parse_rgb(opts.emissive)
-        end
-    end
+    local mapped: { [string]: any }? = if type(opts) == "table" then map_material_opts(opts) else nil
     local node_id, err = native.add_primitive(self._id, kind, mapped)
     if not node_id then
         return nil, err
@@ -326,8 +466,76 @@ function Scene:sphere(opts: { [string]: any }?): (any?, string?)
     return add_primitive(self, "sphere", opts)
 end
 
+function Scene:cylinder(opts: { [string]: any }?): (any?, string?)
+    return add_primitive(self, "cylinder", opts)
+end
+
 function Scene:plane(opts: { [string]: any }?): (any?, string?)
     return add_primitive(self, "plane", opts)
+end
+
+function Scene:group(opts: { [string]: any }?): (any?, string?)
+    local mapped: { [string]: any }? = if type(opts) == "table" then map_material_opts(opts) else nil
+    local node_id, err = native.add_group(self._id, mapped)
+    if not node_id then
+        return nil, err
+    end
+    local node = setmetatable({
+        _id = node_id,
+        _scene = self,
+    }, Node)
+    self._nodes[node_id] = node
+    return node, nil
+end
+
+function Scene:mesh(opts: { [string]: any }): (any?, string?)
+    if type(opts) ~= "table" then
+        return nil, "expected mesh options"
+    end
+    local node_id, err = native.add_mesh(self._id, map_material_opts(opts))
+    if not node_id then
+        return nil, err
+    end
+    local node = setmetatable({
+        _id = node_id,
+        _scene = self,
+    }, Node)
+    self._nodes[node_id] = node
+    return node, nil
+end
+
+function Scene:shader(source_or_path: string, opts: { [string]: any }?): (any?, string?)
+    local shader_id, err = native.register_shader(self._id, source_or_path, opts)
+    if not shader_id then
+        return nil, err
+    end
+    return setmetatable({
+        _id = shader_id,
+        _scene = self,
+    }, Shader), nil
+end
+
+function Scene:post_shader(source_or_path: string): (any?, string?)
+    local shader_id, err = native.register_post_shader(self._id, source_or_path)
+    if not shader_id then
+        return nil, err
+    end
+    return setmetatable({
+        _id = shader_id,
+        _scene = self,
+    }, PostShader), nil
+end
+
+function Scene:particles(opts: { [string]: any }?): (any?, string?)
+    local mapped = if type(opts) == "table" then map_particle_opts(opts) else nil
+    local pid, err = native.add_particles(self._id, mapped)
+    if not pid then
+        return nil, err
+    end
+    return setmetatable({
+        _id = pid,
+        _scene = self,
+    }, Particles), nil
 end
 
 function Scene:light(opts: { [string]: any }?): (any?, string?)
@@ -353,6 +561,10 @@ function Scene:pick(x: number, y: number, w: number, h: number): any?
         return nil
     end
     return self._nodes[node_id]
+end
+
+function Scene:project(x: number, y: number, z: number, w: number, h: number): (number?, number?, number?)
+    return native.project(self._id, x, y, z, w, h)
 end
 
 function Scene:destroy(): boolean
@@ -381,6 +593,9 @@ function scene_mod.new(opts: { [string]: any }?): any
         end
         if opts.env ~= nil then
             s:env(opts.env)
+        end
+        if opts.fog ~= nil then
+            s:fog(opts.fog)
         end
         if opts.post ~= nil then
             s:post(opts.post)

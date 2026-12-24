@@ -40,6 +40,15 @@ export type SkyOptions = {
     ibl: number?,
 }
 
+export type FogOptions = {
+    enabled: boolean?,
+    color: Color?,
+    start: number?,
+    end_dist: number?,
+    density: number?,
+    mode: ("linear" | "exp" | "exp2")?,
+}
+
 export type PostOptions = {
     tone: ("agx" | "aces" | "none")?,
     bloom: number?,
@@ -58,6 +67,8 @@ export type PostOptions = {
     chromatic: number?,
     glitch: number?,
     grain: number?,
+    shader: (PostShader | boolean)?,
+    params: { number }?,
 }
 
 export type SceneOptions = {
@@ -66,37 +77,110 @@ export type SceneOptions = {
     sun: SunOptions?,
     sky: (boolean | SkyOptions)?,
     env: string?,
+    fog: (boolean | FogOptions)?,
     post: PostOptions?,
     shadows: boolean?,
     msaa: number?,
 }
 
-export type NodeOptions = {
-    pos: Vec3?,
-    rot: Vec3?,
-    scale: (number | Vec3)?,
-    visible: boolean?,
-    parent: (Node | boolean)?,
-    physics: boolean?,
+export type MaterialOptions = {
     color: Color?,
-    emissive: Color?,
-    emissive_strength: number?,
-    roughness: number?,
-    metallic: number?,
-}
-
-export type PrimitiveOptions = NodeOptions & {
-    size: (number | { number })?,
-    radius: number?,
-    color: Color?,
-    texture: string?,
+    opacity: number?,
     emissive: Color?,
     emissive_strength: number?,
     roughness: number?,
     metallic: number?,
     unlit: boolean?,
     transparent: boolean?,
+    double_sided: boolean?,
     cast_shadow: boolean?,
+    receive_shadow: boolean?,
+    params: { number }?,
+}
+
+export type NodeOptions = MaterialOptions & {
+    pos: Vec3?,
+    rot: Vec3?,
+    scale: (number | Vec3)?,
+    visible: boolean?,
+    parent: (Node | boolean)?,
+    physics: boolean?,
+}
+
+export type PrimitiveOptions = NodeOptions & {
+    size: (number | { number })?,
+    radius: number?,
+    height: number?,
+    segments: number?,
+    texture: string?,
+}
+
+export type MeshOptions = NodeOptions & {
+    positions: { number },
+    normals: { number }?,
+    uvs: { number }?,
+    indices: { number }?,
+    texture: string?,
+}
+
+export type ShaderOptions = {
+    cull: ("back" | "front" | "none")?,
+    blend: ("none" | "alpha" | "straight" | "premul" | "premultiplied")?,
+    depth_write: boolean?,
+}
+
+export type ParticleShape = "circle" | "star" | "petal" | "ring" | "smoke"
+
+export type ParticleEmitterOptions = {
+    pos: Vec3?,
+    spread: (number | Vec3)?,
+    vel_min: Vec3?,
+    vel_max: Vec3?,
+    gravity: Vec3?,
+    drag: number?,
+    size_start: number?,
+    size_end: number?,
+    color_start: Color?,
+    color_end: Color?,
+    life_min: number?,
+    life_max: number?,
+    shape: ParticleShape?,
+    rot_min: number?,
+    rot_max: number?,
+    spin_min: number?,
+    spin_max: number?,
+}
+
+export type ParticleOptions = ParticleEmitterOptions & {
+    capacity: number?,
+    seed: number?,
+    additive: boolean?,
+    visible: boolean?,
+    rate: number?,
+}
+
+export type Bounds = {
+    min: Vec3,
+    max: Vec3,
+}
+
+export type Shader = {
+    remove: (self: Shader) -> boolean,
+}
+
+export type PostShader = {
+    remove: (self: PostShader) -> boolean,
+}
+
+export type Particles = {
+    burst: (self: Particles, count: number, opts: ParticleEmitterOptions?) -> Particles,
+    set: (self: Particles, opts: ParticleOptions) -> Particles,
+    pos: (self: Particles, x: number, y: number, z: number) -> Particles,
+    rate: (self: Particles, v: number) -> Particles,
+    visible: (self: Particles, v: boolean) -> Particles,
+    clear: (self: Particles) -> Particles,
+    count: (self: Particles) -> number,
+    remove: (self: Particles) -> boolean,
 }
 
 export type PlayOptions = {
@@ -123,6 +207,15 @@ export type Node = {
     rot: (self: Node, pitch: number, yaw: number, roll: number) -> Node,
     scale: (self: Node, sx: number, sy: number?, sz: number?) -> Node,
     visible: (self: Node, v: boolean) -> Node,
+    look_at: (self: Node, x: number, y: number, z: number) -> Node,
+    get_pos: (self: Node) -> (number, number, number),
+    get_rot: (self: Node) -> (number, number, number),
+    get_scale: (self: Node) -> (number, number, number),
+    bounds: (self: Node) -> Bounds?,
+    morphs: (self: Node) -> { string },
+    materials: (self: Node) -> { string },
+    material: ((self: Node, opts: MaterialOptions) -> Node) & ((self: Node, index: number, opts: MaterialOptions) -> Node),
+    shader: (self: Node, sh: Shader?, mat_index: number?) -> Node,
     parent: (self: Node, parent_node: Node?) -> Node,
     play: (self: Node, clip_or_path: (string | number)?, opts: PlayOptions?) -> (boolean, string?),
     stop: (self: Node) -> Node,
@@ -155,16 +248,24 @@ export type Scene = {
     sun: (self: Scene, opts: SunOptions) -> Scene,
     sky: (self: Scene, opts: boolean | SkyOptions) -> Scene,
     env: (self: Scene, path: string?) -> Scene,
+    fog: (self: Scene, opts: boolean | FogOptions) -> Scene,
     post: (self: Scene, opts: PostOptions) -> Scene,
     shadows: (self: Scene, enabled: boolean) -> Scene,
     msaa: (self: Scene, samples: number) -> Scene,
     add: (self: Scene, path: string, opts: NodeOptions?) -> (Node?, string?),
     box: (self: Scene, opts: PrimitiveOptions?) -> (Node?, string?),
     sphere: (self: Scene, opts: PrimitiveOptions?) -> (Node?, string?),
+    cylinder: (self: Scene, opts: PrimitiveOptions?) -> (Node?, string?),
     plane: (self: Scene, opts: PrimitiveOptions?) -> (Node?, string?),
+    group: (self: Scene, opts: NodeOptions?) -> (Node?, string?),
+    mesh: (self: Scene, opts: MeshOptions) -> (Node?, string?),
+    shader: (self: Scene, source_or_path: string, opts: ShaderOptions?) -> (Shader?, string?),
+    post_shader: (self: Scene, source_or_path: string) -> (PostShader?, string?),
+    particles: (self: Scene, opts: ParticleOptions?) -> (Particles?, string?),
     light: (self: Scene, opts: LightOptions?) -> (Light?, string?),
     step: (self: Scene, dt: number?) -> Scene,
     pick: (self: Scene, x: number, y: number, w: number, h: number) -> Node?,
+    project: (self: Scene, x: number, y: number, z: number, w: number, h: number) -> (number?, number?, number?),
     destroy: (self: Scene) -> boolean,
 }
 

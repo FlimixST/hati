@@ -40,11 +40,11 @@ Even at this early stage, `hati` is already driving my daily desktop shell:
 - Workspace overview grid with live zero-copy Vulkan DMA-BUF window previews and app search/launcher
 - Media controls (MPRIS + cover art), OSD, on-screen keyboard, right sidebar
 - Wallpaper selector, background layer, screen corners, and dynamic color palettes
-- Experimental 3D scenes (`@hati/scene`: glTF/GLB, PMX/VMD + physics, primitives, `ui.viewport`, full-window backdrops) and PipeWire FFT audio monitor (`audio.monitor`)
+- Experimental 3D scenes (`@hati/scene`: glTF/GLB, PMX/VMD + physics, primitives & custom meshes, particles, custom WGSL mesh/post shaders with user uniforms, fog, runtime material edits, `ui.viewport`, full-window backdrops) and PipeWire FFT audio monitor (`audio.monitor`)
 - Safe hot reload on `.luau` file changes
 
 What is still missing or rough:
-- **3D scenes (`@hati/scene`) are experimental and unfinished** - core rendering, models, and animations work, but not everything from `mani` is exposed yet (particles, custom shaders, runtime material edits, async model loading) and GPU/CPU optimization is still ongoing
+- **3D scenes (`@hati/scene`) are still experimental** - core rendering, models, animations, particles, custom WGSL mesh/post shaders, fog, and runtime material edits work, while async model loading, instancing, and general rigid-body physics (`WorldPhysics`) are not exposed yet
 - **More compositor backends** under `@hati/wm` (`skoll`, `hyprland`, and generic `wayland` backends are included; the shared `@hati/wm` interface is kept generic so Niri, Sway, etc. can be added incrementally)
 - **API stability and complete Luau types** (expect breaking changes as the SDK settles)
 
@@ -139,7 +139,7 @@ Native services:
 
 Luau SDK batteries:
 - `@hati/state` - reactive `signal`, `computed`, `effect`, `batch`, `lazy`
-- `@hati/scene` - experimental 3D scenes on `mani` (glTF/PMX/VMD, primitives, camera, lights, post-processing)
+- `@hati/scene` - experimental 3D scenes on `mani` (glTF/PMX/VMD, primitives, procedural meshes, groups, particles, custom WGSL mesh/post shaders, fog, camera, lights, post-processing)
 - `@hati/ui` - windows, popups, Taffy Flexbox layout, springs, text input, window previews, 3D viewports
 - `@hati/m3e` - optional pure-Luau Material 3 Expressive theme, shapes, and widgets
 - `@hati/audio` - PipeWire volume, mute, devices, per-app mixer, and FFT `monitor` spectrum
