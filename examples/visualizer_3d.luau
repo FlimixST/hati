@@ -29,7 +29,7 @@ local function palette_from_cover(art_path: string): (Rgb, Rgb, Rgb)
     local c = m3e.theme({
         wallpaper = if art_path ~= "" then art_path else nil,
         seed = if art_path == "" then "#24dcff" else nil,
-        variant = "vibrant",
+        variant = "tonal_spot",
         mode = "light",
     }).colors
     return c.primary, c.tertiary, c.secondary
