@@ -49,8 +49,8 @@ use shaders::{
 use world::{
     OrbitState, VmdCameraTrack, lua_add_light, lua_create, lua_destroy, lua_fps, lua_light_remove,
     lua_light_set, lua_pick, lua_project, lua_set_bg, lua_set_camera, lua_set_camera_vmd,
-    lua_set_env, lua_set_fog, lua_set_msaa, lua_set_music, lua_set_paused, lua_set_post,
-    lua_set_shadows, lua_set_sky, lua_set_sun, lua_step,
+    lua_set_env, lua_set_fog, lua_set_fps_limit, lua_set_msaa, lua_set_music, lua_set_paused,
+    lua_set_post, lua_set_shadows, lua_set_sky, lua_set_sun, lua_step,
 };
 
 static NEXT_RT_GEN: AtomicU64 = AtomicU64::new(100);
@@ -208,9 +208,11 @@ struct SceneInstance {
     fps_window_s: f32,
     fps_frames: u32,
     paused: bool,
+    fps_limit: Option<f32>,
     last_render_frame: u64,
     last_auto_step_s: f64,
     revision: u64,
+    backdrop_last_rev: u64,
     nodes: HashMap<u32, SceneNode>,
     owned_model_refs: HashMap<ModelId, u32>,
     lights: HashMap<u32, LightId>,
@@ -239,9 +241,11 @@ impl SceneInstance {
             fps_window_s: 0.0,
             fps_frames: 0,
             paused: false,
+            fps_limit: None,
             last_render_frame: 0,
             last_auto_step_s: 0.0,
             revision: 1,
+            backdrop_last_rev: 0,
             nodes: HashMap::new(),
             owned_model_refs: HashMap::new(),
             lights: HashMap::new(),
@@ -365,6 +369,16 @@ impl SceneManager {
 
     pub fn has_scene(&self, scene_id: u32) -> bool {
         self.scenes.contains_key(&scene_id)
+    }
+
+    pub fn backdrop_is_active(&self, scene_id: u32) -> bool {
+        let Some(scene) = self.scenes.get(&scene_id) else {
+            return false;
+        };
+        if !scene.paused {
+            return true;
+        }
+        scene.backdrop_rt.is_none() || scene.backdrop_last_rev != scene.revision
     }
 
     /// Renders a scene into its offscreen viewport texture when resized or dirty, returning the view and opacity flag.
@@ -491,12 +505,16 @@ impl SceneManager {
             .set_msaa_samples(dev, rt, msaa_samples)
             .map_err(|e| CompositorError::LayerHook(e.to_string()))?;
 
+        let min_step_s = match scene.fps_limit {
+            Some(fps) if fps > 0.0 => 1.0 / f64::from(fps),
+            _ => MIN_BACKDROP_STEP_SECONDS,
+        };
         let due_for_step = rt_changed
             || scene.last_auto_step_s == 0.0
-            || (now_s - scene.last_auto_step_s) >= MIN_BACKDROP_STEP_SECONDS;
+            || (now_s - scene.last_auto_step_s) >= min_step_s;
         if (scene.last_render_frame != frame_id && due_for_step) || rt_changed {
             let dt = if scene.last_auto_step_s > 0.0 {
-                (now_s - scene.last_auto_step_s).clamp(0.0, 0.05) as f32
+                (now_s - scene.last_auto_step_s).clamp(0.0, 0.1) as f32
             } else {
                 0.0
             };
@@ -504,15 +522,18 @@ impl SceneManager {
             if !scene.paused {
                 step_scene(scene, Some((dev, renderer)), dt);
             }
-            renderer.shadows_enabled = scene.shadows_enabled;
-            let rt = scene.backdrop_rt.as_ref().unwrap();
-            renderer.render_offscreen(
-                dev,
-                rt,
-                &mut scene.world,
-                Some(scene.particles.pool()),
-                alpha_mode,
-            );
+            if rt_changed || scene.backdrop_last_rev != scene.revision {
+                renderer.shadows_enabled = scene.shadows_enabled;
+                let rt = scene.backdrop_rt.as_ref().unwrap();
+                renderer.render_offscreen(
+                    dev,
+                    rt,
+                    &mut scene.world,
+                    Some(scene.particles.pool()),
+                    alpha_mode,
+                );
+                scene.backdrop_last_rev = scene.revision;
+            }
             scene.last_render_frame = frame_id;
         }
 
@@ -541,6 +562,7 @@ impl SceneManager {
         bind!("set_camera_vmd", lua_set_camera_vmd);
         bind!("set_music", lua_set_music);
         bind!("set_paused", lua_set_paused);
+        bind!("set_fps_limit", lua_set_fps_limit);
         bind!("fps", lua_fps);
         bind!("set_sun", lua_set_sun);
         bind!("set_sky", lua_set_sky);
@@ -757,6 +779,8 @@ mod tests {
             local bad_ext_ok, bad_ext_err = s:add_async("model.obj", function() end)
             assert(bad_ext_ok == false and type(bad_ext_err) == "string")
 
+            s:fps_limit(60)
+            s:fps_limit(false)
             s:step(0.016)
             assert(s:pick(100, 100, 200, 200) == nil)
             assert(g:remove() == true)

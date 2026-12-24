@@ -43,6 +43,7 @@ local pal_t = 1.0
 local s = scene.new({
     bg = "#000000",
     msaa = 1,
+    fps_limit = 60,
     shadows = false,
     sky = { enabled = false, ibl = 0.0 },
     camera = { orbit = { target = { 0, 1.4, 0 }, distance = 11.2, yaw = 0, pitch = 13 }, fov = 40 },

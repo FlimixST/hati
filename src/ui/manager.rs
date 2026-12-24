@@ -496,14 +496,28 @@ impl WindowManager {
     }
 
     pub fn has_backdrop(&self, index: usize) -> bool {
-        self.windows
-            .get(index)
-            .is_some_and(|w| w.active && (w.backdrop.is_some() || w.backdrop_scene.is_some()))
+        self.windows.get(index).is_some_and(|w| {
+            if !w.active {
+                return false;
+            }
+            if w.backdrop.is_some() {
+                return true;
+            }
+            w.backdrop_scene
+                .is_some_and(|id| self.scenes.borrow().backdrop_is_active(id))
+        })
     }
 
     pub fn needs_paint(&self, index: usize) -> bool {
         self.windows.get(index).is_some_and(|w| {
-            w.active && (w.dirty || w.backdrop.is_some() || w.backdrop_scene.is_some())
+            if !w.active {
+                return false;
+            }
+            if w.dirty || w.backdrop.is_some() {
+                return true;
+            }
+            w.backdrop_scene
+                .is_some_and(|id| self.scenes.borrow().backdrop_is_active(id))
         })
     }
 

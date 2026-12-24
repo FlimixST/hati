@@ -359,6 +359,26 @@ pub(super) fn lua_set_paused(
     ok_bool(true)
 }
 
+pub(super) fn lua_set_fps_limit(
+    mgr_rc: &Rc<RefCell<SceneManager>>,
+    lua: &Lua,
+    args: MultiValue,
+) -> LuaResult<MultiValue> {
+    let args: Vec<Value> = args.into_iter().collect();
+    let Some(scene_id) = arg_u32(&args, 0) else {
+        return vm::nil_err(lua, "invalid scene");
+    };
+    let mut mgr = mgr_rc.borrow_mut();
+    let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
+        return vm::nil_err(lua, "invalid scene");
+    };
+    scene.fps_limit = match args.get(1) {
+        Some(Value::Boolean(false)) | Some(Value::Nil) => None,
+        _ => arg_f32(&args, 1).filter(|&v| v > 0.0).map(|v| v.clamp(1.0, 240.0)),
+    };
+    ok_bool(true)
+}
+
 pub(super) fn lua_fps(
     mgr_rc: &Rc<RefCell<SceneManager>>,
     _lua: &Lua,

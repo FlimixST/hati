@@ -111,6 +111,7 @@ export type SceneOptions = {
     post: PostOptions?,
     shadows: boolean?,
     msaa: number?,
+    fps_limit: (number | boolean)?,
     physics: (boolean | PhysicsOptions)?,
 }
 
@@ -289,6 +290,7 @@ export type Scene = {
     music: (self: Scene, path: string?, opts: MusicOptions?) -> (boolean, string?),
     fps: (self: Scene) -> number,
     pause: (self: Scene, paused: boolean) -> Scene,
+    fps_limit: (self: Scene, fps: (number | boolean)?) -> Scene,
     sun: (self: Scene, opts: SunOptions) -> Scene,
     sky: (self: Scene, opts: boolean | SkyOptions) -> Scene,
     env: (self: Scene, path: string?) -> Scene,

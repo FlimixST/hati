@@ -388,6 +388,11 @@ function Scene:pause(paused: boolean)
     return self
 end
 
+function Scene:fps_limit(fps: (number | boolean)?)
+    native.set_fps_limit(self._id, fps)
+    return self
+end
+
 function Scene:sun(opts: { [string]: any })
     if type(opts) ~= "table" then
         return self
@@ -747,6 +752,9 @@ function scene_mod.new(opts: { [string]: any }?): any
         end
         if opts.msaa ~= nil then
             s:msaa(opts.msaa)
+        end
+        if opts.fps_limit ~= nil then
+            s:fps_limit(opts.fps_limit)
         end
         if opts.physics ~= nil then
             s:physics(opts.physics)

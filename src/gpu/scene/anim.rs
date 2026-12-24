@@ -277,7 +277,12 @@ pub(super) fn step_scene(scene: &mut SceneInstance, gpu_pair: Option<(&Device, &
         any_gpu_updates = true;
     }
 
-    if any_gpu_updates || scene.world.post.glitch > 0.0 || scene.world.post.grain > 0.0 {
+    if any_gpu_updates
+        || scene.world.post.glitch > 0.0
+        || scene.world.post.grain > 0.0
+        || !scene.mesh_shaders.is_empty()
+        || scene.world.post.custom_shader.is_some()
+    {
         scene.bump();
     }
 }
