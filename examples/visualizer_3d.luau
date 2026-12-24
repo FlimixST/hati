@@ -70,55 +70,70 @@ local bass_light = assert(s:light({ kind = "point", pos = { 0, 1.8, 0 }, color =
 local rim_a = assert(s:light({ kind = "point", pos = { -7, 2.6, 5 }, color = pal_cur_a, intensity = 2.2, range = 26 }))
 local rim_b = assert(s:light({ kind = "point", pos = { 7, 2.6, -5 }, color = pal_cur_c, intensity = 2.0, range = 26 }))
 
-local bars = {}
-local outer = {}
+local bar_proto = assert(s:box({
+    size = { 0.22, 1.0, 0.34 },
+    color = "#0e1020",
+    roughness = 0.25,
+    metallic = 0.2,
+    visible = false,
+}))
+local cap_proto = assert(s:box({
+    size = { 0.24, 0.07, 0.36 },
+    color = "#ffffff",
+    roughness = 0.15,
+    visible = false,
+}))
+local outer_proto = assert(s:box({
+    size = { 0.12, 1.0, 0.12 },
+    color = "#ffffff",
+    roughness = 0.25,
+    visible = false,
+}))
+
+local bar_xforms = {}
+local cap_xforms = {}
+local outer_xforms = {}
+local meta = {}
 for i = 1, BANDS do
     local frac = (i - 1) / BANDS
     local angle = frac * math.pi * 2
     local mirror = 1.0 - math.abs(frac * 2.0 - 1.0)
     local col = lerp_rgb(pal_cur_a, pal_cur_b, mirror)
+    local rot = { 0, -math.deg(angle), 0 }
 
     local ix, iz = math.cos(angle) * INNER_R, math.sin(angle) * INNER_R
-    local bar = assert(s:box({
-        size = { 0.22, 1.0, 0.34 },
-        pos = { ix, 0.2, iz },
-        rot = { 0, -math.deg(angle), 0 },
-        color = "#0e1020",
-        emissive = col,
-        emissive_strength = 1.05,
-        roughness = 0.25,
-        metallic = 0.2,
-    }))
-    local cap = assert(s:box({
-        size = { 0.24, 0.07, 0.36 },
-        pos = { ix, 0.5, iz },
-        rot = { 0, -math.deg(angle), 0 },
-        color = col,
-        emissive = col,
-        emissive_strength = 1.75,
-        roughness = 0.15,
-    }))
-    bars[i] = {
-        node = bar,
-        cap = cap,
-        x = ix,
-        z = iz,
+    local ox, oz = math.cos(angle) * OUTER_R, math.sin(angle) * OUTER_R
+    bar_xforms[i] = { pos = { ix, 0.2, iz }, rot = rot, emissive = col, emissive_strength = 1.05 }
+    cap_xforms[i] = { pos = { ix, 0.5, iz }, rot = rot, color = col, emissive = col, emissive_strength = 1.75 }
+    outer_xforms[i] = { pos = { ox, 0.2, oz }, rot = rot, color = col, emissive = col, emissive_strength = 1.1 }
+    meta[i] = {
+        ix = ix,
+        iz = iz,
+        ox = ox,
+        oz = oz,
         band = math.clamp(math.floor(mirror * (BANDS * 0.85)) + 1, 1, BANDS),
         mirror = mirror,
+    }
+end
+
+local bar_nodes = assert(s:instances(bar_proto, bar_xforms))
+local cap_nodes = assert(s:instances(cap_proto, cap_xforms))
+local outer_nodes = assert(s:instances(outer_proto, outer_xforms))
+
+local bars = {}
+local outer = {}
+for i = 1, BANDS do
+    local m = meta[i]
+    bars[i] = {
+        node = bar_nodes[i],
+        cap = cap_nodes[i],
+        x = m.ix,
+        z = m.iz,
+        band = m.band,
+        mirror = m.mirror,
         peak = 0.3,
     }
-
-    local ox, oz = math.cos(angle) * OUTER_R, math.sin(angle) * OUTER_R
-    local tick = assert(s:box({
-        size = { 0.12, 1.0, 0.12 },
-        pos = { ox, 0.2, oz },
-        rot = { 0, -math.deg(angle), 0 },
-        color = col,
-        emissive = col,
-        emissive_strength = 1.1,
-        roughness = 0.25,
-    }))
-    outer[i] = { node = tick, x = ox, z = oz }
+    outer[i] = { node = outer_nodes[i], x = m.ox, z = m.oz }
 end
 
 local t, yaw, pulse = 0, 0, 0
@@ -239,7 +254,7 @@ for _, name in ipairs(targets) do
         scene = s,
         on_frame = function(seconds, _)
             local dt = if last_t > 0 then (seconds - last_t) else (1 / 60)
-            if dt < (1 / 180) then return end
+            if dt < (1 / 60) then return end
             last_t = seconds
             update(math.min(dt, 0.05))
         end,
