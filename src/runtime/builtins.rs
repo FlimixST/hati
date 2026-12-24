@@ -2,6 +2,7 @@ pub const LOADER_SOURCE: &str = include_str!("../sdk/init.luau");
 
 pub const BUILTIN_MODULES: &[(&str, &str)] = &[
     ("state", include_str!("../sdk/state.luau")),
+    ("scene", include_str!("../sdk/scene.luau")),
     ("ui", include_str!("../sdk/ui/init.luau")),
     ("ui/color", include_str!("../sdk/ui/color.luau")),
     ("ui/spring", include_str!("../sdk/ui/spring.luau")),

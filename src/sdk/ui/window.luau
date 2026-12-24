@@ -315,6 +315,16 @@ function Window:configure(opts: { [string]: any })
     if opts.height then self.height = opts.height end
     local ok, err = native.window_configure(self._handle, opts)
     if not ok then error(err, 2) end
+    if opts.scene ~= nil then
+        self:scene(opts.scene)
+    end
+    return self
+end
+
+function Window:scene(s: any?)
+    local sid: any = if type(s) == "table" and s._id ~= nil then s._id else nil
+    local ok, err = native.window_scene(self._handle, sid)
+    if not ok then error(err, 2) end
     return self
 end
 
@@ -408,6 +418,13 @@ function window_mod.create(options: any?, render_fn: ((any) -> any)?): any
         if win._user_scale then win._user_scale(next_scale) end
         if win._render then win:schedule_redraw() end
     end)
+
+    if opts.scene ~= nil then
+        win:scene(opts.scene)
+    end
+    if opts.on_frame ~= nil then
+        win:on("frame", opts.on_frame)
+    end
 
     if render_fn ~= nil then
         attach_input_handlers(win)

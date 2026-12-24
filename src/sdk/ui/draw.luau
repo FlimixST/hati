@@ -295,6 +295,29 @@ function draw.create(handle: number): DrawCtx
         return ok and res == true
     end
 
+    function ctx:viewport(x: number, y: number, w: number, h: number, scene: any, opts: any?): boolean
+        if type(scene) ~= "table" or scene._id == nil then
+            return false
+        end
+        local o = opts or {}
+        local rgba = color.parse(o.tint, { 255, 255, 255, 255 })
+        local ok, res = pcall(
+            native.window_viewport,
+            handle,
+            x,
+            y,
+            w,
+            h,
+            scene._id,
+            o.radii or o.radius or 0,
+            rgba[1],
+            rgba[2],
+            rgba[3],
+            rgba[4] * opacity
+        )
+        return ok and res == true
+    end
+
     function ctx:push_clip(x: number, y: number, w: number, h: number, radii: any?)
         local ok, err = native.window_push_clip(handle, x, y, w, h, radii or 0)
         if not ok then error(err, 2) end

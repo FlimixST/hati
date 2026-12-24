@@ -90,6 +90,7 @@ pub fn run(options: RunOptions) -> Result<(), AppError> {
         watched_dirs: HashSet::new(),
         reload_pending: false,
         start_time: Instant::now(),
+        render_frame: 0,
     };
 
     app.flush_commands();
@@ -304,6 +305,7 @@ struct App {
     watched_dirs: HashSet<String>,
     reload_pending: bool,
     start_time: Instant,
+    render_frame: u64,
 }
 
 impl App {
@@ -586,6 +588,8 @@ impl App {
     }
 
     fn render_windows(&mut self) {
+        self.render_frame = self.render_frame.wrapping_add(1).max(1);
+        let frame_id = self.render_frame;
         let pairs: Vec<(usize, usize)> = self
             .window_map
             .iter()
@@ -640,8 +644,14 @@ impl App {
                 conn.request_window_frame(plat_id);
             }
 
+            let now_s = self.start_time.elapsed().as_secs_f64();
             // SAFETY: Wayland display and wl_surface remain valid while in window_map.
-            let res = unsafe { self.rt.windows.borrow_mut().render_gpu(ui_idx, pw, ph) };
+            let res = unsafe {
+                self.rt
+                    .windows
+                    .borrow_mut()
+                    .render_gpu(ui_idx, pw, ph, now_s, frame_id)
+            };
             match res {
                 Ok(()) => {
                     self.conn

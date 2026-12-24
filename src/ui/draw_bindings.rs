@@ -37,6 +37,7 @@ pub fn register_draw_bindings(
     bind!("window_svg", lua_window_svg);
     bind!("window_image", lua_window_image);
     bind!("window_preview", lua_window_preview);
+    bind!("window_viewport", lua_window_viewport);
     bind!("window_push_clip", lua_window_push_clip);
     bind!("window_pop_clip", lua_window_pop_clip);
     bind!("window_clear", lua_window_clear);
@@ -641,6 +642,79 @@ fn lua_window_preview(
             radii,
         },
         preview.force_opaque,
+    );
+    ok_bool(true)
+}
+
+fn lua_window_viewport(
+    mgr_rc: &Rc<RefCell<WindowManager>>,
+    lua: &Lua,
+    args: MultiValue,
+) -> LuaResult<MultiValue> {
+    let args: Vec<Value> = args.into_iter().collect();
+    let Some(x) = arg_num(&args, 1) else {
+        return vm::nil_err(lua, "invalid x");
+    };
+    let Some(y) = arg_num(&args, 2) else {
+        return vm::nil_err(lua, "invalid y");
+    };
+    let Some(w) = arg_num(&args, 3) else {
+        return vm::nil_err(lua, "invalid width");
+    };
+    let Some(h) = arg_num(&args, 4) else {
+        return vm::nil_err(lua, "invalid height");
+    };
+    let Some(scene_id) = arg_i32(&args, 5, 1, i32::MAX) else {
+        return vm::nil_err(lua, "invalid scene");
+    };
+    let r = arg_num(&args, 7).unwrap_or(255.0);
+    let g = arg_num(&args, 8).unwrap_or(255.0);
+    let b = arg_num(&args, 9).unwrap_or(255.0);
+    let a = arg_num(&args, 10).unwrap_or(255.0);
+
+    let (scenes_rc, has_wayland) = {
+        let mgr = mgr_rc.borrow();
+        (Rc::clone(&mgr.scenes), mgr.has_wayland_display())
+    };
+    if !has_wayland {
+        return ok_bool(false);
+    }
+
+    let s = {
+        let mut mgr = mgr_rc.borrow_mut();
+        let Some((_, scale, _)) = resolve_target(&mut mgr, &args) else {
+            return vm::nil_err(lua, "invalid window");
+        };
+        scale
+    };
+
+    let pw = ((w as f32) * s).round().clamp(1.0, 8192.0) as u32;
+    let ph = ((h as f32) * s).round().clamp(1.0, 8192.0) as u32;
+
+    let Ok((view, force_opaque)) = scenes_rc
+        .borrow_mut()
+        .render_viewport(scene_id as u32, pw, ph)
+    else {
+        return ok_bool(false);
+    };
+
+    let radii = read_radii(&args, 6, s);
+    let mut mgr = mgr_rc.borrow_mut();
+    let Some((dl, _, _)) = resolve_target(&mut mgr, &args) else {
+        return vm::nil_err(lua, "invalid window");
+    };
+    dl.add_external_texture(
+        view,
+        [0.0, 0.0, 1.0, 1.0],
+        IconDesc {
+            x: (x as f32) * s,
+            y: (y as f32) * s,
+            w: (w as f32) * s,
+            h: (h as f32) * s,
+            tint: rgba_norm(r, g, b, a),
+            radii,
+        },
+        force_opaque,
     );
     ok_bool(true)
 }

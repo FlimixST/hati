@@ -9,7 +9,7 @@ use std::rc::Rc;
 use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
 use thiserror::Error;
 
-use crate::gpu::{Compositor, UiAssets};
+use crate::gpu::{Compositor, SceneGpu, SceneManager, UiAssets};
 use crate::platform::WaylandConnection;
 use crate::services::{
     AudioService, DbusService, FsService, IpcService, NetService, ProcessService, TimeService, json,
@@ -30,6 +30,7 @@ pub enum RuntimeError {
 pub struct Host {
     pub compositor: Rc<RefCell<Compositor>>,
     pub assets: Rc<RefCell<UiAssets>>,
+    pub scene_gpu: Rc<RefCell<SceneGpu>>,
 }
 
 impl Host {
@@ -37,10 +38,12 @@ impl Host {
         Self {
             compositor: Rc::new(RefCell::new(Compositor::new())),
             assets: Rc::new(RefCell::new(UiAssets::new(waker))),
+            scene_gpu: Rc::new(RefCell::new(SceneGpu::new())),
         }
     }
 
     pub fn shutdown(&self) {
+        self.scene_gpu.borrow_mut().shutdown();
         self.assets.borrow_mut().release_gpu();
         self.compositor.borrow_mut().shutdown();
     }
@@ -59,6 +62,7 @@ pub struct Runtime {
     pub net: Rc<RefCell<NetService>>,
     pub dbus: Rc<RefCell<DbusService>>,
     pub audio: Rc<RefCell<AudioService>>,
+    pub scenes: Rc<RefCell<SceneManager>>,
     pub windows: Rc<RefCell<WindowManager>>,
     pub assets: Rc<RefCell<UiAssets>>,
 }
@@ -83,9 +87,15 @@ impl Runtime {
         let net = Rc::new(RefCell::new(NetService::new(waker.clone())));
         let dbus = Rc::new(RefCell::new(DbusService::new(waker.clone())));
         let audio = Rc::new(RefCell::new(AudioService::new(waker)));
+        let scenes = Rc::new(RefCell::new(SceneManager::new(
+            Rc::clone(&host.compositor),
+            Rc::clone(&host.scene_gpu),
+            Rc::clone(&entry_dir),
+        )));
         let windows = Rc::new(RefCell::new(WindowManager::new(
             Rc::clone(&host.assets),
             Rc::clone(&host.compositor),
+            Rc::clone(&scenes),
             wayland,
             scale_num,
         )));
@@ -108,6 +118,7 @@ impl Runtime {
             let net_c = Rc::clone(&net);
             let dbus_c = Rc::clone(&dbus);
             let audio_c = Rc::clone(&audio);
+            let scenes_c = Rc::clone(&scenes);
             loader_table.set(
                 "load_native",
                 lua.create_function(move |lua, name: Option<String>| -> LuaResult<Value> {
@@ -125,6 +136,7 @@ impl Runtime {
                         "net" => Some(NetService::create_module(Rc::clone(&net_c), lua)?),
                         "dbus" => Some(DbusService::create_module(Rc::clone(&dbus_c), lua)?),
                         "_audio" => Some(AudioService::create_module(Rc::clone(&audio_c), lua)?),
+                        "_scene" => Some(SceneManager::create_module(Rc::clone(&scenes_c), lua)?),
                         _ => None,
                     };
                     Ok(tbl.map(Value::Table).unwrap_or(Value::Nil))
@@ -220,6 +232,7 @@ impl Runtime {
             net,
             dbus,
             audio,
+            scenes,
             windows,
             assets: Rc::clone(&host.assets),
         })

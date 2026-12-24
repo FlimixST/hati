@@ -6,7 +6,7 @@ use mlua::{Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Table, V
 use mani::gpu::SurfaceTarget;
 use mani::ui::{UiDrawList, UiLayer};
 
-use crate::gpu::{Compositor, CompositorError, LayerHook, UiAssets};
+use crate::gpu::{Compositor, CompositorError, LayerHook, SceneManager, UiAssets};
 use crate::platform::{
     AnchorRect, Anchors, CapturedImage, CursorShape, HotkeyEvent, InputMode, Keyboard, Layer,
     Margins, Modifiers, PopupAlign, Position, WaylandConnection, WindowEvent, WindowKind,
@@ -201,6 +201,7 @@ pub struct UiWindow {
     pub draw_list: Option<UiDrawList>,
     pub surface_target: Option<SurfaceTarget>,
     pub backdrop: Option<LayerHook>,
+    pub backdrop_scene: Option<u32>,
     pub on_press: Option<RegistryKey>,
     pub on_release: Option<RegistryKey>,
     pub on_move: Option<RegistryKey>,
@@ -232,6 +233,7 @@ impl UiWindow {
             draw_list: None,
             surface_target: None,
             backdrop: None,
+            backdrop_scene: None,
             on_press: None,
             on_release: None,
             on_move: None,
@@ -249,6 +251,7 @@ impl UiWindow {
 
     pub fn close(&mut self) {
         self.backdrop = None;
+        self.backdrop_scene = None;
         self.surface_target = None;
         self.draw_list = None;
         self.surface = None;
@@ -282,6 +285,7 @@ impl UiWindow {
 pub struct WindowManager {
     pub assets: Rc<RefCell<UiAssets>>,
     pub compositor: Rc<RefCell<Compositor>>,
+    pub scenes: Rc<RefCell<SceneManager>>,
     pub wayland: Option<Rc<RefCell<WaylandConnection>>>,
     pub wayland_display: Option<*mut c_void>,
     pub bridge: Option<Box<dyn PlatformBridge>>,
@@ -311,6 +315,7 @@ impl WindowManager {
     pub fn new(
         assets: Rc<RefCell<UiAssets>>,
         compositor: Rc<RefCell<Compositor>>,
+        scenes: Rc<RefCell<SceneManager>>,
         wayland: Option<Rc<RefCell<WaylandConnection>>>,
         scale_num: u32,
     ) -> Self {
@@ -321,6 +326,7 @@ impl WindowManager {
         Self {
             assets,
             compositor,
+            scenes,
             wayland,
             wayland_display: None,
             bridge: None,
@@ -492,13 +498,13 @@ impl WindowManager {
     pub fn has_backdrop(&self, index: usize) -> bool {
         self.windows
             .get(index)
-            .is_some_and(|w| w.active && w.backdrop.is_some())
+            .is_some_and(|w| w.active && (w.backdrop.is_some() || w.backdrop_scene.is_some()))
     }
 
     pub fn needs_paint(&self, index: usize) -> bool {
-        self.windows
-            .get(index)
-            .is_some_and(|w| w.active && (w.dirty || w.backdrop.is_some()))
+        self.windows.get(index).is_some_and(|w| {
+            w.active && (w.dirty || w.backdrop.is_some() || w.backdrop_scene.is_some())
+        })
     }
 
     /// Renders a window's draw list to its Wayland presentation surface.
@@ -510,6 +516,8 @@ impl WindowManager {
         index: usize,
         pixel_w: u32,
         pixel_h: u32,
+        now_s: f64,
+        frame_id: u64,
     ) -> Result<(), CompositorError> {
         if index >= self.count {
             return Ok(());
@@ -548,7 +556,26 @@ impl WindowManager {
         let target = unsafe {
             comp.ensure_surface(&mut win.surface_target, display, surface, w, h)?
         };
-        comp.render_ui(target, ui_layer, win.backdrop.as_mut())?;
+        if let Some(scene_id) = win.backdrop_scene {
+            let scenes_rc = Rc::clone(&self.scenes);
+            let mut hook = LayerHook {
+                encode: Box::new(move |dev, encoder, back_view, bw, bh, premul| {
+                    scenes_rc.borrow_mut().present_backdrop(
+                        scene_id,
+                        dev,
+                        encoder,
+                        back_view,
+                        [bw, bh],
+                        premul,
+                        now_s,
+                        frame_id,
+                    )
+                }),
+            };
+            comp.render_ui(target, ui_layer, Some(&mut hook))?;
+        } else {
+            comp.render_ui(target, ui_layer, win.backdrop.as_mut())?;
+        }
         win.dirty = false;
         Ok(())
     }
@@ -569,6 +596,7 @@ impl WindowManager {
         bind!("window", lua_new_window);
         bind!("margin", lua_window_margin);
         bind!("window_configure", lua_window_configure);
+        bind!("window_scene", lua_window_scene);
         bind!("window_start_move", lua_window_start_move);
         bind!("popup_show", lua_popup_show);
         bind!("popup_hide", lua_popup_hide);
@@ -1288,6 +1316,7 @@ fn lua_new_window(
         draw_list: Some(UiDrawList::new()),
         surface_target: None,
         backdrop: None,
+        backdrop_scene: None,
         on_press: read_hook(lua, &opts_tbl, "on_press")?,
         on_release: read_hook(lua, &opts_tbl, "on_release")?,
         on_move: read_hook(lua, &opts_tbl, "on_move")?,
@@ -1339,6 +1368,45 @@ fn lua_window_remove(
         return vm::nil_err(lua, "invalid window");
     }
     mgr.delete_window(id.index as usize);
+    ok_bool(true)
+}
+
+fn lua_window_scene(
+    mgr_rc: &Rc<RefCell<WindowManager>>,
+    lua: &Lua,
+    args: MultiValue,
+) -> LuaResult<MultiValue> {
+    let args: Vec<Value> = args.into_iter().collect();
+    let Some(raw) = arg_i32(&args, 0, i32::MIN, i32::MAX) else {
+        return vm::nil_err(lua, "invalid window");
+    };
+    let Some(id) = WindowId::decode(raw) else {
+        return vm::nil_err(lua, "invalid window");
+    };
+
+    let scene_opt = match args.get(1) {
+        None | Some(Value::Nil) | Some(Value::Boolean(false)) => None,
+        Some(_) => match arg_i32(&args, 1, 1, i32::MAX) {
+            Some(sid) => Some(sid as u32),
+            None => return vm::nil_err(lua, "invalid scene"),
+        },
+    };
+
+    let mut mgr = mgr_rc.borrow_mut();
+    let scenes_rc = Rc::clone(&mgr.scenes);
+    if let Some(scene_id) = scene_opt
+        && !scenes_rc.borrow().has_scene(scene_id)
+    {
+        return vm::nil_err(lua, "invalid scene");
+    }
+
+    let Some(win) = mgr.resolve_mut(id) else {
+        return vm::nil_err(lua, "invalid window");
+    };
+    win.backdrop = None;
+    win.backdrop_scene = scene_opt;
+    win.dirty = true;
+    mgr.wake();
     ok_bool(true)
 }
 
@@ -2115,9 +2183,16 @@ mod tests {
         .expect("reactor");
         let assets = Rc::new(RefCell::new(UiAssets::new(reactor.waker())));
         let compositor = Rc::new(RefCell::new(Compositor::new()));
+        let scene_gpu = Rc::new(RefCell::new(crate::gpu::SceneGpu::new()));
+        let scenes = Rc::new(RefCell::new(SceneManager::new(
+            Rc::clone(&compositor),
+            scene_gpu,
+            Rc::new(RefCell::new(".".to_string())),
+        )));
         let mgr = Rc::new(RefCell::new(WindowManager::new(
             assets,
             compositor,
+            scenes,
             None,
             120,
         )));

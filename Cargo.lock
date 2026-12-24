@@ -1390,6 +1390,7 @@ dependencies = [
  "drm-fourcc",
  "env_logger",
  "gbm",
+ "glam",
  "image",
  "libc",
  "log",
@@ -1819,7 +1820,6 @@ dependencies = [
 [[package]]
 name = "mani"
 version = "0.2.0"
-source = "git+https://github.com/FlimixST/mani.git#b2eef2fb617a681c8d8aba8cce91dfc5e3e08de0"
 dependencies = [
  "ash",
  "bytemuck",

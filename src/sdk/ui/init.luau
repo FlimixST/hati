@@ -24,6 +24,7 @@ ui.text = tree.text
 ui.icon = tree.icon
 ui.image = tree.image
 ui.window_preview = tree.window_preview
+ui.viewport = tree.viewport
 ui.spacer = tree.spacer
 ui.canvas = tree.canvas
 

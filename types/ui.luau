@@ -157,6 +157,10 @@ export type ImageProps = StyleProps & {
     opacity: number?,
 }
 
+export type ViewportProps = BoxProps & {
+    tint: Color?,
+}
+
 export type DrawCtx = {
     rect: (self: DrawCtx, x: number, y: number, w: number, h: number, col: Color, opts: {
         radius: number?,
@@ -193,6 +197,11 @@ export type DrawCtx = {
         tint: Color?,
         fit: ImageFit?,
     }?) -> (boolean, boolean),
+    viewport: (self: DrawCtx, x: number, y: number, w: number, h: number, scene: any, opts: {
+        radius: number?,
+        radii: { number }?,
+        tint: Color?,
+    }?) -> boolean,
     push_clip: (self: DrawCtx, x: number, y: number, w: number, h: number, radii: (number | { number })?) -> (),
     pop_clip: (self: DrawCtx) -> (),
     push_opacity: (self: DrawCtx, alpha: number) -> (),
@@ -226,6 +235,7 @@ export type WindowOptions = {
     app_id: string?,
     output: string?,
     background: Color?,
+    scene: any?,
     align: ("left" | "center" | "right")?,
     on_press: ((x: number, y: number, button: string) -> ())?,
     on_release: ((x: number, y: number, button: string) -> ())?,
@@ -278,6 +288,7 @@ export type Window = {
     on: (self: Window, event: string, callback: any) -> Window,
     margin: (self: Window, top: number, right: number, bottom: number, left: number) -> Window,
     configure: (self: Window, opts: WindowOptions) -> Window,
+    scene: (self: Window, s: any?) -> Window,
     start_move: (self: Window) -> Window,
     show: (self: Window, x: number, y: number, w: number, h: number) -> Window,
     hide: (self: Window) -> Window,
@@ -333,6 +344,7 @@ export type Ui = {
     icon: (src: string, props: IconProps?) -> any,
     image: (src: string, props: ImageProps?, fallback: any?) -> any,
     window_preview: (target: any, props: ImageProps?, fallback: any?) -> any,
+    viewport: (scene: any, props: ViewportProps?, fallback: any?) -> any,
     spacer: (size: number?) -> any,
     canvas: (props: BoxProps?, draw_fn: (ctx: DrawCtx, box: Box) -> ()) -> any,
     window: (options: WindowOptions?, render_fn: ((win: Window) -> any)?) -> Window,

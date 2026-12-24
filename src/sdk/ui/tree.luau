@@ -273,6 +273,15 @@ function tree.canvas(props: any?, draw_fn: (any, Box) -> ()): any
     return node
 end
 
+function tree.viewport(scene: any, props: any?, fallback: any?): any
+    local p = props or {}
+    local node = tree.box(p, fallback)
+    node.kind = "viewport"
+    node.scene = scene
+    node.tint = p.tint or "#ffffff"
+    return node
+end
+
 function tree.point_in_box(x: number, y: number, box: Box): boolean
     return x >= box.x and x <= box.x + box.w and y >= box.y and y <= box.y + box.h
 end
@@ -507,6 +516,11 @@ local function paint_node(
                 radii = radius,
                 tint = node.tint,
                 fit = node.fit,
+            })
+        elseif node.kind == "viewport" and node.scene then
+            skip_children = ctx:viewport(bx0, by0, box.w, box.h, node.scene, {
+                radii = radius,
+                tint = node.tint,
             })
         end
     end
