@@ -1,7 +1,7 @@
 --!strict
 
 local _, req = ...
-local ui = req("@hati/ui")
+local ui = require("@hati/ui")
 local time = req("@hati/time")
 
 local text_input = {}
@@ -26,16 +26,16 @@ export type InputProps = {
     font_size: number?,
     line_height: number?,
     font: string?,
-    text_color: any?,
-    placeholder_color: any?,
-    caret_color: any?,
-    selection_color: any?,
+    color: (string | ui.Color)?,
+    placeholder_color: (string | ui.Color)?,
+    caret_color: (string | ui.Color)?,
+    selection_color: (string | ui.Color)?,
     disabled: boolean?,
     auto_focus: boolean?,
     on_change: ((string) -> ())?,
     on_submit: ((string) -> ())?,
     on_escape: (() -> ())?,
-    on_key: ((name: string, text: string, mods: any) -> boolean?)?,
+    on_key: ((name: string, text: string, mods: ui.Modifiers) -> boolean?)?,
 }
 
 local function is_word_byte(b: number?): boolean
@@ -181,10 +181,10 @@ end
 function text_input.create(props: InputProps): {
     focused: boolean,
     state: InputState,
-    canvas: any,
-    on_press: (x: number, y: number, box: any, button: string?) -> (),
-    on_drag: (x: number, y: number, box: any) -> (),
-    on_key: (name: string, text: string, mods: any?) -> (),
+    canvas: ui.Node,
+    on_press: (x: number, y: number, box: ui.Box, button: string?) -> (),
+    on_drag: (x: number, y: number, box: ui.Box) -> (),
+    on_key: (name: string, text: string, mods: ui.Modifiers?) -> (),
 }
     local key = props.key
     local value = tostring(props.value or "")
@@ -224,18 +224,19 @@ function text_input.create(props: InputProps): {
 
     local display = if #value > 0 then value else (props.placeholder or "")
     local text_c = if #value > 0
-        then (props.text_color or { 255, 255, 255, 255 })
+        then (props.color or { 255, 255, 255, 255 })
         else (props.placeholder_color or { 180, 180, 180, 255 })
     local caret_c = props.caret_color or { 208, 188, 255, 255 }
     local sel_c = props.selection_color or ui.with_alpha(caret_c, 0.28)
 
-    local canvas_ref: { box: any } = ui.local_state(key .. ":cbox", { box = nil })
+    local init_box: { box: ui.Box? } = { box = nil }
+    local canvas_ref = ui.local_state(key .. ":cbox", init_box)
 
     local canvas = ui.canvas({
         flex_grow = 1,
         height = line_h,
         clip = true,
-    }, function(draw, box)
+    }, function(draw: ui.DrawCtx, box: ui.Box)
         canvas_ref.box = box
         local caret_x = if #value > 0 and st.pos > 0
             then (ui.measure_text(value:sub(1, st.pos), font_size, font))
@@ -293,7 +294,7 @@ function text_input.create(props: InputProps): {
         props.on_change(next_val)
     end
 
-    local function on_press(x: number, _y: number, _box: any, button: string?)
+    local function on_press(x: number, _y: number, _box: ui.Box, button: string?)
         if button ~= nil and button ~= "left" then
             return
         end
@@ -330,7 +331,7 @@ function text_input.create(props: InputProps): {
         end
     end
 
-    local function on_drag(x: number, _y: number, _box: any)
+    local function on_drag(x: number, _y: number, _box: ui.Box)
         if disabled or #value == 0 or st.drag_mode == "all" then
             return
         end
@@ -359,11 +360,11 @@ function text_input.create(props: InputProps): {
         ui.caret_reset()
     end
 
-    local function on_key(name: string, text: string, mods: any?)
+    local function on_key(name: string, text: string, mods: ui.Modifiers?)
         if disabled then
             return
         end
-        local m = mods or {}
+        local m = mods or { ctrl = false, shift = false, alt = false, super = false }
         if props.on_key then
             local handled = props.on_key(name, text, m)
             if handled == true then

@@ -1,8 +1,12 @@
 --!strict
 
-local native, req = ...
-local color = req("@hati/ui/color")
+local native, _ = ...
+local draw = require("@hati/ui/draw")
+local color = require("@hati/ui/color")
 
+export type Color = { number } | string
+export type Radii = draw.Radii
+export type Dimension = number | string
 export type Box = {
     x: number,
     y: number,
@@ -12,12 +16,176 @@ export type Box = {
     ry: number,
 }
 
+export type Modifiers = { shift: boolean, ctrl: boolean, alt: boolean, super: boolean }
+export type Layout = {
+    direction: string?,
+    justify: string?,
+    align: string?,
+    align_self: string?,
+    align_content: string?,
+    wrap: string?,
+    position: string?,
+    display: string?,
+    overflow: string?,
+    flex: number?,
+    flex_grow: number?,
+    flex_shrink: number?,
+    flex_basis: Dimension?,
+    aspect_ratio: number?,
+    width: Dimension?,
+    height: Dimension?,
+    min_width: Dimension?,
+    min_height: Dimension?,
+    max_width: Dimension?,
+    max_height: Dimension?,
+    padding: Dimension?,
+    padding_x: Dimension?,
+    padding_y: Dimension?,
+    padding_top: Dimension?,
+    padding_right: Dimension?,
+    padding_bottom: Dimension?,
+    padding_left: Dimension?,
+    margin: Dimension?,
+    margin_x: Dimension?,
+    margin_y: Dimension?,
+    margin_top: Dimension?,
+    margin_right: Dimension?,
+    margin_bottom: Dimension?,
+    margin_left: Dimension?,
+    gap: Dimension?,
+    row_gap: Dimension?,
+    column_gap: Dimension?,
+    top: Dimension?,
+    right: Dimension?,
+    bottom: Dimension?,
+    left: Dimension?,
+}
+export type FocusRing = {
+    offset: number?,
+    width: number?,
+    color: Color?,
+}
+export type Shadow = draw.ShadowOpts
+export type Click = ((number, number, Box) -> ()) | (() -> ())
+export type Press = (number, number, Box, string) -> ()
+export type KeyHandler = ((string, string, Modifiers) -> boolean?) | ((string, string, Modifiers) -> ())
+export type Node = {
+    kind: string,
+    key: string?,
+    style: Layout?,
+    children: { Node }?,
+    _box: Box?,
+    opacity: number?,
+    background: Color?,
+    radius: Radii?,
+    border_width: number?,
+    border_color: Color?,
+    shadow: (Shadow | boolean)?,
+    clip: boolean?,
+    interactive: boolean?,
+    focusable: boolean?,
+    focus_ring: FocusRing?,
+    cursor: string?,
+    ripple_color: Color?,
+    text: string?,
+    font_size: number?,
+    line_height: number?,
+    color: Color?,
+    font: string?,
+    text_align: string?,
+    src: string?,
+    tint: Color?,
+    fit: string?,
+    target: draw.WindowPreviewTarget?,
+    scene: draw.SceneRef?,
+    draw: ((draw.DrawCtx, Box) -> ())?,
+    on_hover: ((boolean) -> ())?,
+    on_press: Press?,
+    on_release: Press?,
+    on_drag: Click?,
+    on_click: Click?,
+    on_right_click: Click?,
+    on_middle_click: Click?,
+    on_key: KeyHandler?,
+    on_scroll: ((number, number, Node) -> ())?,
+}
+
+export type Child = Node | boolean | nil
+export type Children = Node | { Node } | { Node? } | { Child }
+
+export type BoxProps = Layout & {
+    key: string?,
+    style: Layout?,
+    opacity: number?,
+    background: Color?,
+    radius: Radii?,
+    border_width: number?,
+    border_color: Color?,
+    shadow: (Shadow | boolean)?,
+    clip: boolean?,
+    ripple_color: Color?,
+    cursor: string?,
+    focusable: boolean?,
+    focus_ring: FocusRing?,
+    interactive: boolean?,
+    children: Children?,
+    on_click: Click?,
+    on_right_click: Click?,
+    on_middle_click: Click?,
+    on_press: Press?,
+    on_release: Press?,
+    on_hover: ((boolean) -> ())?,
+    on_drag: Click?,
+    on_scroll: ((number, number, Node) -> ())?,
+    on_key: KeyHandler?,
+}
+
+export type TextProps = Layout & {
+    key: string?,
+    style: Layout?,
+    font_size: number?,
+    line_height: number?,
+    color: Color?,
+    font: string?,
+    text_align: string?,
+    opacity: number?,
+}
+
+export type IconProps = Layout & {
+    key: string?,
+    style: Layout?,
+    size: number?,
+    color: Color?,
+    radius: Radii?,
+    opacity: number?,
+}
+
+export type ImageProps = Layout & {
+    key: string?,
+    style: Layout?,
+    tint: Color?,
+    radius: Radii?,
+    fit: string?,
+    opacity: number?,
+}
+
+export type ViewportProps = BoxProps & {
+    tint: Color?,
+}
+
 export type RippleEntry = {
     x: number,
     y: number,
     progress: number,
     alpha: number,
     holding: boolean,
+}
+
+export type PaintWindow = {
+    _ripples: { [string]: RippleEntry },
+    _waiting_images: boolean,
+    _focus_visible: boolean,
+    _focused_key: string?,
 }
 
 local STYLE_KEYS: { [string]: boolean } = {
@@ -88,45 +256,47 @@ local function measure_cached(text: string, font_size: number, font: string?): (
     return mw, mh
 end
 
-local function extract_style(props: any): { [string]: any }
-    local style: { [string]: any } = {}
+local function extract_style(props: unknown): Layout
+    local style: { [string]: unknown } = {}
     if type(props) ~= "table" then
-        return style
+        return style :: Layout
     end
-    if type(props.style) == "table" then
-        for k, v in pairs(props.style) do
+    local tbl = props :: { [string]: unknown }
+    if type(tbl.style) == "table" then
+        for k, v in pairs(tbl.style :: { [unknown]: unknown }) do
+            if type(k) == "string" then style[k] = v end
+        end
+    end
+    for k, v in pairs(tbl) do
+        if type(k) == "string" and STYLE_KEYS[k] then
             style[k] = v
         end
     end
-    for k, v in pairs(props) do
-        if STYLE_KEYS[k] then
-            style[k] = v
-        end
-    end
-    return style
+    return style :: Layout
 end
 
-local function normalize_children(children: any): { any }
+local function normalize_children(children: Children?): { Node }
     if children == nil then
         return {}
     end
-    if type(children) == "table" and children.kind ~= nil then
-        return { children }
+    if type(children) == "table" and (children :: Node).kind ~= nil then
+        return { children :: Node }
     end
-    local out = {}
+    local out: { Node } = {}
     if type(children) == "table" then
-        for i = 1, #children do
-            local child = children[i]
+        local list = children :: { Child }
+        for i = 1, #list do
+            local child = list[i]
             if type(child) == "table" then
-                out[#out + 1] = child
+                out[#out + 1] = child :: Node
             end
         end
     end
     return out
 end
 
-function tree.box(props: any?, children: any?): any
-    local p = props or {}
+function tree.box(props: BoxProps?, children: Children?): Node
+    local p: BoxProps = props or {}
     local style = extract_style(p)
     local is_interactive = p.interactive == true
         or p.focusable == true
@@ -148,9 +318,8 @@ function tree.box(props: any?, children: any?): any
         key = p.key,
         style = style,
         opacity = p.opacity,
-        bg = p.bg,
+        background = p.background,
         radius = p.radius,
-        radii = p.radii,
         border_width = p.border_width,
         border_color = p.border_color,
         shadow = p.shadow,
@@ -173,31 +342,34 @@ function tree.box(props: any?, children: any?): any
     }
 end
 
-function tree.row(props: any?, children: any?): any
+function tree.row(props: BoxProps?, children: Children?): Node
     local node = tree.box(props, children)
-    node.style.direction = "row"
+    local style = node.style :: Layout
+    style.direction = "row"
     return node
 end
 
-function tree.column(props: any?, children: any?): any
+function tree.column(props: BoxProps?, children: Children?): Node
     local node = tree.box(props, children)
-    node.style.direction = "column"
+    local style = node.style :: Layout
+    style.direction = "column"
     return node
 end
 
-function tree.stack(props: any?, children: any?): any
+function tree.stack(props: BoxProps?, children: Children?): Node
     local node = tree.box(props, children)
-    node.style.position = node.style.position or "relative"
+    local style = node.style :: Layout
+    style.position = style.position or "relative"
     return node
 end
 
-function tree.text(value: any, props: any?): any
-    local p = props or {}
+function tree.text(value: unknown, props: TextProps?): Node
+    local p: TextProps = props or {}
     return {
         kind = "text",
         key = p.key,
         text = tostring(value),
-        font_size = p.size or 14,
+        font_size = p.font_size or 14,
         line_height = p.line_height,
         color = p.color or "#ffffff",
         font = p.font,
@@ -208,8 +380,8 @@ function tree.text(value: any, props: any?): any
     }
 end
 
-function tree.icon(src: string, props: any?): any
-    local p = props or {}
+function tree.icon(src: string, props: IconProps?): Node
+    local p: IconProps = props or {}
     local size = p.size or 20
     local style = extract_style(p)
     if style.width == nil then style.width = size end
@@ -218,24 +390,22 @@ function tree.icon(src: string, props: any?): any
         kind = "icon",
         key = p.key,
         src = src,
-        tint = p.tint or "#ffffff",
+        tint = p.color or "#ffffff",
         radius = p.radius,
-        radii = p.radii,
         opacity = p.opacity,
         style = style,
         children = {},
     }
 end
 
-function tree.image(src: string, props: any?, fallback: any?): any
-    local p = props or {}
+function tree.image(src: string, props: ImageProps?, fallback: Children?): Node
+    local p: ImageProps = props or {}
     return {
         kind = "image",
         key = p.key,
         src = src,
         tint = p.tint or "#ffffff",
         radius = p.radius,
-        radii = p.radii,
         fit = p.fit,
         opacity = p.opacity,
         style = extract_style(p),
@@ -243,15 +413,14 @@ function tree.image(src: string, props: any?, fallback: any?): any
     }
 end
 
-function tree.window_preview(target: any, props: any?, fallback: any?): any
-    local p = props or {}
+function tree.window_preview(target: draw.WindowPreviewTarget, props: ImageProps?, fallback: Children?): Node
+    local p: ImageProps = props or {}
     return {
         kind = "window_preview",
         key = p.key,
         target = target,
         tint = p.tint or "#ffffff",
         radius = p.radius,
-        radii = p.radii,
         fit = p.fit or "cover",
         opacity = p.opacity,
         style = extract_style(p),
@@ -259,22 +428,22 @@ function tree.window_preview(target: any, props: any?, fallback: any?): any
     }
 end
 
-function tree.spacer(size: number?): any
+function tree.spacer(size: number?): Node
     if size ~= nil then
         return tree.box({ width = size, height = size })
     end
     return tree.box({ flex_grow = 1 })
 end
 
-function tree.canvas(props: any?, draw_fn: (any, Box) -> ()): any
+function tree.canvas(props: BoxProps?, draw_fn: (draw.DrawCtx, Box) -> ()): Node
     local node = tree.box(props, nil)
     node.kind = "canvas"
     node.draw = draw_fn
     return node
 end
 
-function tree.viewport(scene: any, props: any?, fallback: any?): any
-    local p = props or {}
+function tree.viewport(scene: draw.SceneRef, props: ViewportProps?, fallback: Children?): Node
+    local p: ViewportProps = props or {}
     local node = tree.box(p, fallback)
     node.kind = "viewport"
     node.scene = scene
@@ -286,7 +455,7 @@ function tree.point_in_box(x: number, y: number, box: Box): boolean
     return x >= box.x and x <= box.x + box.w and y >= box.y and y <= box.y + box.h
 end
 
-function tree.hit_test(node: any, x: number, y: number, predicate: ((any) -> boolean)?): any
+function tree.hit_test(node: Node?, x: number, y: number, predicate: ((Node) -> boolean)?): Node?
     if not node then return nil end
     if node.style and node.style.display == "none" then return nil end
     local box: Box? = node._box
@@ -305,7 +474,7 @@ function tree.hit_test(node: any, x: number, y: number, predicate: ((any) -> boo
     return nil
 end
 
-function tree.collect_hovered_keys(node: any, x: number, y: number, out: { [string]: boolean }): boolean
+function tree.collect_hovered_keys(node: Node?, x: number, y: number, out: { [string]: boolean }): boolean
     if not node then return false end
     if node.style and node.style.display == "none" then return false end
     local box: Box? = node._box
@@ -328,7 +497,7 @@ function tree.collect_hovered_keys(node: any, x: number, y: number, out: { [stri
     return false
 end
 
-function tree.find_by_key(node: any, key: string): any
+function tree.find_by_key(node: Node?, key: string): Node?
     if not node then return nil end
     if node.key == key then return node end
     if node.children then
@@ -340,7 +509,7 @@ function tree.find_by_key(node: any, key: string): any
     return nil
 end
 
-function tree.assign_keys(node: any, path: string?)
+function tree.assign_keys(node: Node?, path: string?)
     if not node then return end
     local cur = if node.key ~= nil then tostring(node.key) else (path or "0")
     if node.interactive and node.key == nil then
@@ -354,7 +523,7 @@ function tree.assign_keys(node: any, path: string?)
     end
 end
 
-function tree.collect_focusables(node: any, out: { string })
+function tree.collect_focusables(node: Node?, out: { string })
     if not node or (node.style and node.style.display == "none") then return end
     if node.focusable and node.key then out[#out + 1] = node.key end
     if node.children then
@@ -381,9 +550,9 @@ local function is_raster_path(src: string): boolean
 end
 
 local function paint_node(
-    win: any,
-    ctx: any,
-    node: any,
+    win: PaintWindow,
+    ctx: draw.DrawCtx,
+    node: Node,
     cx0: number?,
     cy0: number?,
     cx1: number?,
@@ -414,7 +583,7 @@ local function paint_node(
         end
     end
 
-    local radius = node.radii or node.radius or 0
+    local radius: draw.Radii = node.radius or 0
     local ripple: RippleEntry? = if node.key and node.ripple_color then win._ripples[node.key] else nil
     local need_clip = node.clip or ripple ~= nil
 
@@ -427,20 +596,20 @@ local function paint_node(
 
     if visible then
         if node.shadow then
-            local sh = if type(node.shadow) == "table" then node.shadow else {}
-            local ox = sh.offset_x or 0
-            local oy = sh.offset_y or 2
-            ctx:shadow(bx0 + ox, by0 + oy, box.w, box.h, {
-                radii = sh.radii or sh.radius or radius,
+            local sh: Shadow = if type(node.shadow) == "table" then node.shadow else {}
+            ctx:shadow(bx0, by0, box.w, box.h, {
+                offset_x = sh.offset_x or 0,
+                offset_y = sh.offset_y or 2,
+                radius = sh.radius or node.radius,
                 blur = sh.blur or 12,
                 spread = sh.spread or 0,
                 color = sh.color or { 0, 0, 0, 72 },
             })
         end
 
-        if node.bg ~= nil or (node.border_width ~= nil and node.border_width > 0) then
-            ctx:rect(bx0, by0, box.w, box.h, node.bg or { 0, 0, 0, 0 }, {
-                radii = radius,
+        if node.background ~= nil or (node.border_width ~= nil and node.border_width > 0) then
+            ctx:rect(bx0, by0, box.w, box.h, node.background or { 0, 0, 0, 0 }, {
+                radius = node.radius,
                 border_width = node.border_width or 0,
                 border_color = node.border_color,
             })
@@ -475,11 +644,13 @@ local function paint_node(
 
     local skip_children = false
     if visible then
-        if node.kind == "canvas" and node.draw then
-            node.draw(ctx, box)
+        if node.kind == "canvas" then
+            local paint: ((draw.DrawCtx, Box) -> ())? = node.draw
+            if paint then paint(ctx, box) end
         elseif node.kind == "text" then
             local font_size = node.font_size or 14
-            local measured_w, measured_h = measure_cached(node.text, font_size, node.font)
+            local text_val = node.text or ""
+            local measured_w, measured_h = measure_cached(text_val, font_size, node.font)
             local y_offset = math.max(0, (box.h - measured_h) * 0.5)
             local x_offset = 0
             if node.text_align == "center" then
@@ -487,11 +658,11 @@ local function paint_node(
             elseif node.text_align == "right" then
                 x_offset = math.max(0, box.w - measured_w)
             end
-            ctx:text(bx0 + x_offset, by0 + y_offset, node.text, font_size, node.color, node.font)
+            ctx:text(bx0 + x_offset, by0 + y_offset, text_val, font_size, node.color, node.font)
         elseif node.kind == "icon" and node.src then
             if is_raster_path(node.src) then
                 local _, loading = ctx:image(bx0, by0, box.w, box.h, node.src, {
-                    radii = radius,
+                    radius = node.radius,
                     tint = node.tint,
                     fit = "contain",
                 })
@@ -503,7 +674,7 @@ local function paint_node(
             end
         elseif node.kind == "image" and node.src then
             local ready, loading = ctx:image(bx0, by0, box.w, box.h, node.src, {
-                radii = radius,
+                radius = node.radius,
                 tint = node.tint,
                 fit = node.fit,
             })
@@ -513,13 +684,13 @@ local function paint_node(
             skip_children = ready
         elseif node.kind == "window_preview" and node.target then
             skip_children = ctx:window_preview(bx0, by0, box.w, box.h, node.target, {
-                radii = radius,
+                radius = node.radius,
                 tint = node.tint,
                 fit = node.fit,
             })
         elseif node.kind == "viewport" and node.scene then
             skip_children = ctx:viewport(bx0, by0, box.w, box.h, node.scene, {
-                radii = radius,
+                radius = node.radius,
                 tint = node.tint,
             })
         end
@@ -541,11 +712,10 @@ local function paint_node(
         local fr = node.focus_ring
         local off = fr.offset or 2
         local w = fr.width or 2
-        local r = if type(radius) == "number" then radius + off else radius
         ctx:rect(bx0 - off, by0 - off, box.w + off * 2, box.h + off * 2, { 0, 0, 0, 0 }, {
-            radius = r,
             border_width = w,
             border_color = fr.color or "#d0bcff",
+            radius = if type(radius) == "number" then radius + off else radius,
         })
     end
 
@@ -554,7 +724,7 @@ local function paint_node(
     end
 end
 
-function tree.paint(win: any, ctx: any, node: any)
+function tree.paint(win: PaintWindow, ctx: draw.DrawCtx, node: Node)
     paint_node(win, ctx, node, nil, nil, nil, nil)
 end
 

@@ -1,5 +1,6 @@
 use std::ffi::CStr;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use rustix::fs::{ftruncate, memfd_create, MemfdFlags};
@@ -33,14 +34,19 @@ use crate::platform::wayland::WaylandState;
 
 pub const SLOTS_MAX: usize = 128;
 pub const MAX_CAPTURE_DIM_PX: u32 = 8192;
-pub const DEFAULT_THUMB_MAX_PX: u32 = 384;
 
 const DMABUF_RING_LEN: usize = 3;
 const SHM_RING_LEN: usize = 2;
 const RETRY_BACKOFF_MS: [u64; 5] = [0, 50, 100, 250, 500];
 
-#[derive(Debug, Clone, Copy)]
-pub struct CaptureSlotData(pub usize);
+fn force_shm_mode() -> bool {
+    static FORCE_SHM: OnceLock<bool> = OnceLock::new();
+    *FORCE_SHM.get_or_init(|| {
+        std::env::var("HATI_CAPTURE_MODE")
+            .map(|v| v == "shm")
+            .unwrap_or(false)
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BufferBackend {
@@ -50,52 +56,124 @@ enum BufferBackend {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ShmFormatInfo {
-    wgpu_format: wgpu::TextureFormat,
-    bpp: u8,
-    force_opaque: bool,
-    priority: u8,
+pub(super) struct ShmFormatInfo {
+    pub format: wl_shm::Format,
+    pub wgpu_format: wgpu::TextureFormat,
+    pub bpp: u8,
+    pub bgra: bool,
+    pub force_opaque: bool,
+    pub priority: u8,
 }
 
-fn shm_format_info(fmt: wl_shm::Format) -> Option<ShmFormatInfo> {
+pub(super) fn classify_shm_format(
+    fmt: wl_shm::Format,
+    prefer_opaque: bool,
+) -> Option<ShmFormatInfo> {
     match fmt {
         wl_shm::Format::Argb8888 => Some(ShmFormatInfo {
+            format: fmt,
             wgpu_format: wgpu::TextureFormat::Bgra8Unorm,
             bpp: 4,
+            bgra: true,
             force_opaque: false,
-            priority: 6,
+            priority: if prefer_opaque { 5 } else { 6 },
         }),
         wl_shm::Format::Xrgb8888 => Some(ShmFormatInfo {
+            format: fmt,
             wgpu_format: wgpu::TextureFormat::Bgra8Unorm,
             bpp: 4,
+            bgra: true,
             force_opaque: true,
-            priority: 5,
+            priority: if prefer_opaque { 6 } else { 5 },
         }),
         wl_shm::Format::Abgr8888 => Some(ShmFormatInfo {
+            format: fmt,
             wgpu_format: wgpu::TextureFormat::Rgba8Unorm,
             bpp: 4,
+            bgra: false,
             force_opaque: false,
-            priority: 4,
+            priority: if prefer_opaque { 3 } else { 4 },
         }),
         wl_shm::Format::Xbgr8888 => Some(ShmFormatInfo {
+            format: fmt,
             wgpu_format: wgpu::TextureFormat::Rgba8Unorm,
             bpp: 4,
+            bgra: false,
             force_opaque: true,
-            priority: 3,
+            priority: if prefer_opaque { 4 } else { 3 },
         }),
         wl_shm::Format::Bgr888 => Some(ShmFormatInfo {
+            format: fmt,
             wgpu_format: wgpu::TextureFormat::Rgba8Unorm,
             bpp: 3,
+            bgra: false,
             force_opaque: true,
             priority: 2,
         }),
         wl_shm::Format::Rgb888 => Some(ShmFormatInfo {
+            format: fmt,
             wgpu_format: wgpu::TextureFormat::Bgra8Unorm,
             bpp: 3,
+            bgra: true,
             force_opaque: true,
             priority: 1,
         }),
         _ => None,
+    }
+}
+
+pub(super) struct MappedShm {
+    fd: OwnedFd,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl MappedShm {
+    pub(super) fn create(name: &CStr, byte_len: usize) -> Option<Self> {
+        if byte_len == 0 {
+            return None;
+        }
+        let fd = memfd_create(name, MemfdFlags::CLOEXEC).ok()?;
+        ftruncate(&fd, byte_len as u64).ok()?;
+        // SAFETY: fd is a freshly sized memfd and byte_len > 0.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                byte_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        Some(Self {
+            fd,
+            ptr: ptr.cast::<u8>(),
+            len: byte_len,
+        })
+    }
+
+    pub(super) fn as_slice(&self) -> &[u8] {
+        // SAFETY: ptr is a valid MAP_SHARED mapping of len bytes for the lifetime of self.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    pub(super) fn fd(&self) -> &OwnedFd {
+        &self.fd
+    }
+}
+
+impl Drop for MappedShm {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: ptr and len came from mmap in MappedShm::create.
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.len);
+            }
+        }
     }
 }
 
@@ -107,9 +185,7 @@ pub struct GpuPreview {
 }
 
 struct ShmBuffer {
-    _fd: Option<OwnedFd>,
-    ptr: *mut u8,
-    len: usize,
+    mapped: Option<MappedShm>,
     pool: Option<WlShmPool>,
     wl_buffer: Option<WlBuffer>,
     width: u32,
@@ -124,9 +200,7 @@ struct ShmBuffer {
 impl Default for ShmBuffer {
     fn default() -> Self {
         Self {
-            _fd: None,
-            ptr: std::ptr::null_mut(),
-            len: 0,
+            mapped: None,
             pool: None,
             wl_buffer: None,
             width: 0,
@@ -148,14 +222,7 @@ impl ShmBuffer {
         if let Some(pool) = self.pool.take() {
             pool.destroy();
         }
-        if !self.ptr.is_null() && self.len > 0 {
-            unsafe {
-                libc::munmap(self.ptr.cast(), self.len);
-            }
-            self.ptr = std::ptr::null_mut();
-            self.len = 0;
-        }
-        self._fd = None;
+        self.mapped = None;
         self.width = 0;
         self.height = 0;
         self.stride = 0;
@@ -170,10 +237,7 @@ impl ShmBuffer {
     }
 
     fn mapped_slice(&self) -> Option<&[u8]> {
-        if self.ptr.is_null() || self.len == 0 {
-            return None;
-        }
-        Some(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
+        self.mapped.as_ref().map(MappedShm::as_slice)
     }
 
     fn allocate(
@@ -187,43 +251,21 @@ impl ShmBuffer {
         if width == 0 || height == 0 || width > MAX_CAPTURE_DIM_PX || height > MAX_CAPTURE_DIM_PX {
             return false;
         }
-        let Some(info) = shm_format_info(fmt) else {
+        let Some(info) = classify_shm_format(fmt, false) else {
             return false;
         };
         self.deinit();
 
         let stride = width * u32::from(info.bpp);
         let byte_len = (stride as usize) * (height as usize);
-        let Ok(name) = CStr::from_bytes_with_nul(b"hati-preview\0") else {
+        let Some(mapped) = MappedShm::create(c"hati-preview", byte_len) else {
             return false;
         };
-        let Ok(fd) = memfd_create(name, MemfdFlags::CLOEXEC) else {
-            return false;
-        };
-        if ftruncate(&fd, byte_len as u64).is_err() {
-            return false;
-        }
 
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                byte_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return false;
-        }
-
-        let pool = shm.create_pool(fd.as_fd(), byte_len as i32, qh, ());
+        let pool = shm.create_pool(mapped.fd().as_fd(), byte_len as i32, qh, ());
         let wl_buf = pool.create_buffer(0, width as i32, height as i32, stride as i32, fmt, qh, ());
 
-        self._fd = Some(fd);
-        self.ptr = ptr.cast::<u8>();
-        self.len = byte_len;
+        self.mapped = Some(mapped);
         self.pool = Some(pool);
         self.wl_buffer = Some(wl_buf);
         self.width = width;
@@ -241,6 +283,13 @@ impl Drop for ShmBuffer {
     fn drop(&mut self) {
         self.deinit();
     }
+}
+
+struct CaptureFrameBuffer<'a> {
+    wl_buf: &'a WlBuffer,
+    width: u32,
+    height: u32,
+    backend: BufferBackend,
 }
 
 pub struct CaptureSlot {
@@ -263,7 +312,6 @@ pub struct CaptureSlot {
     dmabuf_capture_idx: usize,
     dmabuf_has_front: bool,
     dmabuf_has_prev: bool,
-    dmabuf_front_seq: u64,
     dmabuf_linear_only: bool,
     dmabuf_disabled: bool,
 
@@ -295,7 +343,6 @@ pub struct CaptureSlot {
     in_flight_width: u32,
     in_flight_height: u32,
     capturing: bool,
-    pub frame_seq: u64,
 
     gpu_tex: Option<wgpu::Texture>,
     gpu_view: Option<wgpu::TextureView>,
@@ -325,7 +372,6 @@ impl Default for CaptureSlot {
             dmabuf_capture_idx: 0,
             dmabuf_has_front: false,
             dmabuf_has_prev: false,
-            dmabuf_front_seq: 0,
             dmabuf_linear_only: false,
             dmabuf_disabled: false,
             shm_buffers: std::array::from_fn(|_| ShmBuffer::default()),
@@ -352,7 +398,6 @@ impl Default for CaptureSlot {
             in_flight_width: 0,
             in_flight_height: 0,
             capturing: false,
-            frame_seq: 0,
             gpu_tex: None,
             gpu_view: None,
             gpu_width: 0,
@@ -391,7 +436,7 @@ impl CaptureSlot {
         let force_opaque = front.force_opaque;
         let modifier = front.modifier;
 
-        match front.acquire_texture_view(device, self.dmabuf_front_seq) {
+        match front.acquire_texture_view(device) {
             Some(view) => Some(GpuPreview {
                 view,
                 width,
@@ -599,7 +644,6 @@ impl CaptureSlot {
         self.dmabuf_front_idx = 0;
         self.dmabuf_prev_idx = 0;
         self.dmabuf_capture_idx = 0;
-        self.dmabuf_front_seq = 0;
     }
 
     fn release_shm_buffers(&mut self) {
@@ -640,7 +684,34 @@ impl CaptureSlot {
         self.capture_backend = BufferBackend::None;
         self.consumed = false;
         self.drawn_windows = 0;
-        self.frame_seq = 0;
+    }
+
+    fn handle_capture_failure(&mut self, streaming: bool) {
+        if streaming {
+            self.release_session_keep_front();
+            self.schedule_restart();
+        } else {
+            self.release_capture_resources();
+        }
+    }
+
+    fn attach_and_capture_frame(
+        &mut self,
+        slot_idx: usize,
+        session: &ExtImageCopyCaptureSessionV1,
+        buf: CaptureFrameBuffer<'_>,
+        qh: &QueueHandle<WaylandState>,
+    ) {
+        let frame = session.create_frame(qh, slot_idx);
+        frame.attach_buffer(buf.wl_buf);
+        frame.damage_buffer(0, 0, buf.width as i32, buf.height as i32);
+        frame.capture();
+
+        self.frame = Some(frame);
+        self.capture_backend = buf.backend;
+        self.in_flight_width = buf.width;
+        self.in_flight_height = buf.height;
+        self.capturing = true;
     }
 
     fn schedule_restart(&mut self) {
@@ -670,7 +741,6 @@ pub struct ToplevelCapture {
     pub(crate) capture_mgr: Option<ExtImageCopyCaptureManagerV1>,
     slots: Vec<CaptureSlot>,
     streaming: bool,
-    next_frame_seq: u64,
     ready_revision: u64,
     pub dirty: bool,
 }
@@ -695,7 +765,6 @@ impl ToplevelCapture {
             capture_mgr: None,
             slots: Vec::new(),
             streaming: false,
-            next_frame_seq: 1,
             ready_revision: 0,
             dirty: false,
         }
@@ -744,30 +813,6 @@ impl ToplevelCapture {
         if let Some(old) = self.capture_mgr.replace(mgr) {
             old.destroy();
         }
-    }
-
-    pub fn deinit(&mut self) {
-        self.streaming = false;
-        for slot in &mut self.slots {
-            slot.release_capture_resources();
-            if let Some(handle) = slot.handle.take() {
-                handle.destroy();
-            }
-        }
-        self.slots.clear();
-        self.gbm_dev.deinit();
-        if let Some(mgr) = self.capture_mgr.take() {
-            mgr.destroy();
-        }
-        if let Some(mgr) = self.source_mgr.take() {
-            mgr.destroy();
-        }
-        if let Some(list) = self.toplevel_list.take() {
-            list.destroy();
-        }
-        self.dmabuf_mgr = None;
-        self.shm = None;
-        self.dirty = false;
     }
 
     pub fn available(&self) -> bool {
@@ -934,39 +979,37 @@ impl ToplevelCapture {
     }
 
     pub fn find_slot(&mut self, id: &str, app_id: &str, title: &str) -> Option<&mut CaptureSlot> {
-        if !id.is_empty() {
-            if let Some(pos) = self
+        if !id.is_empty()
+            && let Some(pos) = self
                 .slots
                 .iter()
                 .position(|s| s.handle.is_some() && s.identifier == id)
-            {
-                return self.slots.get_mut(pos);
-            }
+        {
+            return self.slots.get_mut(pos);
         }
-        if !app_id.is_empty() && !title.is_empty() {
-            if let Some(pos) = self.slots.iter().position(|s| {
+        if !app_id.is_empty()
+            && !title.is_empty()
+            && let Some(pos) = self.slots.iter().position(|s| {
                 s.handle.is_some() && s.app_id.eq_ignore_ascii_case(app_id) && s.title == title
-            }) {
-                return self.slots.get_mut(pos);
-            }
+            })
+        {
+            return self.slots.get_mut(pos);
         }
-        if !title.is_empty() {
-            if let Some(pos) = self
+        if !title.is_empty()
+            && let Some(pos) = self
                 .slots
                 .iter()
                 .position(|s| s.handle.is_some() && s.title == title)
-            {
-                return self.slots.get_mut(pos);
-            }
+        {
+            return self.slots.get_mut(pos);
         }
-        if !app_id.is_empty() {
-            if let Some(pos) = self
+        if !app_id.is_empty()
+            && let Some(pos) = self
                 .slots
                 .iter()
                 .position(|s| s.handle.is_some() && s.app_id.eq_ignore_ascii_case(app_id))
-            {
-                return self.slots.get_mut(pos);
-            }
+        {
+            return self.slots.get_mut(pos);
         }
         None
     }
@@ -1047,10 +1090,18 @@ impl ToplevelCapture {
     pub(crate) fn on_session_event(
         &mut self,
         slot_idx: usize,
+        session: &ExtImageCopyCaptureSessionV1,
         event: ext_image_copy_capture_session_v1::Event,
         qh: &QueueHandle<WaylandState>,
     ) {
         if slot_idx >= self.slots.len() {
+            return;
+        }
+        if self.slots[slot_idx]
+            .session
+            .as_ref()
+            .is_none_or(|s| s.id() != session.id())
+        {
             return;
         }
         match event {
@@ -1066,7 +1117,7 @@ impl ToplevelCapture {
                     slot.shm_format = None;
                     slot.shm_format_priority = 0;
                 }
-                let Some(info) = shm_format_info(fmt) else {
+                let Some(info) = classify_shm_format(fmt, false) else {
                     return;
                 };
                 if info.priority <= slot.shm_format_priority {
@@ -1116,12 +1167,7 @@ impl ToplevelCapture {
                 }
             }
             ext_image_copy_capture_session_v1::Event::Stopped => {
-                if self.streaming {
-                    self.slots[slot_idx].release_session_keep_front();
-                    self.slots[slot_idx].schedule_restart();
-                } else {
-                    self.slots[slot_idx].release_capture_resources();
-                }
+                self.slots[slot_idx].handle_capture_failure(self.streaming);
             }
             _ => {}
         }
@@ -1139,17 +1185,12 @@ impl ToplevelCapture {
         }
         match event {
             ext_image_copy_capture_frame_v1::Event::Ready => {
-                let seq = self.next_frame_seq;
-                self.next_frame_seq = self.next_frame_seq.wrapping_add(1);
-                if self.next_frame_seq == 0 {
-                    self.next_frame_seq = 1;
-                }
-
                 let slot = &mut self.slots[slot_idx];
-                if slot.frame.as_ref().is_some_and(|f| f.id() == frame.id()) {
-                    if let Some(f) = slot.frame.take() {
-                        f.destroy();
-                    }
+                if slot.frame.as_ref().is_none_or(|f| f.id() != frame.id()) {
+                    return;
+                }
+                if let Some(f) = slot.frame.take() {
+                    f.destroy();
                 }
                 slot.in_flight_width = 0;
                 slot.in_flight_height = 0;
@@ -1162,7 +1203,6 @@ impl ToplevelCapture {
                         }
                         slot.dmabuf_front_idx = slot.dmabuf_capture_idx;
                         slot.dmabuf_has_front = true;
-                        slot.dmabuf_front_seq = seq;
                         slot.active_backend = BufferBackend::DmaBuf;
                     }
                     BufferBackend::Shm => {
@@ -1179,17 +1219,17 @@ impl ToplevelCapture {
                 slot.retry_count = 0;
                 slot.retry_after = None;
                 slot.needs_restart = false;
-                slot.frame_seq = seq;
                 self.ready_revision = self.ready_revision.wrapping_add(1);
                 self.dirty = true;
             }
             ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
                 {
                     let slot = &mut self.slots[slot_idx];
-                    if slot.frame.as_ref().is_some_and(|f| f.id() == frame.id()) {
-                        if let Some(f) = slot.frame.take() {
-                            f.destroy();
-                        }
+                    if slot.frame.as_ref().is_none_or(|f| f.id() != frame.id()) {
+                        return;
+                    }
+                    if let Some(f) = slot.frame.take() {
+                        f.destroy();
                     }
                     slot.in_flight_width = 0;
                     slot.in_flight_height = 0;
@@ -1221,14 +1261,10 @@ impl ToplevelCapture {
                         slot.dmabuf_disabled = true;
                         slot.constraints_dirty = true;
                     } else {
-                        slot.release_session_keep_front();
-                        slot.schedule_restart();
+                        slot.handle_capture_failure(true);
                     }
-                } else if self.streaming {
-                    self.slots[slot_idx].release_session_keep_front();
-                    self.slots[slot_idx].schedule_restart();
                 } else {
-                    self.slots[slot_idx].release_capture_resources();
+                    self.slots[slot_idx].handle_capture_failure(self.streaming);
                 }
             }
             _ => {}
@@ -1266,7 +1302,7 @@ impl ToplevelCapture {
             &source,
             ext_image_copy_capture_manager_v1::Options::empty(),
             qh,
-            CaptureSlotData(slot_idx),
+            slot_idx,
         );
         slot.session = Some(session);
         true
@@ -1293,7 +1329,7 @@ impl ToplevelCapture {
             &source,
             ext_image_copy_capture_manager_v1::Options::empty(),
             qh,
-            CaptureSlotData(slot_idx),
+            slot_idx,
         );
         slot.source = Some(source);
         slot.session = Some(session);
@@ -1308,20 +1344,11 @@ impl ToplevelCapture {
     fn submit_capture_frame(&mut self, slot_idx: usize, qh: &QueueHandle<WaylandState>) {
         let (w, h) = (self.slots[slot_idx].buf_width, self.slots[slot_idx].buf_height);
         if w == 0 || h == 0 || w > MAX_CAPTURE_DIM_PX || h > MAX_CAPTURE_DIM_PX {
-            if self.streaming {
-                self.slots[slot_idx].release_session_keep_front();
-                self.slots[slot_idx].schedule_restart();
-            } else {
-                self.slots[slot_idx].release_capture_resources();
-            }
+            self.slots[slot_idx].handle_capture_failure(self.streaming);
             return;
         }
 
-        let force_shm = std::env::var("HATI_CAPTURE_MODE")
-            .map(|v| v == "shm")
-            .unwrap_or(false);
-
-        if !force_shm
+        if !force_shm_mode()
             && !self.slots[slot_idx].dmabuf_disabled
             && self.dmabuf_mgr.is_some()
             && self.slots[slot_idx].dmabuf_format.is_some()
@@ -1340,12 +1367,7 @@ impl ToplevelCapture {
         }
 
         if self.shm.is_none() || self.slots[slot_idx].shm_format.is_none() {
-            if self.streaming {
-                self.slots[slot_idx].release_session_keep_front();
-                self.slots[slot_idx].schedule_restart();
-            } else {
-                self.slots[slot_idx].release_capture_resources();
-            }
+            self.slots[slot_idx].handle_capture_failure(self.streaming);
             return;
         }
 
@@ -1391,23 +1413,24 @@ impl ToplevelCapture {
             return false;
         }
 
-        let Some(wl_buf) = back.wl_buffer.as_ref() else {
+        let Some(wl_buf) = back.wl_buffer.clone() else {
             return false;
         };
         let bw = back.width;
         let bh = back.height;
 
-        let frame = session.create_frame(qh, CaptureSlotData(slot_idx));
-        frame.attach_buffer(wl_buf);
-        frame.damage_buffer(0, 0, bw as i32, bh as i32);
-        frame.capture();
-
-        slot.frame = Some(frame);
-        slot.capture_backend = BufferBackend::DmaBuf;
         slot.dmabuf_capture_idx = capture_idx;
-        slot.in_flight_width = bw;
-        slot.in_flight_height = bh;
-        slot.capturing = true;
+        slot.attach_and_capture_frame(
+            slot_idx,
+            &session,
+            CaptureFrameBuffer {
+                wl_buf: &wl_buf,
+                width: bw,
+                height: bh,
+                backend: BufferBackend::DmaBuf,
+            },
+            qh,
+        );
         true
     }
 
@@ -1417,12 +1440,7 @@ impl ToplevelCapture {
             self.slots[slot_idx].session.clone(),
             self.slots[slot_idx].shm_format,
         ) else {
-            if self.streaming {
-                self.slots[slot_idx].release_session_keep_front();
-                self.slots[slot_idx].schedule_restart();
-            } else {
-                self.slots[slot_idx].release_capture_resources();
-            }
+            self.slots[slot_idx].handle_capture_failure(self.streaming);
             return;
         };
         if self.slots[slot_idx].frame.is_some() {
@@ -1436,31 +1454,53 @@ impl ToplevelCapture {
 
         let back = &mut slot.shm_buffers[capture_idx];
         if !back.matches(width, height, fmt) && !back.allocate(&shm, width, height, fmt, qh) {
-            if self.streaming {
-                slot.release_session_keep_front();
-                slot.schedule_restart();
-            } else {
-                slot.release_capture_resources();
-            }
+            slot.handle_capture_failure(self.streaming);
             return;
         }
 
-        let Some(wl_buf) = back.wl_buffer.as_ref() else {
+        let Some(wl_buf) = back.wl_buffer.clone() else {
+            slot.handle_capture_failure(self.streaming);
             return;
         };
         let bw = back.width;
         let bh = back.height;
 
-        let frame = session.create_frame(qh, CaptureSlotData(slot_idx));
-        frame.attach_buffer(wl_buf);
-        frame.damage_buffer(0, 0, bw as i32, bh as i32);
-        frame.capture();
+        slot.attach_and_capture_frame(
+            slot_idx,
+            &session,
+            CaptureFrameBuffer {
+                wl_buf: &wl_buf,
+                width: bw,
+                height: bh,
+                backend: BufferBackend::Shm,
+            },
+            qh,
+        );
+    }
+}
 
-        slot.frame = Some(frame);
-        slot.capture_backend = BufferBackend::Shm;
-        slot.in_flight_width = bw;
-        slot.in_flight_height = bh;
-        slot.capturing = true;
+impl Drop for ToplevelCapture {
+    fn drop(&mut self) {
+        self.streaming = false;
+        for slot in &mut self.slots {
+            slot.release_capture_resources();
+            if let Some(handle) = slot.handle.take() {
+                handle.destroy();
+            }
+        }
+        self.slots.clear();
+        if let Some(mgr) = self.capture_mgr.take() {
+            mgr.destroy();
+        }
+        if let Some(mgr) = self.source_mgr.take() {
+            mgr.destroy();
+        }
+        if let Some(list) = self.toplevel_list.take() {
+            list.destroy();
+        }
+        self.dmabuf_mgr = None;
+        self.shm = None;
+        self.dirty = false;
     }
 }
 
@@ -1480,17 +1520,15 @@ fn record_dmabuf_format(
     let mut valid_mods = Vec::new();
     let mut has_linear = false;
 
-    for chunk in modifiers_bytes.chunks_exact(8).take(1024) {
-        let mod_val = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    for chunk in modifiers_bytes.as_chunks::<8>().0.iter().take(1024) {
+        let mod_val = u64::from_ne_bytes(*chunk);
         if mod_val == DRM_FORMAT_MOD_INVALID {
             continue;
         }
-        if let Some(allowed) = vk_modifiers {
-            if !allowed.contains(&mod_val) {
-                continue;
-            }
+        if let Some(allowed) = vk_modifiers
+            && !allowed.contains(&mod_val)
+        {
+            continue;
         }
         if mod_val == DRM_FORMAT_MOD_LINEAR {
             has_linear = true;
@@ -1537,7 +1575,12 @@ mod tests {
     fn record_dmabuf_format_filters_invalid_and_tracks_linear() {
         let mut slot = CaptureSlot::default();
         let invalid_bytes = DRM_FORMAT_MOD_INVALID.to_ne_bytes();
-        record_dmabuf_format(&mut slot, dmabuf::DRM_FORMAT_ARGB8888, &invalid_bytes, None);
+        record_dmabuf_format(
+            &mut slot,
+            drm_fourcc::DrmFourcc::Argb8888 as u32,
+            &invalid_bytes,
+            None,
+        );
         assert!(slot.dmabuf_format.is_none());
 
         let mut mixed = Vec::new();
@@ -1545,13 +1588,9 @@ mod tests {
         mixed.extend_from_slice(&0x0300_0000_0060_6010u64.to_ne_bytes());
         mixed.extend_from_slice(&DRM_FORMAT_MOD_LINEAR.to_ne_bytes());
         let vk_allowed = [DRM_FORMAT_MOD_LINEAR];
-        record_dmabuf_format(
-            &mut slot,
-            dmabuf::DRM_FORMAT_XRGB8888,
-            &mixed,
-            Some(&vk_allowed),
-        );
-        assert_eq!(slot.dmabuf_format, Some(dmabuf::DRM_FORMAT_XRGB8888));
+        let xrgb = drm_fourcc::DrmFourcc::Xrgb8888 as u32;
+        record_dmabuf_format(&mut slot, xrgb, &mixed, Some(&vk_allowed));
+        assert_eq!(slot.dmabuf_format, Some(xrgb));
         assert_eq!(slot.dmabuf_modifiers.len(), 1);
         assert!(slot.dmabuf_has_linear);
     }

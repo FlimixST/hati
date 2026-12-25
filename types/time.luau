@@ -7,4 +7,4 @@ export type Time = {
     cancel: (id: number) -> (),
 }
 
-return (nil :: any) :: Time
+return {} :: Time

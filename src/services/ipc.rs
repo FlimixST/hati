@@ -10,6 +10,7 @@ use rustix::io::Errno;
 use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
 use crate::runtime::{FdToken, Reactor, ReactorEvent, vm};
+use crate::services::{next_id, read_hook, remove_rc_key};
 
 const MAX_WRITE_BUF: usize = 4 * 1024 * 1024;
 const READ_BUF_SIZE: usize = 8192;
@@ -60,11 +61,7 @@ impl IpcInner {
             .add_fd(fd.as_raw_fd(), EventFlags::IN)
             .map_err(|e| e.to_string())?;
 
-        let id = self.next_conn_id;
-        self.next_conn_id = self.next_conn_id.wrapping_add(1);
-        if self.next_conn_id == 0 {
-            self.next_conn_id = 1;
-        }
+        let id = next_id(&mut self.next_conn_id);
 
         self.tokens.insert(token, IpcTokenKind::Conn(id));
         self.conns.insert(
@@ -96,7 +93,18 @@ impl IpcInner {
 
         let on_data = read_hook(lua, handlers, "data");
         let on_close = read_hook(lua, handlers, "close");
-        self.adopt_fd(fd, on_data, on_close)
+        match self.adopt_fd(fd, on_data.clone(), on_close.clone()) {
+            Ok(id) => Ok(id),
+            Err(err) => {
+                if let Some(k) = on_data {
+                    remove_rc_key(lua, k);
+                }
+                if let Some(k) = on_close {
+                    remove_rc_key(lua, k);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn listen_unix(
@@ -116,23 +124,35 @@ impl IpcInner {
 
         let fd = unix_socket()?;
         net::bind(&fd, &addr).map_err(|_| "BindFailed")?;
-        net::listen(&fd, 32).map_err(|_| "ListenFailed")?;
+        if net::listen(&fd, 32).is_err() {
+            drop(fd);
+            let _ = std::fs::remove_file(path);
+            return Err("ListenFailed".to_string());
+        }
 
-        let key = Rc::new(
-            lua.create_registry_value(on_connect)
-                .map_err(|e| e.to_string())?,
-        );
-        let token = self
+        let key = match lua.create_registry_value(on_connect) {
+            Ok(k) => Rc::new(k),
+            Err(e) => {
+                drop(fd);
+                let _ = std::fs::remove_file(path);
+                return Err(e.to_string());
+            }
+        };
+        let token = match self
             .reactor
             .borrow_mut()
             .add_fd(fd.as_raw_fd(), EventFlags::IN)
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(t) => t,
+            Err(e) => {
+                remove_rc_key(lua, key);
+                drop(fd);
+                let _ = std::fs::remove_file(path);
+                return Err(e.to_string());
+            }
+        };
 
-        let id = self.next_server_id;
-        self.next_server_id = self.next_server_id.wrapping_add(1);
-        if self.next_server_id == 0 {
-            self.next_server_id = 1;
-        }
+        let id = next_id(&mut self.next_server_id);
 
         self.tokens.insert(token, IpcTokenKind::Server(id));
         self.servers.insert(
@@ -147,25 +167,34 @@ impl IpcInner {
         Ok(id)
     }
 
-    fn detach_conn(&mut self, id: u32) -> Option<Rc<RegistryKey>> {
+    fn detach_conn(&mut self, lua: &Lua, id: u32) -> Option<Rc<RegistryKey>> {
         let conn = self.conns.remove(&id)?;
         self.tokens.remove(&conn.token);
         self.reactor.borrow_mut().remove_fd(conn.token);
+        if let Some(on_data) = conn.on_data {
+            remove_rc_key(lua, on_data);
+        }
         conn.on_close
     }
 
-    fn close_server(&mut self, id: u32) {
+    fn close_server(&mut self, lua: &Lua, id: u32) {
         let Some(srv) = self.servers.remove(&id) else {
             return;
         };
         self.tokens.remove(&srv.token);
         self.reactor.borrow_mut().remove_fd(srv.token);
+        remove_rc_key(lua, srv.on_connect);
         drop(srv.fd);
         let _ = std::fs::remove_file(&srv.path);
     }
 
     /// Returns `(ok, optional_on_close_if_closed)`.
-    fn enqueue_write(&mut self, id: u32, data: &[u8]) -> (bool, Option<Rc<RegistryKey>>) {
+    fn enqueue_write(
+        &mut self,
+        lua: &Lua,
+        id: u32,
+        data: &[u8],
+    ) -> (bool, Option<Rc<RegistryKey>>) {
         let Some(conn) = self.conns.get_mut(&id) else {
             return (false, None);
         };
@@ -179,15 +208,18 @@ impl IpcInner {
         if conn.write_pos == conn.write_buf.len() {
             conn.write_buf.clear();
             conn.write_pos = 0;
+        } else if conn.write_pos >= 4096 {
+            conn.write_buf.drain(..conn.write_pos);
+            conn.write_pos = 0;
         }
         conn.write_buf.extend_from_slice(data);
-        let on_close = self.flush_write(id);
+        let on_close = self.flush_write(lua, id);
         let alive = self.conns.contains_key(&id);
         (alive, on_close)
     }
 
     /// Flushes pending bytes; detaches connection and returns its `on_close` callback on error.
-    fn flush_write(&mut self, id: u32) -> Option<Rc<RegistryKey>> {
+    fn flush_write(&mut self, lua: &Lua, id: u32) -> Option<Rc<RegistryKey>> {
         let mut failed = false;
         if let Some(conn) = self.conns.get_mut(&id) {
             while conn.write_pos < conn.write_buf.len() {
@@ -196,6 +228,10 @@ impl IpcInner {
                     Ok(n) => conn.write_pos += n,
                     Err(Errno::INTR) => continue,
                     Err(Errno::AGAIN) => {
+                        if conn.write_pos >= 4096 {
+                            conn.write_buf.drain(..conn.write_pos);
+                            conn.write_pos = 0;
+                        }
                         let _ = self
                             .reactor
                             .borrow_mut()
@@ -218,13 +254,34 @@ impl IpcInner {
             }
         }
         if failed {
-            self.detach_conn(id)
+            self.detach_conn(lua, id)
         } else {
             None
         }
     }
+    fn shutdown(&mut self) {
+        let servers: Vec<ServerEntry> = self.servers.drain().map(|(_, s)| s).collect();
+        let conns: Vec<ConnEntry> = self.conns.drain().map(|(_, c)| c).collect();
+        self.tokens.clear();
+        let mut reactor = self.reactor.borrow_mut();
+        for srv in servers {
+            reactor.remove_fd(srv.token);
+            drop(srv.fd);
+            let _ = std::fs::remove_file(&srv.path);
+        }
+        for conn in conns {
+            reactor.remove_fd(conn.token);
+        }
+    }
 }
 
+impl Drop for IpcInner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Clone)]
 pub struct IpcService {
     inner: Rc<RefCell<IpcInner>>,
 }
@@ -243,8 +300,8 @@ impl IpcService {
         }
     }
 
-    pub fn create_module(this: Rc<RefCell<Self>>, lua: &Lua) -> LuaResult<Table> {
-        let inner = Rc::clone(&this.borrow().inner);
+    pub fn create_module(&self, lua: &Lua) -> LuaResult<Table> {
+        let inner = Rc::clone(&self.inner);
         let table = lua.create_table()?;
 
         {
@@ -303,7 +360,7 @@ impl IpcService {
         Ok(table)
     }
 
-    pub fn handle_event(&mut self, lua: &Lua, event: ReactorEvent) -> bool {
+    pub fn handle_event(&self, lua: &Lua, event: ReactorEvent) -> bool {
         let ReactorEvent::Fd { token, flags, .. } = event else {
             return false;
         };
@@ -327,7 +384,7 @@ impl IpcService {
         true
     }
 
-    fn handle_server_accept(&mut self, lua: &Lua, server_id: u32) {
+    fn handle_server_accept(&self, lua: &Lua, server_id: u32) {
         let (accepted_ids, on_connect) = {
             let mut inner = self.inner.borrow_mut();
             let Some(server) = inner.servers.get(&server_id) else {
@@ -352,17 +409,28 @@ impl IpcService {
             (ids, on_connect)
         };
 
-        for cid in accepted_ids {
+        let mut iter = accepted_ids.into_iter();
+        while let Some(cid) = iter.next() {
             if !self.inner.borrow().servers.contains_key(&server_id) {
+                let mut inner = self.inner.borrow_mut();
+                if let Some(cb) = inner.detach_conn(lua, cid) {
+                    remove_rc_key(lua, cb);
+                }
+                for rem in iter {
+                    if let Some(cb) = inner.detach_conn(lua, rem) {
+                        remove_rc_key(lua, cb);
+                    }
+                }
                 break;
             }
             if let Ok(conn_tbl) = create_conn_handle(&self.inner, lua, cid) {
                 vm::call_registry(lua, &on_connect, conn_tbl, "ipc.connect");
             }
         }
+        remove_rc_key(lua, on_connect);
     }
 
-    fn handle_conn_io(&mut self, lua: &Lua, conn_id: u32, flags: EventFlags) {
+    fn handle_conn_io(&self, lua: &Lua, conn_id: u32, flags: EventFlags) {
         let mut chunks = Vec::new();
         let mut on_data: Option<Rc<RegistryKey>> = None;
         let mut on_close: Option<Rc<RegistryKey>> = None;
@@ -375,7 +443,7 @@ impl IpcService {
             }
 
             if flags.contains(EventFlags::OUT) {
-                if let Some(cb) = inner.flush_write(conn_id) {
+                if let Some(cb) = inner.flush_write(lua, conn_id) {
                     on_close = Some(cb);
                 }
                 if !inner.conns.contains_key(&conn_id) {
@@ -383,18 +451,23 @@ impl IpcService {
                 }
             }
 
-            if !detached && flags.contains(EventFlags::IN) {
+            let closing = flags.intersects(EventFlags::HUP | EventFlags::ERR);
+            if !detached && (flags.contains(EventFlags::IN) || closing) {
                 let mut eof_or_err = false;
                 if let Some(conn) = inner.conns.get(&conn_id) {
                     on_data = conn.on_data.clone();
                     let mut buf = [0u8; READ_BUF_SIZE];
-                    for _ in 0..MAX_READ_ITERS {
+                    let mut iters = 0usize;
+                    while closing || iters < MAX_READ_ITERS {
                         match rustix::io::read(&conn.fd, &mut buf) {
                             Ok(0) => {
                                 eof_or_err = true;
                                 break;
                             }
-                            Ok(n) => chunks.push(buf[..n].to_vec()),
+                            Ok(n) => {
+                                chunks.push(buf[..n].to_vec());
+                                iters += 1;
+                            }
                             Err(Errno::INTR) => continue,
                             Err(Errno::AGAIN) => break,
                             Err(_) => {
@@ -404,15 +477,10 @@ impl IpcService {
                         }
                     }
                 }
-                if eof_or_err {
-                    on_close = inner.detach_conn(conn_id);
+                if eof_or_err || closing {
+                    on_close = inner.detach_conn(lua, conn_id);
                     detached = true;
                 }
-            }
-
-            if !detached && flags.intersects(EventFlags::HUP | EventFlags::ERR) {
-                on_close = inner.detach_conn(conn_id);
-                detached = true;
             }
         }
 
@@ -425,27 +493,17 @@ impl IpcService {
                     vm::call_registry(lua, &cb, s, "ipc.data");
                 }
             }
+            remove_rc_key(lua, cb);
         }
 
         if let Some(cb) = on_close {
             vm::call_registry(lua, &cb, (), "ipc.close");
+            remove_rc_key(lua, cb);
         }
     }
 
-    pub fn shutdown(&mut self) {
-        let mut inner = self.inner.borrow_mut();
-        let servers: Vec<ServerEntry> = inner.servers.drain().map(|(_, s)| s).collect();
-        let conns: Vec<ConnEntry> = inner.conns.drain().map(|(_, c)| c).collect();
-        inner.tokens.clear();
-        let mut reactor = inner.reactor.borrow_mut();
-        for srv in servers {
-            reactor.remove_fd(srv.token);
-            drop(srv.fd);
-            let _ = std::fs::remove_file(&srv.path);
-        }
-        for conn in conns {
-            reactor.remove_fd(conn.token);
-        }
+    pub fn shutdown(&self) {
+        self.inner.borrow_mut().shutdown();
     }
 }
 
@@ -460,9 +518,12 @@ fn create_conn_handle(inner: &Rc<RefCell<IpcInner>>, lua: &Lua, id: u32) -> LuaR
                 let Value::String(data) = data else {
                     return Ok(false);
                 };
-                let (ok, on_close) = inner_c.borrow_mut().enqueue_write(id, &data.as_bytes());
+                let (ok, on_close) = inner_c
+                    .borrow_mut()
+                    .enqueue_write(lua, id, &data.as_bytes());
                 if let Some(cb) = on_close {
                     vm::call_registry(lua, &cb, (), "ipc.close");
+                    remove_rc_key(lua, cb);
                 }
                 Ok(ok)
             })?,
@@ -476,10 +537,13 @@ fn create_conn_handle(inner: &Rc<RefCell<IpcInner>>, lua: &Lua, id: u32) -> LuaR
             lua.create_function(move |lua, (_self, cb): (Value, Value)| {
                 let mut inner = inner_c.borrow_mut();
                 if let Some(conn) = inner.conns.get_mut(&id) {
-                    conn.on_data = match cb {
+                    let next = match cb {
                         Value::Function(f) => lua.create_registry_value(f).ok().map(Rc::new),
                         _ => None,
                     };
+                    if let Some(old) = std::mem::replace(&mut conn.on_data, next) {
+                        remove_rc_key(lua, old);
+                    }
                 }
                 Ok(())
             })?,
@@ -493,10 +557,13 @@ fn create_conn_handle(inner: &Rc<RefCell<IpcInner>>, lua: &Lua, id: u32) -> LuaR
             lua.create_function(move |lua, (_self, cb): (Value, Value)| {
                 let mut inner = inner_c.borrow_mut();
                 if let Some(conn) = inner.conns.get_mut(&id) {
-                    conn.on_close = match cb {
+                    let next = match cb {
                         Value::Function(f) => lua.create_registry_value(f).ok().map(Rc::new),
                         _ => None,
                     };
+                    if let Some(old) = std::mem::replace(&mut conn.on_close, next) {
+                        remove_rc_key(lua, old);
+                    }
                 }
                 Ok(())
             })?,
@@ -508,9 +575,10 @@ fn create_conn_handle(inner: &Rc<RefCell<IpcInner>>, lua: &Lua, id: u32) -> LuaR
         handle.set(
             "close",
             lua.create_function(move |lua, _self: Value| {
-                let on_close = inner_c.borrow_mut().detach_conn(id);
+                let on_close = inner_c.borrow_mut().detach_conn(lua, id);
                 if let Some(cb) = on_close {
                     vm::call_registry(lua, &cb, (), "ipc.close");
+                    remove_rc_key(lua, cb);
                 }
                 Ok(())
             })?,
@@ -525,8 +593,8 @@ fn create_server_handle(inner: &Rc<RefCell<IpcInner>>, lua: &Lua, id: u32) -> Lu
     let inner_c = Rc::clone(inner);
     handle.set(
         "close",
-        lua.create_function(move |_, _self: Value| {
-            inner_c.borrow_mut().close_server(id);
+        lua.create_function(move |lua, _self: Value| {
+            inner_c.borrow_mut().close_server(lua, id);
             Ok(())
         })?,
     )?;
@@ -548,12 +616,4 @@ fn make_unix_addr(path: &str) -> Result<SocketAddrUnix, String> {
         return Err("InvalidPath".to_string());
     }
     SocketAddrUnix::new(path).map_err(|_| "PathTooLong".to_string())
-}
-
-fn read_hook(lua: &Lua, opts: Option<&Table>, name: &str) -> Option<Rc<RegistryKey>> {
-    let tbl = opts?;
-    let Ok(Value::Function(func)) = tbl.get::<Value>(name) else {
-        return None;
-    };
-    lua.create_registry_value(func).ok().map(Rc::new)
 }

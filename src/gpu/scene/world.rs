@@ -18,8 +18,7 @@ pub(super) fn lua_create(
     _args: MultiValue,
 ) -> LuaResult<MultiValue> {
     let mut mgr = mgr_rc.borrow_mut();
-    let id = mgr.next_scene_id;
-    mgr.next_scene_id = mgr.next_scene_id.wrapping_add(1).max(1);
+    let id = next_u32_id(&mut mgr.next_scene_id);
     mgr.scenes.insert(id, SceneInstance::new());
     Ok(MultiValue::from_vec(vec![Value::Integer(id as i32)]))
 }
@@ -286,11 +285,20 @@ pub(super) fn lua_set_post(
     };
 
     let shader = opts.raw_get::<Value>("shader")?;
-    if let Value::Integer(id) = shader
-        && !scene.post_shaders.contains(&(id as u32))
-    {
-        return vm::nil_err(lua, "post shader does not belong to this scene");
-    }
+    let shader_opt = match &shader {
+        Value::Nil => None,
+        Value::Boolean(false) => Some(None),
+        Value::Integer(_) | Value::Number(_) => {
+            let Some(id) = value_u32(&shader) else {
+                return vm::nil_err(lua, "post shader does not belong to this scene");
+            };
+            if !scene.post_shaders.contains(&id) {
+                return vm::nil_err(lua, "post shader does not belong to this scene");
+            }
+            Some(Some(id))
+        }
+        _ => None,
+    };
     let p = &mut scene.world.post;
     if let Some(t) = tbl_str(opts, "tone") {
         p.tone_mapper = match t.as_str() {
@@ -350,10 +358,8 @@ pub(super) fn lua_set_post(
     if let Some(params) = tbl_custom_params(opts, "params") {
         p.custom_params = params;
     }
-    match shader {
-        Value::Integer(id) => p.custom_shader = Some(id as u32),
-        Value::Boolean(false) => p.custom_shader = None,
-        _ => {}
+    if let Some(target) = shader_opt {
+        p.custom_shader = target;
     }
 
     scene.bump();
@@ -379,17 +385,20 @@ pub(super) fn lua_set_fog(
         if let Some(c) = tbl_rgb(opts, "color") {
             scene.world.fog.color = c;
         }
-        if let Some(s) = tbl_f32(opts, "start") {
+        if let Some(s) = tbl_f32(opts, "near") {
             scene.world.fog.start = s.max(0.0);
         }
-        if let Some(e) = tbl_f32(opts, "end_dist").or_else(|| tbl_f32(opts, "end")) {
-            scene.world.fog.end = e.max(scene.world.fog.start + 0.01);
+        if let Some(e) = tbl_f32(opts, "far") {
+            scene.world.fog.end = e.max(0.0);
+        }
+        if scene.world.fog.end < scene.world.fog.start + 0.01 {
+            scene.world.fog.end = scene.world.fog.start + 0.01;
         }
         if let Some(d) = tbl_f32(opts, "density") {
             scene.world.fog.density = d.max(0.0);
         }
         if let Some(m) = tbl_str(opts, "mode") {
-            scene.world.fog.exponential = m == "exp" || m == "exp2";
+            scene.world.fog.exponential = m == "exp";
         }
     } else {
         return vm::nil_err(lua, "expected boolean or fog table");
@@ -424,9 +433,10 @@ pub(super) fn lua_set_msaa(
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
-    let samples = match arg_u32(&args, 1).unwrap_or(4) {
-        1 => 1,
-        _ => 4,
+    let samples = match arg_u32(&args, 1) {
+        Some(1) => 1,
+        Some(4) => 4,
+        _ => return vm::nil_err(lua, "msaa must be 1 or 4"),
     };
     let mut mgr = mgr_rc.borrow_mut();
     let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
@@ -453,8 +463,7 @@ pub(super) fn lua_add_light(
     }
 
     let mut mgr = mgr_rc.borrow_mut();
-    let light_handle = mgr.next_light_id;
-    mgr.next_light_id = mgr.next_light_id.wrapping_add(1).max(1);
+    let light_handle = next_u32_id(&mut mgr.next_light_id);
 
     let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
         return vm::nil_err(lua, "invalid scene");
@@ -551,6 +560,9 @@ fn apply_light_opts(light: &mut Light, opts: &Table) {
     }
     if let Some(deg) = tbl_f32(opts, "outer") {
         light.outer_cone_rad = deg.clamp(0.0, 89.5).to_radians();
+    }
+    if light.inner_cone_rad > light.outer_cone_rad {
+        light.outer_cone_rad = light.inner_cone_rad;
     }
     if let Some(vis) = tbl_bool(opts, "visible") {
         light.visible = vis;

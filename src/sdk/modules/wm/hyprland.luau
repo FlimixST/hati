@@ -1,11 +1,25 @@
 --!strict
 
-local _, req = ...
-local ipc = req("@hati/ipc")
-local json = req("@hati/json")
-local fs = req("@hati/fs")
-local state = req("@hati/state")
-local time = req("@hati/time")
+local ipc = require("@hati/ipc")
+local json = require("@hati/json")
+local fs = require("@hati/fs")
+local state = require("@hati/state")
+local time = require("@hati/time")
+local wm_types = require("@hati/wm/types")
+
+export type Rect = wm_types.Rect
+export type LayerInfo = wm_types.LayerInfo
+export type Workspace = wm_types.Workspace
+export type WindowInfo = wm_types.WindowInfo
+export type ActiveWindow = wm_types.ActiveWindow
+export type OutputInfo = wm_types.OutputInfo
+export type KeyboardInfo = wm_types.KeyboardInfo
+export type BellEvent = wm_types.BellEvent
+export type OutputConfig = wm_types.OutputConfig
+export type Emit = wm_types.Emit
+export type WmDriver = wm_types.WmDriver
+
+type JsonObj = { [string]: unknown }
 
 local hyprland = {}
 
@@ -32,7 +46,7 @@ local function socket_paths(): (string?, string?)
     return nil, nil
 end
 
-local function norm_addr(addr: any): string
+local function norm_addr(addr: unknown): string
     local s = tostring(addr or "")
     if s == "" then return "" end
     if s:sub(1, 2) == "0x" or s:sub(1, 2) == "0X" then
@@ -42,60 +56,43 @@ local function norm_addr(addr: any): string
 end
 
 local function split_csv(s: string?): { string }
-    local out: { string } = {}
-    if not s or s == "" then return out end
-    local start = 1
-    while true do
-        local comma = s:find(",", start, true)
-        if not comma then
-            out[#out + 1] = s:sub(start)
-            break
-        end
-        out[#out + 1] = s:sub(start, comma - 1)
-        start = comma + 1
-    end
-    return out
+    if not s or s == "" then return {} end
+    return string.split(s, ",")
 end
 
 local function escape_batch_cmd(cmd: string): string
     return (cmd:gsub("\\", "\\\\"):gsub(";", "\\;"))
 end
 
-local function split_batch_replies(body: string): { string }
-    local out: { string } = {}
-    local start = 1
-    while true do
-        local sep = body:find("\n\n\n", start, true)
-        if not sep then
-            out[#out + 1] = body:sub(start)
-            break
-        end
-        out[#out + 1] = body:sub(start, sep - 1)
-        start = sep + 3
-    end
-    return out
+local function first_tag(raw: unknown): string?
+    if type(raw) ~= "table" then return nil end
+    local tags = raw :: { unknown }
+    if #tags == 0 then return nil end
+    local tag = tostring(tags[1])
+    return if tag ~= "" then tag else nil
 end
 
-local function is_fullscreen(val: any): boolean
+local function is_fullscreen(val: unknown): boolean
     if val == true then return true end
     local n = tonumber(val)
     return n ~= nil and n > 0
 end
 
-local function is_special_workspace(ws: any): boolean
+local function is_special_workspace(ws: unknown): boolean
     if type(ws) ~= "table" then return false end
-    if ws.type == "special" then return true end
-    local id = tonumber(ws.id)
+    local tbl = ws :: JsonObj
+    if tbl.type == "special" then return true end
+    local id = tonumber(tbl.id)
     if id and id < 0 then return true end
-    local name = tostring(ws.name or "")
+    local name = tostring(tbl.name or "")
     return name:sub(1, 8) == "special:"
 end
 
-local function decode_json_safe(raw: string?): any
+local function decode_json_safe(raw: string?): unknown
     if not raw or raw == "" then return nil end
-    local ok, val = pcall(json.decode, raw)
-    if ok then return val end
-    return nil
+    local val, err = json.decode(raw)
+    if err ~= nil then return nil end
+    return val
 end
 
 local function lua_quote(s: string): string
@@ -109,7 +106,7 @@ local function lua_ws_value(ws: number | string): string
     return lua_quote(tostring(ws))
 end
 
-local function lua_literal(v: any): string
+local function lua_literal(v: unknown): string
     if type(v) == "boolean" or type(v) == "number" then
         return tostring(v)
     end
@@ -154,16 +151,16 @@ function hyprland.request(cmd: string, cb: ((string?, string?) -> ())?)
     end
 end
 
-function hyprland.request_json(cmd: string, cb: (any, string?) -> ())
+function hyprland.request_json(cmd: string, cb: (unknown, string?) -> ())
     local wire = if cmd:sub(1, 2) == "j/" then cmd else ("j/" .. cmd)
     hyprland.request(wire, function(body: string?, err: string?)
         if err or not body then
             cb(nil, err or "empty response")
             return
         end
-        local ok, val = pcall(json.decode, body)
-        if not ok then
-            cb(nil, "invalid json")
+        local val, decode_err = json.decode(body)
+        if decode_err ~= nil then
+            cb(nil, decode_err)
             return
         end
         cb(val, nil)
@@ -186,7 +183,7 @@ function hyprland.batch(cmds: { string }, cb: (({ string }?, string?) -> ())?)
             cb(nil, err or "empty response")
             return
         end
-        cb(split_batch_replies(body), nil)
+        cb(string.split(body, "\n\n\n"), nil)
     end)
 end
 
@@ -211,7 +208,7 @@ function hyprland.config(key: string, value: string | number | boolean, cb: ((st
     hyprland.eval("hl.config(" .. expr .. ")", cb)
 end
 
-function hyprland.get_option(name: string, cb: (any, string?) -> ())
+function hyprland.get_option(name: string, cb: (unknown, string?) -> ())
     hyprland.request_json("getoption " .. name, cb)
 end
 
@@ -251,44 +248,29 @@ end
 local submap_sig = state.signal("")
 local special_sig = state.signal({} :: { [string]: string })
 local focused_mon_sig = state.signal("")
-local monitors_raw_sig = state.signal({} :: { any })
-local clients_raw_sig = state.signal({} :: { any })
-local workspaces_raw_sig = state.signal({} :: { any })
-local devices_raw_sig = state.signal(nil :: any)
+local monitors_raw_sig = state.signal({} :: { JsonObj })
+local clients_raw_sig = state.signal({} :: { JsonObj })
+local workspaces_raw_sig = state.signal({} :: { JsonObj })
+local devices_raw_sig = state.signal(nil :: JsonObj?)
 
 local ev_watchers: { [string]: { (string, string) -> () } } = {}
-type Emit = {
-    outputs: (({ any }) -> ())?,
-    workspaces: (({ any }) -> ())?,
-    windows: (({ any }) -> ())?,
-    active_window: ((any) -> ())?,
-    keyboard: ((any) -> ())?,
-    layers: (({ any }) -> ())?,
-    cursor: (({ x: number, y: number }) -> ())?,
-    bell: ((any) -> ())?,
-    snapshot: ((any) -> ())?,
-}
 local active_emit: Emit? = nil
-local ev_conn: any = nil
+local ev_conn: ipc.IpcConn? = nil
 local started = false
 local reconnect_timer: number? = nil
 local refresh_timer: number? = nil
 local pending_dirty: { [string]: boolean } = {}
 local urgent_addrs: { [string]: boolean } = {}
 
-local raw_monitors: { any } = {}
-local raw_workspaces: { any } = {}
-local raw_active_workspace: any = nil
-local raw_clients: { any } = {}
-local raw_active_window: any = nil
-local raw_devices: any = nil
-local raw_layers: any = nil
+local raw_active_workspace: JsonObj? = nil
+local raw_active_window: JsonObj? = nil
+local raw_layers: JsonObj? = nil
 local raw_cursor: { x: number, y: number } = { x = 0, y = 0 }
 local main_kb_name = ""
 
 local function build_monitor_name_map(): { [number]: string }
     local map: { [number]: string } = {}
-    for _, m in ipairs(raw_monitors) do
+    for _, m in ipairs(monitors_raw_sig:peek()) do
         local id = tonumber(m.id)
         if id ~= nil then
             map[id] = tostring(m.name or "")
@@ -297,43 +279,53 @@ local function build_monitor_name_map(): { [number]: string }
     return map
 end
 
-local function build_outputs(): { any }
-    local out: { any } = {}
+local function build_outputs(): { OutputInfo }
+    local out: { OutputInfo } = {}
     local specials: { [string]: string } = {}
     local focused_mon = ""
 
-    for _, m in ipairs(raw_monitors) do
+    for _, m in ipairs(monitors_raw_sig:peek()) do
         local name = tostring(m.name or "")
         local w = tonumber(m.width) or 0
         local h = tonumber(m.height) or 0
         local rr = tonumber(m.refreshRate) or 0
         local active_ws = 0
         if type(m.activeWorkspace) == "table" then
-            active_ws = tonumber(m.activeWorkspace.id) or 0
+            active_ws = tonumber((m.activeWorkspace :: JsonObj).id) or 0
         end
         local is_focused = m.focused == true
         if is_focused then
             focused_mon = name
         end
         if type(m.specialWorkspace) == "table" then
-            local sname = tostring(m.specialWorkspace.name or "")
+            local sname = tostring((m.specialWorkspace :: JsonObj).name or "")
             if sname ~= "" then
                 specials[name] = sname
             end
         end
 
-        local usable: any = nil
+        local usable: Rect? = nil
         if type(m.reserved) == "table" then
-            local left = tonumber(m.reserved[1]) or 0
-            local top = tonumber(m.reserved[2]) or 0
-            local right = tonumber(m.reserved[3]) or 0
-            local bottom = tonumber(m.reserved[4]) or 0
+            local res = m.reserved :: { unknown }
+            local left = tonumber(res[1]) or 0
+            local top = tonumber(res[2]) or 0
+            local right = tonumber(res[3]) or 0
+            local bottom = tonumber(res[4]) or 0
             usable = {
                 x = left,
                 y = top,
                 width = math.max(0, w - left - right),
                 height = math.max(0, h - top - bottom),
             }
+        end
+
+        local modes: { string } = {}
+        if type(m.availableModes) == "table" then
+            for _, mode in ipairs(m.availableModes :: { unknown }) do
+                if type(mode) == "string" then
+                    modes[#modes + 1] = mode
+                end
+            end
         end
 
         out[#out + 1] = {
@@ -347,7 +339,7 @@ local function build_outputs(): { any }
             height = h,
             scale = tonumber(m.scale) or 1.0,
             mode = if w > 0 and h > 0 then string.format("%dx%d@%.2f", w, h, rr) else "",
-            modes = if type(m.availableModes) == "table" then m.availableModes else {},
+            modes = modes,
             transform = tonumber(m.transform) or 0,
             usable = usable,
         }
@@ -358,14 +350,15 @@ local function build_outputs(): { any }
     return out
 end
 
-local function build_workspaces(): { any }
+local function build_workspaces(): { Workspace }
     local visible_ids: { [number]: boolean } = {}
     local visible_names: { [string]: boolean } = {}
-    for _, m in ipairs(raw_monitors) do
+    for _, m in ipairs(monitors_raw_sig:peek()) do
         if type(m.activeWorkspace) == "table" then
-            local aid = tonumber(m.activeWorkspace.id)
+            local aw = m.activeWorkspace :: JsonObj
+            local aid = tonumber(aw.id)
             if aid then visible_ids[aid] = true end
-            local aname = tostring(m.activeWorkspace.name or "")
+            local aname = tostring(aw.name or "")
             if aname ~= "" then visible_names[aname] = true end
         end
     end
@@ -378,16 +371,16 @@ local function build_workspaces(): { any }
     end
 
     local urgent_ws_ids: { [number]: boolean } = {}
-    for _, c in ipairs(raw_clients) do
+    for _, c in ipairs(clients_raw_sig:peek()) do
         local addr = norm_addr(c.address)
         if urgent_addrs[addr] and type(c.workspace) == "table" then
-            local wid = tonumber(c.workspace.id)
+            local wid = tonumber((c.workspace :: JsonObj).id)
             if wid then urgent_ws_ids[wid] = true end
         end
     end
 
-    local out: { any } = {}
-    for _, w in ipairs(raw_workspaces) do
+    local out: { Workspace } = {}
+    for _, w in ipairs(workspaces_raw_sig:peek()) do
         if not is_special_workspace(w) then
             local id = tonumber(w.id) or 0
             local name = tostring(w.name or tostring(id))
@@ -409,41 +402,37 @@ local function build_workspaces(): { any }
         end
     end
 
-    table.sort(out, function(a: { id: number, name: string }, b: { id: number, name: string })
+    table.sort(out, function(a: Workspace, b: Workspace)
         if a.id ~= b.id then return a.id < b.id end
         return a.name < b.name
     end)
     return out
 end
 
-local function build_windows(): ({ any }, any)
+local function build_windows(): ({ WindowInfo }, ActiveWindow?)
     local mon_names = build_monitor_name_map()
     local active_addr = ""
     if type(raw_active_window) == "table" and raw_active_window.address then
         active_addr = norm_addr(raw_active_window.address)
     end
 
-    local out: { any } = {}
-    for _, c in ipairs(raw_clients) do
+    local out: { WindowInfo } = {}
+    for _, c in ipairs(clients_raw_sig:peek()) do
         local addr = norm_addr(c.address)
         local ws_id: number? = nil
         if type(c.workspace) == "table" then
-            ws_id = tonumber(c.workspace.id)
+            ws_id = tonumber((c.workspace :: JsonObj).id)
         end
-        local tag: string? = nil
-        if type(c.tags) == "table" and #c.tags > 0 then
-            tag = tostring(c.tags[1])
-        end
-        local at = if type(c.at) == "table" then c.at else nil
-        local sz = if type(c.size) == "table" then c.size else nil
+        local at: { unknown }? = if type(c.at) == "table" then c.at :: { unknown } else nil
+        local sz: { unknown }? = if type(c.size) == "table" then c.size :: { unknown } else nil
         local mon_id = tonumber(c.monitor)
 
         out[#out + 1] = {
             id = addr,
             app_id = tostring(c.class or c.initialClass or ""),
             title = tostring(c.title or c.initialTitle or ""),
-            icon = "",
-            tag = tag,
+            icon = nil,
+            tag = first_tag(c.tags),
             workspace = ws_id,
             output = if mon_id ~= nil then (mon_names[mon_id] or "") else "",
             floating = c.floating == true,
@@ -460,51 +449,50 @@ local function build_windows(): ({ any }, any)
         }
     end
 
-    local active: any = nil
+    local active: ActiveWindow? = nil
     if type(raw_active_window) == "table" and active_addr ~= "" then
-        local tag: string? = nil
-        if type(raw_active_window.tags) == "table" and #raw_active_window.tags > 0 then
-            tag = tostring(raw_active_window.tags[1])
-        end
-        active = {
+        local item: ActiveWindow = {
             id = active_addr,
             title = tostring(raw_active_window.title or raw_active_window.initialTitle or ""),
             app_id = tostring(raw_active_window.class or raw_active_window.initialClass or ""),
-            icon = "",
-            tag = tag,
+            icon = nil,
+            tag = first_tag(raw_active_window.tags),
             workspace = if type(raw_active_window.workspace) == "table"
-                then tonumber(raw_active_window.workspace.id)
+                then tonumber((raw_active_window.workspace :: JsonObj).id)
                 else nil,
             floating = raw_active_window.floating == true,
             fullscreen = is_fullscreen(raw_active_window.fullscreen),
         }
+        active = item
     end
 
     return out, active
 end
 
-local function build_keyboard(): any
+local function build_keyboard(): KeyboardInfo
+    local raw_devices = devices_raw_sig:peek()
     if type(raw_devices) ~= "table" or type(raw_devices.keyboards) ~= "table" then
         return { layouts = {}, variants = {}, current = 0, name = "" }
     end
 
-    local picked: any = nil
-    for _, k in ipairs(raw_devices.keyboards :: { any }) do
+    local keyboards = raw_devices.keyboards :: { JsonObj }
+    local picked: JsonObj? = nil
+    for _, k in ipairs(keyboards) do
         if k.main == true then
             picked = k
             break
         end
     end
     if not picked then
-        picked = raw_devices.keyboards[1]
+        picked = keyboards[1]
     end
     if not picked then
         return { layouts = {}, variants = {}, current = 0, name = "" }
     end
 
     main_kb_name = tostring(picked.name or "")
-    local layouts = split_csv(picked.layout)
-    local variants = split_csv(picked.variant)
+    local layouts = split_csv(if type(picked.layout) == "string" then picked.layout else nil)
+    local variants = split_csv(if type(picked.variant) == "string" then picked.variant else nil)
     local cur = tonumber(picked.active_layout_index) or 0
     local keymap = tostring(picked.active_keymap or "")
     return {
@@ -515,27 +503,31 @@ local function build_keyboard(): any
     }
 end
 
-local function build_layers(): { any }
-    local out: { any } = {}
+local function build_layers(): { LayerInfo }
+    local out: { LayerInfo } = {}
     if type(raw_layers) ~= "table" then return out end
-    for mon_name, mon_data in pairs(raw_layers) do
-        if type(mon_data) == "table" and type(mon_data.levels) == "table" then
-            for level_key, list in pairs(mon_data.levels) do
-                if type(list) == "table" then
-                    local layer_name = LAYER_NAMES[tostring(level_key)] or tostring(level_key)
-                    for _, item in ipairs(list :: { any }) do
-                        out[#out + 1] = {
-                            address = norm_addr(item.address),
-                            namespace = tostring(item.namespace or ""),
-                            output = tostring(mon_name),
-                            layer = layer_name,
-                            x = tonumber(item.x) or 0,
-                            y = tonumber(item.y) or 0,
-                            width = tonumber(item.w) or 0,
-                            height = tonumber(item.h) or 0,
-                            alpha = tonumber(item.alpha) or 1.0,
-                            pid = tonumber(item.pid),
-                        }
+    for mon_name, mon_data_raw in pairs(raw_layers) do
+        if type(mon_data_raw) == "table" then
+            local levels_raw = (mon_data_raw :: JsonObj).levels
+            if type(levels_raw) == "table" then
+                for level_key, list_raw in pairs(levels_raw :: JsonObj) do
+                    if type(list_raw) == "table" then
+                        local layer_name = LAYER_NAMES[tostring(level_key)] or tostring(level_key)
+                        for _, item in ipairs(list_raw :: { JsonObj }) do
+                            local addr = norm_addr(item.address)
+                            out[#out + 1] = {
+                                id = if addr ~= "" then addr else nil,
+                                namespace = tostring(item.namespace or ""),
+                                output = tostring(mon_name),
+                                layer = layer_name,
+                                x = tonumber(item.x) or 0,
+                                y = tonumber(item.y) or 0,
+                                width = tonumber(item.w) or 0,
+                                height = tonumber(item.h) or 0,
+                                alpha = tonumber(item.alpha) or 1.0,
+                                pid = tonumber(item.pid),
+                            }
+                        end
                     end
                 end
             end
@@ -545,14 +537,14 @@ local function build_layers(): { any }
 end
 
 local function emit_snapshot()
-    if not active_emit or not active_emit.snapshot then return end
+    if not active_emit then return end
     active_emit.snapshot({
-        monitors = raw_monitors,
-        workspaces = raw_workspaces,
+        monitors = monitors_raw_sig:peek(),
+        workspaces = workspaces_raw_sig:peek(),
         active_workspace = raw_active_workspace,
-        clients = raw_clients,
+        clients = clients_raw_sig:peek(),
         active_window = raw_active_window,
-        devices = raw_devices,
+        devices = devices_raw_sig:peek(),
         layers = raw_layers,
         cursor = raw_cursor,
         submap = submap_sig:peek(),
@@ -574,20 +566,20 @@ local function emit_changes(changed: { [string]: boolean })
     if changed.monitors then
         -- build_outputs also updates the Hyprland-specific monitor signals.
         local outs = build_outputs()
-        if emit and emit.outputs then emit.outputs(outs) end
+        if emit then emit.outputs(outs) end
     end
     if not emit then return end
     if changed.workspaces or changed.monitors or changed.clients then
-        if emit.workspaces then emit.workspaces(build_workspaces()) end
+        emit.workspaces(build_workspaces())
     end
     if changed.clients or changed.monitors then
         local wins, active = build_windows()
-        if emit.windows then emit.windows(wins) end
-        if emit.active_window then emit.active_window(active) end
+        emit.windows(wins)
+        emit.active_window(active)
     end
-    if changed.devices and emit.keyboard then emit.keyboard(build_keyboard()) end
-    if changed.layers and emit.layers then emit.layers(build_layers()) end
-    if changed.cursor and emit.cursor then emit.cursor(raw_cursor) end
+    if changed.devices then emit.keyboard(build_keyboard()) end
+    if changed.layers then emit.layers(build_layers()) end
+    if changed.cursor then emit.cursor(raw_cursor) end
     emit_snapshot()
 end
 
@@ -636,27 +628,24 @@ local function flush_refresh()
                 if type(v) ~= "table" then continue end
 
                 if slot == "monitors" then
-                    raw_monitors = v
-                    monitors_raw_sig:set(v)
+                    monitors_raw_sig:set(v :: { JsonObj })
                 elseif slot == "workspaces" then
-                    raw_workspaces = v
-                    workspaces_raw_sig:set(v)
+                    workspaces_raw_sig:set(v :: { JsonObj })
                 elseif slot == "activeworkspace" then
-                    raw_active_workspace = v
+                    raw_active_workspace = v :: JsonObj
                     changed.workspaces = true
                 elseif slot == "clients" then
-                    raw_clients = v
-                    clients_raw_sig:set(v)
+                    clients_raw_sig:set(v :: { JsonObj })
                 elseif slot == "activewindow" then
-                    raw_active_window = v
+                    raw_active_window = v :: JsonObj
                     changed.clients = true
                 elseif slot == "devices" then
-                    raw_devices = v
-                    devices_raw_sig:set(v)
+                    devices_raw_sig:set(v :: JsonObj)
                 elseif slot == "layers" then
-                    raw_layers = v
+                    raw_layers = v :: JsonObj
                 elseif slot == "cursor" then
-                    raw_cursor = { x = tonumber(v.x) or 0, y = tonumber(v.y) or 0 }
+                    local cur = v :: JsonObj
+                    raw_cursor = { x = tonumber(cur.x) or 0, y = tonumber(cur.y) or 0 }
                 end
                 changed[slot] = true
             end
@@ -679,8 +668,7 @@ local function schedule_refresh(flags: { [string]: boolean }, immediate: boolean
     end
     if not refresh_timer then
         -- Coalesce rapid bursts of socket2 events into one batch query.
-        local id = time.after(15, flush_refresh)
-        refresh_timer = id
+        refresh_timer = time.after(15, flush_refresh)
     end
 end
 
@@ -688,13 +676,13 @@ local function fire_watchers(name: string, data: string)
     local specific = ev_watchers[name]
     if specific then
         for _, cb in ipairs(table.clone(specific)) do
-            pcall(cb, data, name)
+            pcall(cb, name, data)
         end
     end
     local wildcard = ev_watchers["*"]
     if wildcard then
         for _, cb in ipairs(table.clone(wildcard)) do
-            pcall(cb, data, name)
+            pcall(cb, name, data)
         end
     end
 end
@@ -705,24 +693,9 @@ local function handle_s2_event(name: string, data: string)
     if name == "submap" then
         submap_sig:set(if data == "default" then "" else data)
     elseif name == "activespecial" or name == "activespecialv2" then
-        -- v2 prefixes the workspace name with a numeric id.
-        local payload = if name == "activespecialv2" then data:match("^[^,]*,(.*)$") else data
-        local comma = payload and payload:find(",", 1, true)
-        if payload and comma then
-            local ws_name = payload:sub(1, comma - 1)
-            local mon_name = payload:sub(comma + 1)
-            local next_map = table.clone(special_sig:peek() :: { [string]: string })
-            next_map[mon_name] = if ws_name ~= "" then ws_name else nil
-            special_sig:set(next_map)
-        end
         schedule_refresh({ monitors = true })
-    elseif name == "focusedmon" or name == "focusedmonv2" then
-        local comma = data:find(",", 1, true)
-        if comma then
-            focused_mon_sig:set(data:sub(1, comma - 1))
-        end
-        schedule_refresh({ monitors = true, workspaces = true, clients = true })
-    elseif name == "workspace" or name == "workspacev2"
+    elseif name == "focusedmon" or name == "focusedmonv2"
+        or name == "workspace" or name == "workspacev2"
         or name == "createworkspace" or name == "createworkspacev2"
         or name == "destroyworkspace" or name == "destroyworkspacev2"
         or name == "moveworkspace" or name == "moveworkspacev2"
@@ -742,17 +715,17 @@ local function handle_s2_event(name: string, data: string)
         local app_id: string? = nil
         local title: string? = nil
         local ws_id: number? = nil
-        for _, c in ipairs(raw_clients) do
+        for _, c in ipairs(clients_raw_sig:peek()) do
             if norm_addr(c.address) == addr then
                 app_id = tostring(c.class or c.initialClass or "")
                 title = tostring(c.title or c.initialTitle or "")
                 if type(c.workspace) == "table" then
-                    ws_id = tonumber(c.workspace.id)
+                    ws_id = tonumber((c.workspace :: JsonObj).id)
                 end
                 break
             end
         end
-        if active_emit and active_emit.bell then
+        if active_emit then
             active_emit.bell({ app_id = app_id, title = title, workspace = ws_id })
         end
     elseif name == "activewindow"
@@ -790,20 +763,12 @@ local function connect_events()
         local buf = ""
         ev_conn = ipc.connect(s2, {
             data = function(chunk: string)
-                buf ..= chunk
-                while true do
-                    local nl = buf:find("\n", 1, true)
-                    if not nl then break end
-                    local line = buf:sub(1, nl - 1)
-                    buf = buf:sub(nl + 1)
-                    if line:sub(-1) == "\r" then
-                        line = line:sub(1, -2)
-                    end
+                buf = wm_types.read_lines(buf, chunk, function(line: string)
                     local sep = line:find(">>", 1, true)
                     if sep then
                         handle_s2_event(line:sub(1, sep - 1), line:sub(sep + 2))
                     end
-                end
+                end)
             end,
             close = function()
                 ev_conn = nil
@@ -824,7 +789,6 @@ local function ensure_started()
     if started or not hyprland.available() then return end
     started = true
     connect_events()
-    if not ev_conn then schedule_refresh(ALL_FIELDS, true) end
 end
 
 hyprland.submap = state.lazy(submap_sig, ensure_started)
@@ -855,7 +819,7 @@ function hyprland.on_event(event: string, cb: (string, string) -> ()): () -> ()
     end
 end
 
-function hyprland.connect(emit: Emit): any
+function hyprland.connect(emit: Emit): WmDriver
     active_emit = emit
     if started then
         state.batch(function() emit_changes(ALL_FIELDS) end)
@@ -896,7 +860,7 @@ function hyprland.connect(emit: Emit): any
             local target = if main_kb_name ~= "" then main_kb_name else "all"
             hyprland.request("switchxkblayout " .. target .. " next")
         end,
-        configure_output = function(name: string, opts: { [string]: any })
+        configure_output = function(name: string, opts: OutputConfig)
             local fields: { string } = { "output = " .. lua_quote(name) }
             if opts.enabled == false then
                 fields[#fields + 1] = "disabled = true"
@@ -922,7 +886,7 @@ function hyprland.connect(emit: Emit): any
         reload = function()
             hyprland.reload()
         end,
-        dispatch = function(cmd: string, ...: any)
+        dispatch = function(cmd: string, ...: unknown)
             local argc = select("#", ...)
             if argc == 0 then
                 hyprland.dispatch(cmd)

@@ -95,7 +95,7 @@ return ui.window({
     margin = { top = 8, left = 12, right = 12 },
     namespace = "hati-bar",
 }, function()
-    local a = audio.snapshot:get()
+    local a = audio.state:get()
     local vol = if not a.available then "No Audio"
         elseif a.muted then "Muted"
         else ("Vol " .. tostring(a.volume) .. "%")
@@ -107,19 +107,19 @@ return ui.window({
         align = "center",
         justify = "space_between",
         radius = 20,
-        bg = "#14161fe0",
+        background = "#14161fe0",
     }, {
-        ui.text(clock_text:get(), { size = 14, color = "#e6eaf8" }),
+        ui.text(clock_text:get(), { font_size = 14, color = "#e6eaf8" }),
         ui.box({
             padding_x = 10,
             height = 26,
             radius = 13,
             align = "center",
             justify = "center",
-            bg = "#222638",
+            background = "#222638",
             on_click = function() audio.toggle_mute() end,
             on_scroll = function(dy) audio.adjust_volume(if dy > 0 then 5 else -5, 150) end,
-        }, ui.text(vol, { size = 13, color = "#e6eaf8" })),
+        }, ui.text(vol, { font_size = 13, color = "#e6eaf8" })),
     })
 end)
 ```
@@ -151,11 +151,12 @@ Luau SDK batteries:
 - `@hati/hotkeys` - global hotkeys via `xx-hotkey-v1` and `hyprland-global-shortcuts-v1`
 - `@hati/wm` - shared WM interface and window previews (`skoll`, `hyprland`, and generic `wayland` backends, plus Hyprland-specific IPC under `@hati/wm/hyprland`)
 
-Luau type definitions live in `types/` (aliased as `@hati` in `.luaurc`).
+Point the `@hati` alias in `.luaurc` at `types/` in the repository. The M3E declarations import widget types from `src/sdk/`, so keep both directories together.
 
 ## Testing
 
 ```sh
+luau-analyze src/sdk/ types/ examples/visualizer_3d.luau
 cargo test
 cargo clippy --all-targets
 ```

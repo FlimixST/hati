@@ -4,7 +4,8 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use mani::render3d::{BlendKind, CustomShaderOptions};
+use mani::gpu::Device;
+use mani::render3d::{BlendKind, CustomShaderOptions, Renderer};
 use mlua::{Lua, MultiValue, Result as LuaResult, Value};
 
 use crate::runtime::vm;
@@ -16,15 +17,14 @@ fn poll_wgpu_error_scope(device: &wgpu::Device) -> Option<wgpu::Error> {
     let mut fut = pin!(device.pop_error_scope());
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    for _ in 0..64 {
+    loop {
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(err) => return err,
             Poll::Pending => {
-                device.poll(wgpu::Maintain::Poll);
+                device.poll(wgpu::Maintain::Wait);
             }
         }
     }
-    None
 }
 
 fn shader_source(mgr: &SceneManager, scene_id: u32, raw: String) -> Result<(u8, String), String> {
@@ -40,6 +40,26 @@ fn shader_source(mgr: &SceneManager, scene_id: u32, raw: String) -> Result<(u8, 
             .map_err(|err| format!("failed to read shader: {err}"))?
     };
     Ok((scene.msaa_samples, source))
+}
+
+fn register_validated_shader(
+    mgr: &SceneManager,
+    msaa: u8,
+    kind: &str,
+    register: impl FnOnce(&Device, &mut Renderer) -> Result<u32, String>,
+    unregister: impl FnOnce(&mut Renderer, u32),
+) -> Result<u32, String> {
+    mgr.with_renderer(msaa, |dev, renderer| {
+        dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let res = register(dev, renderer);
+        if let Some(err) = poll_wgpu_error_scope(&dev.device) {
+            if let Ok(id) = res {
+                unregister(renderer, id);
+            }
+            return Err(format!("{kind} validation failed: {err}"));
+        }
+        res
+    })?
 }
 
 pub(super) fn lua_register_shader(
@@ -66,47 +86,37 @@ pub(super) fn lua_register_shader(
         _ => Some(wgpu::Face::Back),
     };
     let blend_kind = match opts.and_then(|t| tbl_str(t, "blend")).as_deref() {
-        Some("alpha") | Some("straight") => BlendKind::Straight,
-        Some("premul") | Some("premultiplied") => BlendKind::Premultiplied,
+        Some("alpha") => BlendKind::Straight,
+        Some("premul") => BlendKind::Premultiplied,
         _ => BlendKind::None,
     };
     let depth_write = opts
         .and_then(|t| tbl_bool(t, "depth_write"))
         .unwrap_or(true);
 
-    let shader_id = {
-        let mgr = mgr_rc.borrow();
-        let mut comp = mgr.compositor.borrow_mut();
-        let dev = match comp.ensure_device() {
-            Ok(d) => d,
-            Err(err) => return vm::nil_err(lua, err.to_string()),
-        };
-        let mut gpu = mgr.gpu.borrow_mut();
-        let renderer = match gpu.ensure_renderer(dev, msaa) {
-            Ok(r) => r,
-            Err(err) => return vm::nil_err(lua, err),
-        };
-        dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let res = renderer.register_custom_shader(
-            dev,
-            &CustomShaderOptions {
-                wgsl_source: &wgsl_source,
-                cull_mode,
-                blend_kind,
-                depth_write,
-            },
-        );
-        let wgpu_err = poll_wgpu_error_scope(&dev.device);
-        if let Some(err) = wgpu_err {
-            if let Ok(id) = res {
-                renderer.unregister_custom_shader(id);
-            }
-            return vm::nil_err(lua, format!("shader validation failed: {err}"));
-        }
-        match res {
-            Ok(id) => id,
-            Err(err) => return vm::nil_err(lua, err.to_string()),
-        }
+    let shader_id = match register_validated_shader(
+        &mgr_rc.borrow(),
+        msaa,
+        "shader",
+        |dev, renderer| {
+            renderer
+                .register_custom_shader(
+                    dev,
+                    &CustomShaderOptions {
+                        wgsl_source: &wgsl_source,
+                        cull_mode,
+                        blend_kind,
+                        depth_write,
+                    },
+                )
+                .map_err(|err| err.to_string())
+        },
+        |renderer, id| {
+            renderer.unregister_custom_shader(id);
+        },
+    ) {
+        Ok(id) => id,
+        Err(err) => return vm::nil_err(lua, err),
     };
 
     if let Some(scene) = mgr_rc.borrow_mut().scenes.get_mut(&scene_id) {
@@ -125,15 +135,41 @@ pub(super) fn lua_unregister_shader(
         return ok_bool(false);
     };
     let mut mgr = mgr_rc.borrow_mut();
-    if let Some(scene) = mgr.scenes.get_mut(&scene_id)
-        && let Some(idx) = scene.mesh_shaders.iter().position(|&id| id == shader_id)
-    {
-        scene.mesh_shaders.swap_remove(idx);
-        scene.bump();
-    } else {
+    let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
         return ok_bool(false);
+    };
+    let Some(idx) = scene.mesh_shaders.iter().position(|&id| id == shader_id) else {
+        return ok_bool(false);
+    };
+    scene.mesh_shaders.swap_remove(idx);
+
+    let mut cleared = Vec::new();
+    for node in scene.nodes.values_mut() {
+        if !node.model_id.is_valid() {
+            continue;
+        }
+        if node
+            .materials
+            .iter()
+            .any(|nm| nm.custom_shader == Some(shader_id))
+        {
+            for (i, nm) in Rc::make_mut(&mut node.materials).iter_mut().enumerate() {
+                if nm.custom_shader == Some(shader_id) {
+                    nm.custom_shader = None;
+                    cleared.push((node.model_id, i));
+                }
+            }
+        }
     }
-    let removed = mgr.gpu.borrow_mut().unregister_custom_shader(shader_id);
+    scene.bump();
+
+    let mut gpu = mgr.gpu.borrow_mut();
+    if let Some(renderer) = gpu.renderer.as_mut() {
+        for (model_id, mat_idx) in cleared {
+            renderer.set_material_custom_shader(model_id, mat_idx, None);
+        }
+    }
+    let removed = gpu.unregister_custom_shader(shader_id);
     ok_bool(removed)
 }
 
@@ -154,31 +190,21 @@ pub(super) fn lua_register_post_shader(
         Err(err) => return vm::nil_err(lua, err),
     };
 
-    let shader_id = {
-        let mgr = mgr_rc.borrow();
-        let mut comp = mgr.compositor.borrow_mut();
-        let dev = match comp.ensure_device() {
-            Ok(d) => d,
-            Err(err) => return vm::nil_err(lua, err.to_string()),
-        };
-        let mut gpu = mgr.gpu.borrow_mut();
-        let renderer = match gpu.ensure_renderer(dev, msaa) {
-            Ok(r) => r,
-            Err(err) => return vm::nil_err(lua, err),
-        };
-        dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let res = renderer.register_post_shader(dev, &wgsl_source);
-        let wgpu_err = poll_wgpu_error_scope(&dev.device);
-        if let Some(err) = wgpu_err {
-            if let Ok(id) = res {
-                renderer.unregister_post_shader(id);
-            }
-            return vm::nil_err(lua, format!("post shader validation failed: {err}"));
-        }
-        match res {
-            Ok(id) => id,
-            Err(err) => return vm::nil_err(lua, err.to_string()),
-        }
+    let shader_id = match register_validated_shader(
+        &mgr_rc.borrow(),
+        msaa,
+        "post shader",
+        |dev, renderer| {
+            renderer
+                .register_post_shader(dev, &wgsl_source)
+                .map_err(|err| err.to_string())
+        },
+        |renderer, id| {
+            renderer.unregister_post_shader(id);
+        },
+    ) {
+        Ok(id) => id,
+        Err(err) => return vm::nil_err(lua, err),
     };
 
     if let Some(scene) = mgr_rc.borrow_mut().scenes.get_mut(&scene_id) {
@@ -197,17 +223,17 @@ pub(super) fn lua_unregister_post_shader(
         return ok_bool(false);
     };
     let mut mgr = mgr_rc.borrow_mut();
-    if let Some(scene) = mgr.scenes.get_mut(&scene_id)
-        && let Some(idx) = scene.post_shaders.iter().position(|&id| id == shader_id)
-    {
-        scene.post_shaders.swap_remove(idx);
-        if scene.world.post.custom_shader == Some(shader_id) {
-            scene.world.post.custom_shader = None;
-        }
-        scene.bump();
-    } else {
+    let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
         return ok_bool(false);
+    };
+    let Some(idx) = scene.post_shaders.iter().position(|&id| id == shader_id) else {
+        return ok_bool(false);
+    };
+    scene.post_shaders.swap_remove(idx);
+    if scene.world.post.custom_shader == Some(shader_id) {
+        scene.world.post.custom_shader = None;
     }
+    scene.bump();
     let removed = mgr.gpu.borrow_mut().unregister_post_shader(shader_id);
     ok_bool(removed)
 }
@@ -250,13 +276,24 @@ pub(super) fn lua_node_shader(
             return vm::nil_err(lua, err);
         }
         let scene = mgr.scenes.get_mut(&scene_id).unwrap();
-        let mid = scene.nodes[&node_id].model_id;
+        let node = scene.nodes.get_mut(&node_id).unwrap();
+        let mats = Rc::make_mut(&mut node.materials);
+        let range = match mat_idx_opt {
+            Some(idx) => (idx - 1) as usize..idx as usize,
+            None => 0..mats.len(),
+        };
+        for i in range {
+            if let Some(nm) = mats.get_mut(i) {
+                nm.custom_shader = shader_id;
+            }
+        }
+        let mid = node.model_id;
         let msaa = scene.msaa_samples;
         scene.bump();
         (mid, count, msaa)
     };
 
-    mgr_rc.borrow().with_renderer(msaa, |_, renderer| {
+    if let Err(err) = mgr_rc.borrow().with_renderer(msaa, |_, renderer| {
         let range = match mat_idx_opt {
             Some(idx) => (idx - 1) as usize..idx as usize,
             None => 0..mat_count,
@@ -264,6 +301,8 @@ pub(super) fn lua_node_shader(
         for i in range {
             renderer.set_material_custom_shader(model_id, i, shader_id);
         }
-    })?;
+    }) {
+        return vm::nil_err(lua, err);
+    }
     ok_bool(true)
 }

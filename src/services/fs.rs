@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -9,14 +10,14 @@ use std::rc::Rc;
 use mlua::{Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
 use rustix::event::epoll::EventFlags;
 
-use crate::runtime::{FdToken, Reactor, ReactorEvent, vm};
+use crate::runtime::{FdToken, Reactor, ReactorEvent, args, vm};
+use crate::services::{next_id, remove_rc_key};
 use crate::sys::inotify::Inotify;
 
 const READ_BYTES_MAX: usize = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 
 struct WatchEntry {
-    id: u32,
     wd: i32,
     callback: Rc<RegistryKey>,
 }
@@ -25,7 +26,8 @@ struct FsInner {
     reactor: Rc<RefCell<Reactor>>,
     inotify: Option<Inotify>,
     inotify_token: Option<FdToken>,
-    watches: Vec<WatchEntry>,
+    watches: HashMap<u32, WatchEntry>,
+    by_wd: HashMap<i32, Vec<u32>>,
     next_watch_id: u32,
 }
 
@@ -49,38 +51,64 @@ impl FsInner {
         let wd = self
             .inotify
             .as_ref()
-            .expect("inotify initialized")
+            .ok_or_else(|| "inotify unavailable".to_string())?
             .add_dir(path)
             .map_err(|e| e.to_string())?;
-        let key = Rc::new(lua.create_registry_value(cb).map_err(|e| e.to_string())?);
+        let key = match lua.create_registry_value(cb) {
+            Ok(k) => Rc::new(k),
+            Err(e) => {
+                if !self.by_wd.contains_key(&wd)
+                    && let Some(inotify) = &self.inotify
+                {
+                    inotify.remove_watch(wd);
+                }
+                return Err(e.to_string());
+            }
+        };
 
-        let id = self.next_watch_id;
-        self.next_watch_id = self.next_watch_id.wrapping_add(1);
-        if self.next_watch_id == 0 {
-            self.next_watch_id = 1;
-        }
-        self.watches.push(WatchEntry {
-            id,
-            wd,
-            callback: key,
-        });
+        let id = next_id(&mut self.next_watch_id);
+        self.watches.insert(id, WatchEntry { wd, callback: key });
+        self.by_wd.entry(wd).or_default().push(id);
         Ok(id)
     }
 
-    fn stop_watch_by_id(&mut self, id: u32) {
-        let Some(pos) = self.watches.iter().position(|w| w.id == id) else {
+    fn stop_watch_by_id(&mut self, lua: &Lua, id: u32) {
+        let Some(removed) = self.watches.remove(&id) else {
             return;
         };
-        let removed = self.watches.remove(pos);
-        let still_used = self.watches.iter().any(|w| w.wd == removed.wd);
-        if !still_used {
-            if let Some(inotify) = &self.inotify {
-                inotify.remove_watch(removed.wd);
+        let remove_wd = if let Some(ids) = self.by_wd.get_mut(&removed.wd) {
+            ids.retain(|&w| w != id);
+            if ids.is_empty() {
+                self.by_wd.remove(&removed.wd);
+                true
+            } else {
+                false
             }
+        } else {
+            true
+        };
+        if remove_wd && let Some(inotify) = &self.inotify {
+            inotify.remove_watch(removed.wd);
         }
+        remove_rc_key(lua, removed.callback);
+    }
+    fn shutdown(&mut self) {
+        if let Some(token) = self.inotify_token.take() {
+            self.reactor.borrow_mut().remove_fd(token);
+        }
+        self.inotify = None;
+        self.watches.clear();
+        self.by_wd.clear();
     }
 }
 
+impl Drop for FsInner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Clone)]
 pub struct FsService {
     inner: Rc<RefCell<FsInner>>,
 }
@@ -92,14 +120,15 @@ impl FsService {
                 reactor,
                 inotify: None,
                 inotify_token: None,
-                watches: Vec::new(),
+                watches: HashMap::new(),
+                by_wd: HashMap::new(),
                 next_watch_id: 1,
             })),
         }
     }
 
-    pub fn create_module(this: Rc<RefCell<Self>>, lua: &Lua) -> LuaResult<Table> {
-        let inner = Rc::clone(&this.borrow().inner);
+    pub fn create_module(&self, lua: &Lua) -> LuaResult<Table> {
+        let inner = Rc::clone(&self.inner);
         let table = lua.create_table()?;
 
         table.set("read", lua.create_function(lua_read)?)?;
@@ -127,7 +156,7 @@ impl FsService {
         Ok(table)
     }
 
-    pub fn handle_event(&mut self, lua: &Lua, event: ReactorEvent) -> bool {
+    pub fn handle_event(&self, lua: &Lua, event: ReactorEvent) -> bool {
         let ReactorEvent::Fd { token, .. } = event else {
             return false;
         };
@@ -148,24 +177,16 @@ impl FsService {
         for (wd, name) in events {
             let matching_ids: Vec<u32> = {
                 let inner = self.inner.borrow();
-                inner
-                    .watches
-                    .iter()
-                    .filter(|w| w.wd == wd)
-                    .map(|w| w.id)
-                    .collect()
+                inner.by_wd.get(&wd).cloned().unwrap_or_default()
             };
             for id in matching_ids {
                 let cb = {
                     let inner = self.inner.borrow();
-                    inner
-                        .watches
-                        .iter()
-                        .find(|w| w.id == id)
-                        .map(|w| Rc::clone(&w.callback))
+                    inner.watches.get(&id).map(|w| Rc::clone(&w.callback))
                 };
                 if let Some(cb) = cb {
                     vm::call_registry(lua, &cb, name.as_str(), "fs.watch");
+                    remove_rc_key(lua, cb);
                 }
             }
         }
@@ -173,13 +194,8 @@ impl FsService {
         true
     }
 
-    pub fn shutdown(&mut self) {
-        let mut inner = self.inner.borrow_mut();
-        if let Some(token) = inner.inotify_token.take() {
-            inner.reactor.borrow_mut().remove_fd(token);
-        }
-        inner.inotify = None;
-        inner.watches.clear();
+    pub fn shutdown(&self) {
+        self.inner.borrow_mut().shutdown();
     }
 }
 
@@ -249,7 +265,7 @@ fn lua_write(lua: &Lua, (path, data): (Value, Value)) -> LuaResult<MultiValue> {
     if let Err(err) = std::fs::write(&*path_str, &*data.as_bytes()) {
         return vm::nil_err(lua, err.to_string());
     }
-    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+    args::ok_bool(true)
 }
 
 fn lua_append(lua: &Lua, (path, data): (Value, Value)) -> LuaResult<MultiValue> {
@@ -273,7 +289,7 @@ fn lua_append(lua: &Lua, (path, data): (Value, Value)) -> LuaResult<MultiValue> 
     if file.write_all(&data.as_bytes()).is_err() {
         return vm::nil_err(lua, "WriteFailed");
     }
-    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+    args::ok_bool(true)
 }
 
 fn lua_exists(_: &Lua, path: Value) -> LuaResult<bool> {
@@ -302,8 +318,6 @@ fn lua_stat(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
         "file"
     } else if ft.is_dir() {
         "directory"
-    } else if ft.is_symlink() {
-        "sym_link"
     } else if ft.is_block_device() {
         "block_device"
     } else if ft.is_char_device() {
@@ -372,11 +386,9 @@ fn lua_list(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
         Err(err) => return vm::nil_err(lua, err.to_string()),
     };
     let tbl = lua.create_table()?;
-    let mut idx: usize = 1;
-    for entry in entries.flatten() {
+    for (idx, entry) in (1usize..).zip(entries.flatten()) {
         let name = entry.file_name();
         tbl.raw_set(idx, lua.create_string(name.as_bytes())?)?;
-        idx += 1;
     }
     Ok(MultiValue::from_vec(vec![Value::Table(tbl)]))
 }
@@ -391,7 +403,7 @@ fn lua_mkdir(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
     if let Err(err) = std::fs::create_dir_all(&*path_str) {
         return vm::nil_err(lua, err.to_string());
     }
-    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+    args::ok_bool(true)
 }
 
 fn lua_remove(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
@@ -401,12 +413,17 @@ fn lua_remove(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
     let Ok(path_str) = path.to_str() else {
         return vm::nil_err(lua, "InvalidPath");
     };
-    if std::fs::remove_file(&*path_str).is_err() {
-        if let Err(err) = std::fs::remove_dir(&*path_str) {
-            return vm::nil_err(lua, err.to_string());
+    if let Err(file_err) = std::fs::remove_file(&*path_str) {
+        let is_dir = file_err.kind() == ErrorKind::IsADirectory
+            || std::fs::symlink_metadata(&*path_str).is_ok_and(|m| m.file_type().is_dir());
+        if !is_dir {
+            return vm::nil_err(lua, file_err.to_string());
+        }
+        if let Err(dir_err) = std::fs::remove_dir(&*path_str) {
+            return vm::nil_err(lua, dir_err.to_string());
         }
     }
-    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+    args::ok_bool(true)
 }
 
 fn lua_watch(
@@ -431,8 +448,8 @@ fn lua_watch(
     };
 
     let inner_c = Rc::clone(inner);
-    let stop_fn = lua.create_function(move |_, ()| {
-        inner_c.borrow_mut().stop_watch_by_id(id);
+    let stop_fn = lua.create_function(move |lua, ()| {
+        inner_c.borrow_mut().stop_watch_by_id(lua, id);
         Ok(())
     })?;
     Ok(MultiValue::from_vec(vec![Value::Function(stop_fn)]))

@@ -48,12 +48,6 @@ pub struct Margins {
     pub left: i32,
 }
 
-impl Margins {
-    pub fn any(self) -> bool {
-        self.top != 0 || self.right != 0 || self.bottom != 0 || self.left != 0
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Keyboard {
     #[default]
@@ -173,16 +167,16 @@ impl CursorShape {
             "move" => Some(Self::Move),
             "grab" => Some(Self::Grab),
             "grabbing" => Some(Self::Grabbing),
-            "not-allowed" | "not_allowed" => Some(Self::NotAllowed),
+            "not_allowed" => Some(Self::NotAllowed),
             "wait" => Some(Self::Wait),
             "progress" => Some(Self::Progress),
             "crosshair" => Some(Self::Crosshair),
-            "ew-resize" | "ew_resize" => Some(Self::EwResize),
-            "ns-resize" | "ns_resize" => Some(Self::NsResize),
-            "nesw-resize" | "nesw_resize" => Some(Self::NeswResize),
-            "nwse-resize" | "nwse_resize" => Some(Self::NwseResize),
-            "col-resize" | "col_resize" => Some(Self::ColResize),
-            "row-resize" | "row_resize" => Some(Self::RowResize),
+            "ew_resize" => Some(Self::EwResize),
+            "ns_resize" => Some(Self::NsResize),
+            "nesw_resize" => Some(Self::NeswResize),
+            "nwse_resize" => Some(Self::NwseResize),
+            "col_resize" => Some(Self::ColResize),
+            "row_resize" => Some(Self::RowResize),
             _ => None,
         }
     }
@@ -251,14 +245,13 @@ pub enum WindowEvent {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEventKind {
     Pressed,
     Released,
-    Activated,
-    Deactivated,
-    Failed,
-    Unavailable,
+    Bound,
+    Denied,
+    Revoked,
 }
 
 impl HotkeyEventKind {
@@ -266,10 +259,9 @@ impl HotkeyEventKind {
         match self {
             Self::Pressed => "pressed",
             Self::Released => "released",
-            Self::Activated => "activated",
-            Self::Deactivated => "deactivated",
-            Self::Failed => "failed",
-            Self::Unavailable => "unavailable",
+            Self::Bound => "bound",
+            Self::Denied => "denied",
+            Self::Revoked => "revoked",
         }
     }
 }
@@ -290,7 +282,6 @@ pub struct WmWorkspace {
     pub active: bool,
     pub urgent: bool,
     pub hidden: bool,
-    pub coords: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -300,8 +291,6 @@ pub struct WmWindow {
     pub title: String,
     pub output: String,
     pub activated: bool,
-    pub maximized: bool,
-    pub minimized: bool,
     pub fullscreen: bool,
 }
 

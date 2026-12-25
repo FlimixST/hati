@@ -15,30 +15,18 @@ use super::anim::NodeAnim;
 use super::lua_args::*;
 use super::nodes::{NodeMaterial, NodeTransform, SceneNode};
 
-pub(super) fn lua_add_primitive(
+fn prepare_geometry_material(
     mgr_rc: &Rc<RefCell<SceneManager>>,
-    lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let Some(scene_id) = arg_u32(&args, 0) else {
-        return vm::nil_err(lua, "invalid scene");
-    };
-    let Some(kind) = arg_str(&args, 1) else {
-        return vm::nil_err(lua, "expected primitive kind");
-    };
-    let opts = arg_table(&args, 2);
-
+    scene_id: u32,
+    opts: Option<&mlua::Table>,
+) -> Result<(u8, NodeMaterial, Option<String>), &'static str> {
     let (msaa, texture_path) = {
         let mgr = mgr_rc.borrow();
         let Some(scene) = mgr.scenes.get(&scene_id) else {
-            return vm::nil_err(lua, "invalid scene");
+            return Err("invalid scene");
         };
         let tex = opts
-            .and_then(|t| t.raw_get::<Value>("texture").ok())
-            .and_then(|v| match v {
-                Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
-                _ => None,
-            })
+            .and_then(|t| tbl_str(t, "texture"))
             .filter(|s| !s.is_empty())
             .map(|raw| mgr.resolve_path(&raw).to_string_lossy().into_owned());
         (scene.msaa_samples, tex)
@@ -61,6 +49,26 @@ pub(super) fn lua_add_primitive(
     if let Some(opts) = opts {
         apply_material_opts(&mut nm, opts);
     }
+    Ok((msaa, nm, texture_path))
+}
+
+pub(super) fn lua_add_primitive(
+    mgr_rc: &Rc<RefCell<SceneManager>>,
+    lua: &Lua,
+    args: MultiValue,
+) -> LuaResult<MultiValue> {
+    let Some(scene_id) = arg_u32(&args, 0) else {
+        return vm::nil_err(lua, "invalid scene");
+    };
+    let Some(kind) = arg_str(&args, 1) else {
+        return vm::nil_err(lua, "expected primitive kind");
+    };
+    let opts = arg_table(&args, 2);
+
+    let (msaa, nm, texture_path) = match prepare_geometry_material(mgr_rc, scene_id, opts) {
+        Ok(v) => v,
+        Err(err) => return vm::nil_err(lua, err),
+    };
     let mat = nm.mat.clone();
 
     let mut asset = match kind.as_str() {
@@ -97,19 +105,21 @@ pub(super) fn lua_add_primitive(
         "plane" => {
             let (w, d) = if let Some(opts) = opts {
                 match opts.raw_get::<Value>("size").ok() {
-                    Some(Value::Number(n)) if n.is_finite() => (n as f32, n as f32),
-                    Some(Value::Integer(n)) => (n as f32, n as f32),
+                    Some(v) if value_f32(&v).is_some() => {
+                        let s = value_f32(&v).unwrap();
+                        (s, s)
+                    }
                     Some(Value::Table(sz)) => {
-                        let a = match sz.raw_get::<Value>(1).ok() {
-                            Some(Value::Number(n)) => n as f32,
-                            Some(Value::Integer(n)) => n as f32,
-                            _ => 10.0,
-                        };
-                        let b = match sz.raw_get::<Value>(2).ok() {
-                            Some(Value::Number(n)) => n as f32,
-                            Some(Value::Integer(n)) => n as f32,
-                            _ => a,
-                        };
+                        let a = sz
+                            .raw_get::<Value>(1)
+                            .ok()
+                            .and_then(|v| value_f32(&v))
+                            .unwrap_or(10.0);
+                        let b = sz
+                            .raw_get::<Value>(2)
+                            .ok()
+                            .and_then(|v| value_f32(&v))
+                            .unwrap_or(a);
                         (a, b)
                     }
                     _ => (10.0, 10.0),
@@ -121,6 +131,7 @@ pub(super) fn lua_add_primitive(
         }
         _ => return vm::nil_err(lua, format!("unknown primitive: {kind}")),
     };
+
     if let Some(path) = texture_path {
         asset.textures.push(TextureSource {
             data: TextureData::FilePath(path),
@@ -144,24 +155,16 @@ fn upload_geometry(
     if let Some(built_mat) = asset.materials.first() {
         nm.mat = built_mat.clone();
     }
-    let model_id = {
-        let mgr = mgr_rc.borrow();
-        let mut comp = mgr.compositor.borrow_mut();
-        let dev = match comp.ensure_device() {
-            Ok(d) => d,
-            Err(err) => return vm::nil_err(lua, err.to_string()),
-        };
-        let mut gpu = mgr.gpu.borrow_mut();
-        let renderer = match gpu.ensure_renderer(dev, msaa) {
-            Ok(r) => r,
-            Err(err) => return vm::nil_err(lua, err),
-        };
-        renderer.upload_model(dev, &asset)
+    let model_id = match mgr_rc
+        .borrow()
+        .with_renderer(msaa, |dev, renderer| renderer.upload_model(dev, &asset))
+    {
+        Ok(id) => id,
+        Err(err) => return vm::nil_err(lua, err),
     };
 
     let mut mgr = mgr_rc.borrow_mut();
-    let node_id = mgr.next_node_id;
-    mgr.next_node_id = mgr.next_node_id.wrapping_add(1).max(1);
+    let node_id = next_u32_id(&mut mgr.next_node_id);
 
     let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
         mgr.gpu.borrow_mut().unload_model(model_id);
@@ -172,15 +175,7 @@ fn upload_geometry(
     scene.retain_model(model_id);
     scene.nodes.insert(
         node_id,
-        SceneNode {
-            world_node,
-            model_id,
-            cached: None,
-            bounds,
-            euler_deg,
-            anim: NodeAnim::None,
-            materials: vec![nm],
-        },
+        SceneNode::new(world_node, model_id, None, bounds, euler_deg, NodeAnim::None, Rc::new(vec![nm])),
     );
     scene.bump();
 
@@ -453,8 +448,7 @@ pub(super) fn lua_add_group(
     let opts = arg_table(&args, 1);
 
     let mut mgr = mgr_rc.borrow_mut();
-    let node_id = mgr.next_node_id;
-    mgr.next_node_id = mgr.next_node_id.wrapping_add(1).max(1);
+    let node_id = next_u32_id(&mut mgr.next_node_id);
 
     let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
         return vm::nil_err(lua, "invalid scene");
@@ -463,18 +457,18 @@ pub(super) fn lua_add_group(
     let (world_node, euler_deg) = NodeTransform::from_opts(opts).spawn(scene, ModelId::INVALID);
     scene.nodes.insert(
         node_id,
-        SceneNode {
+        SceneNode::new(
             world_node,
-            model_id: ModelId::INVALID,
-            cached: None,
-            bounds: Bounds {
+            ModelId::INVALID,
+            None,
+            Bounds {
                 min: [0.0; 3],
                 max: [0.0; 3],
             },
             euler_deg,
-            anim: NodeAnim::None,
-            materials: Vec::new(),
-        },
+            NodeAnim::None,
+            Rc::new(Vec::new()),
+        ),
     );
     scene.bump();
     Ok(MultiValue::from_vec(vec![Value::Integer(node_id as i32)]))
@@ -563,26 +557,10 @@ pub(super) fn lua_add_mesh(
         }
     }
 
-    let (msaa, texture_path) = {
-        let mgr = mgr_rc.borrow();
-        let Some(scene) = mgr.scenes.get(&scene_id) else {
-            return vm::nil_err(lua, "invalid scene");
-        };
-        let tex = tbl_str(opts, "texture")
-            .filter(|s| !s.is_empty())
-            .map(|raw| mgr.resolve_path(&raw).to_string_lossy().into_owned());
-        (scene.msaa_samples, tex)
+    let (msaa, nm, texture_path) = match prepare_geometry_material(mgr_rc, scene_id, Some(opts)) {
+        Ok(v) => v,
+        Err(err) => return vm::nil_err(lua, err),
     };
-
-    let mut nm = NodeMaterial::from_material(Material {
-        roughness: tbl_f32(opts, "roughness").unwrap_or(0.4).clamp(0.04, 1.0),
-        metallic: tbl_f32(opts, "metallic").unwrap_or(0.0).clamp(0.0, 1.0),
-        ..Default::default()
-    });
-    if texture_path.is_some() {
-        nm.mat.albedo_texture = Some(0);
-    }
-    apply_material_opts(&mut nm, opts);
 
     let bounds = AssetData::compute_bounds(&vertices);
     let mut asset = AssetData {

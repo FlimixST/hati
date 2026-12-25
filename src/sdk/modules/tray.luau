@@ -1,8 +1,15 @@
 --!strict
 
-local native, req = ...
-local dbus = req("@hati/dbus")
-local state = req("@hati/state")
+type TrayNative = {
+    ui_register_pixmap: ((uri: string, w: number, h: number, data: string, fmt: string) -> boolean)?,
+    ui_unregister_pixmap: ((uri: string) -> ())?,
+}
+
+local native_raw, req = ...
+local native: TrayNative? = if type(native_raw) == "table" then native_raw :: TrayNative else nil
+local dbus = require("@hati/dbus")
+local dbus_util = req("@hati/modules/dbus_util")
+local state = require("@hati/state")
 
 export type TrayMenuItem = {
     id: number,
@@ -10,7 +17,7 @@ export type TrayMenuItem = {
     kind: string,
     enabled: boolean,
     visible: boolean,
-    icon_name: string,
+    icon: string,
     toggle_type: string,
     toggle_state: number,
     children: { TrayMenuItem },
@@ -22,7 +29,7 @@ export type TrayItem = {
     path: string,
     title: string,
     status: string,
-    icon_name: string,
+    icon: string,
     icon_theme_path: string,
     icon_pixmap: string?,
     tooltip: string,
@@ -34,7 +41,7 @@ local WATCHER_PATH = "/StatusNotifierWatcher"
 local WATCHER_IFACE = "org.kde.StatusNotifierWatcher"
 local ITEM_IFACE = "org.kde.StatusNotifierItem"
 local MENU_IFACE = "com.canonical.dbusmenu"
-local PROPS = "org.freedesktop.DBus.Properties"
+local PROPS = dbus_util.PROPS_IFACE
 local PIXMAP_TARGET_PX = 32
 local PIXMAP_DIM_MAX = 2048
 local MENU_DEPTH_MAX = 8
@@ -42,8 +49,11 @@ local MENU_DEPTH_MAX = 8
 local tray = {}
 
 local items_sig = state.signal({} :: { TrayItem })
+local available_sig = state.signal(false)
 
-local bus_ref: any = nil
+local get_bus = dbus_util.lazy_bus("session")
+local bus_ref: dbus.DbusBus? = nil
+local start_err: string? = nil
 local registered: { [string]: TrayItem } = {}
 local item_watchers: { [string]: { () -> () } } = {}
 local started = false
@@ -52,7 +62,7 @@ local function pixmap_uri(key: string): string
     return "pixmap://tray/" .. key
 end
 
-local function select_pixmap(raw: any): (number?, number?, string?)
+local function select_pixmap(raw: unknown): (number?, number?, string?)
     if type(raw) ~= "table" then
         return nil, nil, nil
     end
@@ -63,11 +73,12 @@ local function select_pixmap(raw: any): (number?, number?, string?)
     local best_dim = -1
     local best_meets = false
 
-    for _, entry in ipairs(raw) do
+    for _, entry in ipairs(raw :: { unknown }) do
         if type(entry) == "table" then
-            local w = entry[1]
-            local h = entry[2]
-            local data = entry[3]
+            local tuple = entry :: { unknown }
+            local w = tuple[1]
+            local h = tuple[2]
+            local data = tuple[3]
             if
                 type(w) == "number"
                 and type(h) == "number"
@@ -128,7 +139,7 @@ local function publish()
             out[#out + 1] = item
         end
     end
-    table.sort(out, function(a, b)
+    table.sort(out, function(a: TrayItem, b: TrayItem)
         return a.id:lower() < b.id:lower()
     end)
     items_sig:set(out)
@@ -167,22 +178,24 @@ end
 probe_item = function(service: string, path: string)
     if not bus_ref or #service == 0 then return end
     local key = service .. path
-    bus_ref:call(service, path, PROPS, "GetAll", { ITEM_IFACE }, function(ok: boolean, res: any)
-        if not ok or type(res) ~= "table" or type(res[1]) ~= "table" then return end
-        local p = res[1]
+    bus_ref:call(service, path, PROPS, "GetAll", { ITEM_IFACE }, function(ok: boolean, res: unknown)
+        local props_raw = dbus_util.first_reply(ok, res)
+        if type(props_raw) ~= "table" then return end
+        local p = props_raw :: { [string]: unknown }
         local tip = ""
         if type(p.ToolTip) == "table" then
-            tip = tostring(p.ToolTip[3] or p.ToolTip[4] or "")
+            local tt = p.ToolTip :: { unknown }
+            tip = tostring(tt[3] or tt[4] or "")
         end
 
         local status = tostring(p.Status or "Active")
-        local icon_name = tostring(p.IconName or "")
-        local pix_list = p.IconPixmap
+        local icon = tostring(p.IconName or "")
+        local pix_list: unknown = p.IconPixmap
         if status == "NeedsAttention" then
             if type(p.AttentionIconName) == "string" and #p.AttentionIconName > 0 then
-                icon_name = p.AttentionIconName
+                icon = p.AttentionIconName
             end
-            if type(p.AttentionIconPixmap) == "table" and #p.AttentionIconPixmap > 0 then
+            if type(p.AttentionIconPixmap) == "table" and #(p.AttentionIconPixmap :: { unknown }) > 0 then
                 pix_list = p.AttentionIconPixmap
             end
         end
@@ -198,35 +211,41 @@ probe_item = function(service: string, path: string)
             unregister_item_pixmap(key)
         end
 
+        local menu_raw = p.Menu
         registered[key] = {
             id = tostring(p.Id or service),
             service = service,
             path = path,
             title = tostring(p.Title or p.Id or service),
             status = status,
-            icon_name = icon_name,
+            icon = icon,
             icon_theme_path = tostring(p.IconThemePath or ""),
             icon_pixmap = pix_uri,
             tooltip = tip,
-            menu_path = if type(p.Menu) == "string" and #p.Menu > 0 then p.Menu else nil,
+            menu_path = if type(menu_raw) == "string" and #menu_raw > 0 then menu_raw else nil,
         }
         watch_item(service, path, key)
         publish()
     end)
 end
 
-local function start_watcher(): boolean
-    if started then return bus_ref ~= nil end
+local function start_watcher(): (boolean, string?)
+    if started then
+        return bus_ref ~= nil, start_err
+    end
     started = true
-    local ok, bus = pcall(dbus.session)
-    if not ok or not bus then return false end
+    local bus, err = get_bus()
+    if not bus then
+        start_err = err or "dbus session unavailable"
+        return false, start_err
+    end
     bus_ref = bus
 
     bus:export(WATCHER_PATH, WATCHER_IFACE, {
         RegisterStatusNotifierItem = {
             input = "s",
             output = "",
-            call = function(args: { any }, sender: string?)
+            call = function(args: { unknown }, sender: string?): { unknown }
                 local raw = tostring(args[1] or "")
                 local service, path = parse_service_and_path(raw)
                 if #service == 0 and type(sender) == "string" and #sender > 0 then
@@ -267,7 +286,7 @@ local function start_watcher(): boolean
         },
     })
 
-    bus:on("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", function(args: any)
+    bus:on("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", function(args: { unknown })
         local name, new_owner = args[1], args[3]
         if type(name) ~= "string" or new_owner ~= "" then return end
         local removed = false
@@ -283,32 +302,45 @@ local function start_watcher(): boolean
         if removed then publish() end
     end)
 
-    bus:own(WATCHER_NAME)
-    return true
+    local owned, own_err = bus:own(WATCHER_NAME)
+    if not owned then
+        start_err = own_err or ("failed to own " .. WATCHER_NAME)
+        bus_ref = nil
+        return false, start_err
+    end
+
+    available_sig:set(true)
+    return true, nil
 end
 
-tray.items = state.lazy(items_sig, start_watcher)
+local function on_lazy()
+    start_watcher()
+end
 
-function tray.start(): boolean
-    return start_watcher()
+tray.items = state.lazy(items_sig, on_lazy)
+tray.available = state.lazy(available_sig, on_lazy)
+tray.start = start_watcher
+
+local function item_point_action(member: string, item: TrayItem, x: number?, y: number?)
+    start_watcher()
+    if not bus_ref then return end
+    bus_ref:call_typed(item.service, item.path, ITEM_IFACE, member, "ii", { x or 0, y or 0 }, function() end)
 end
 
 function tray.activate(item: TrayItem, x: number?, y: number?)
-    if not bus_ref then return end
-    bus_ref:call_typed(item.service, item.path, ITEM_IFACE, "Activate", "ii", { x or 0, y or 0 }, function() end)
+    item_point_action("Activate", item, x, y)
 end
 
 function tray.secondary_activate(item: TrayItem, x: number?, y: number?)
-    if not bus_ref then return end
-    bus_ref:call_typed(item.service, item.path, ITEM_IFACE, "SecondaryActivate", "ii", { x or 0, y or 0 }, function() end)
+    item_point_action("SecondaryActivate", item, x, y)
 end
 
 function tray.context_menu(item: TrayItem, x: number?, y: number?)
-    if not bus_ref then return end
-    bus_ref:call_typed(item.service, item.path, ITEM_IFACE, "ContextMenu", "ii", { x or 0, y or 0 }, function() end)
+    item_point_action("ContextMenu", item, x, y)
 end
 
 function tray.scroll(item: TrayItem, delta: number, orientation: ("vertical" | "horizontal")?)
+    start_watcher()
     if not bus_ref then return end
     bus_ref:call_typed(
         item.service,
@@ -328,26 +360,32 @@ local function strip_mnemonic(raw: string): string
     return (raw:gsub("__", "\0"):gsub("_", ""):gsub("\0", "_"))
 end
 
-local function parse_menu_node(node: any, depth: number): TrayMenuItem?
-    if depth > MENU_DEPTH_MAX or type(node) ~= "table" then
+local function parse_menu_node(node_raw: unknown, depth: number): TrayMenuItem?
+    if depth > MENU_DEPTH_MAX or type(node_raw) ~= "table" then
         return nil
     end
+    local node = node_raw :: { unknown }
     local id = tonumber(node[1])
     if id == nil then
         return nil
     end
-    local props = if type(node[2]) == "table" then node[2] else {}
+    local props: { [string]: unknown } = if type(node[2]) == "table" then node[2] :: { [string]: unknown } else {}
     local visible = props.visible ~= false
     local enabled = props.enabled ~= false
-    local kind = if type(props.type) == "string" and #props.type > 0 then props.type else "standard"
-    local label = if type(props.label) == "string" then strip_mnemonic(props.label) else ""
-    local icon_name = if type(props["icon-name"]) == "string" then props["icon-name"] else ""
-    local toggle_type = if type(props["toggle-type"]) == "string" then props["toggle-type"] else ""
-    local toggle_state = if type(props["toggle-state"]) == "number" then props["toggle-state"] else -1
+    local kind_raw = props.type
+    local kind = if type(kind_raw) == "string" and #kind_raw > 0 then kind_raw else "standard"
+    local label_raw = props.label
+    local label = if type(label_raw) == "string" then strip_mnemonic(label_raw) else ""
+    local icon_raw = props["icon-name"]
+    local icon = if type(icon_raw) == "string" then icon_raw else ""
+    local toggle_type_raw = props["toggle-type"]
+    local toggle_type = if type(toggle_type_raw) == "string" then toggle_type_raw else ""
+    local toggle_state_raw = props["toggle-state"]
+    local toggle_state = if type(toggle_state_raw) == "number" then toggle_state_raw else -1
 
     local children: { TrayMenuItem } = {}
     if type(node[3]) == "table" then
-        for _, raw_child in ipairs(node[3]) do
+        for _, raw_child in ipairs(node[3] :: { unknown }) do
             local child = parse_menu_node(raw_child, depth + 1)
             if child ~= nil and child.visible then
                 children[#children + 1] = child
@@ -361,7 +399,7 @@ local function parse_menu_node(node: any, depth: number): TrayMenuItem?
         kind = kind,
         enabled = enabled,
         visible = visible,
-        icon_name = icon_name,
+        icon = icon,
         toggle_type = toggle_type,
         toggle_state = toggle_state,
         children = children,
@@ -369,26 +407,29 @@ local function parse_menu_node(node: any, depth: number): TrayMenuItem?
 end
 
 function tray.menu(item: TrayItem, callback: (items: { TrayMenuItem }?) -> ())
+    start_watcher()
+    local bus = bus_ref
     local menu_path = item.menu_path
-    if not bus_ref or menu_path == nil or #menu_path == 0 then
+    if not bus or menu_path == nil or #menu_path == 0 then
         callback(nil)
         return
     end
 
     local function fetch_layout()
-        bus_ref:call_typed(
+        bus:call_typed(
             item.service,
             menu_path,
             MENU_IFACE,
             "GetLayout",
             "iias",
             { 0, -1, {} },
-            function(ok: boolean, res: any)
-                if not ok or type(res) ~= "table" or type(res[2]) ~= "table" then
+            function(ok: boolean, res: unknown)
+                local root_raw = if ok and type(res) == "table" then (res :: { unknown })[2] else nil
+                if type(root_raw) ~= "table" then
                     callback(nil)
                     return
                 end
-                local root = parse_menu_node(res[2], 0)
+                local root = parse_menu_node(root_raw, 0)
                 if root == nil then
                     callback(nil)
                     return
@@ -398,12 +439,13 @@ function tray.menu(item: TrayItem, callback: (items: { TrayMenuItem }?) -> ())
         )
     end
 
-    bus_ref:call_typed(item.service, menu_path, MENU_IFACE, "AboutToShow", "i", { 0 }, function()
+    bus:call_typed(item.service, menu_path, MENU_IFACE, "AboutToShow", "i", { 0 }, function()
         fetch_layout()
     end)
 end
 
 function tray.menu_activate(item: TrayItem, menu_id: number)
+    start_watcher()
     local menu_path = item.menu_path
     if not bus_ref or menu_path == nil or #menu_path == 0 then
         return

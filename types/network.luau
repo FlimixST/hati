@@ -21,6 +21,7 @@ export type WifiNetwork = {
 
 export type Network = {
     state: state.ReadonlySignal<NetworkState>,
+    available: state.ReadonlySignal<boolean>,
     networks: state.ReadonlySignal<{ WifiNetwork }>,
     refresh: () -> (),
     scan: () -> (),
@@ -29,4 +30,4 @@ export type Network = {
     disconnect: (cb: ((boolean) -> ())?) -> (),
 }
 
-return (nil :: any) :: Network
+return {} :: Network

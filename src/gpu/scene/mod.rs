@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use mani::audio::{AudioClock, AudioEngine, EngineConfig};
 use mani::core::asset::{Bounds, Material};
@@ -36,9 +35,10 @@ use camera::{
 use geometry::{lua_add_group, lua_add_mesh, lua_add_primitive};
 use loader::{AsyncLoader, lua_add_model, lua_add_model_async, pump_async_loads};
 use nodes::{
-    SceneNode, lua_add_instances, lua_node_bounds, lua_node_clone, lua_node_look_at,
-    lua_node_material, lua_node_materials, lua_node_remove, lua_node_set, lua_node_tint,
-    lua_node_visible,
+    SceneNode, lua_add_instances, lua_node_bounds, lua_node_clone, lua_node_get_pos,
+    lua_node_get_rot, lua_node_get_scale, lua_node_look_at, lua_node_material,
+    lua_node_materials, lua_node_pos, lua_node_remove, lua_node_rot, lua_node_scale,
+    lua_node_set, lua_node_tint, lua_node_visible,
 };
 use particles::{
     ParticleStore, lua_add_particles, lua_particles_burst, lua_particles_clear,
@@ -58,13 +58,7 @@ use world::{
     lua_set_post, lua_set_shadows, lua_set_sky, lua_set_sun, lua_step,
 };
 
-static NEXT_RT_GEN: AtomicU64 = AtomicU64::new(100);
 const MIN_BACKDROP_STEP_SECONDS: f64 = 1.0 / 180.0;
-
-fn next_rt_generation() -> u64 {
-    NEXT_RT_GEN.fetch_add(1, Ordering::Relaxed)
-}
-
 const MAX_STATIC_MODELS: usize = 16;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -96,6 +90,7 @@ struct CachedStaticModel {
 pub struct SceneGpu {
     renderer: Option<Renderer>,
     static_models: Vec<Arc<CachedStaticModel>>,
+    next_rt_gen: u64,
 }
 
 impl SceneGpu {
@@ -103,7 +98,12 @@ impl SceneGpu {
         Self {
             renderer: None,
             static_models: Vec::new(),
+            next_rt_gen: 100,
         }
+    }
+
+    fn next_rt_generation(&mut self) -> u64 {
+        lua_args::next_u64_id(&mut self.next_rt_gen)
     }
 
     pub fn shutdown(&mut self) {
@@ -189,12 +189,18 @@ struct ViewportTarget {
 }
 
 impl ViewportTarget {
-    fn new(device: &Device, width_px: u32, height_px: u32, msaa_samples: u8) -> Self {
+    fn new(
+        device: &Device,
+        width_px: u32,
+        height_px: u32,
+        msaa_samples: u8,
+        generation: u64,
+    ) -> Self {
         let w = width_px.max(1);
         let h = height_px.max(1);
         let mut render_target = RenderTarget::new(device, w, h, msaa_samples);
         // Distinct generation forces mani's shared Renderer to rebind post/blur targets.
-        render_target.generation = next_rt_generation();
+        render_target.generation = generation;
         let (output_tex, output_view) = create_output_texture(device, w, h);
         Self {
             render_target,
@@ -213,15 +219,16 @@ impl ViewportTarget {
         width_px: u32,
         height_px: u32,
         msaa_samples: u8,
-    ) -> bool {
+        next_gen: impl FnOnce() -> u64,
+    ) {
         let w = width_px.max(1);
         let h = height_px.max(1);
         if self.width_px == w && self.height_px == h && self.msaa_samples == msaa_samples {
-            return false;
+            return;
         }
         self.render_target.set_msaa_samples(device, msaa_samples);
         self.render_target.resize(device, w, h);
-        self.render_target.generation = next_rt_generation();
+        self.render_target.generation = next_gen();
         let (output_tex, output_view) = create_output_texture(device, w, h);
         self._output_tex = output_tex;
         self.output_view = output_view;
@@ -229,7 +236,6 @@ impl ViewportTarget {
         self.height_px = h;
         self.msaa_samples = msaa_samples;
         self.last_rev = 0;
-        true
     }
 }
 
@@ -358,6 +364,12 @@ impl SceneInstance {
         self.revision = self.revision.wrapping_add(1).max(1);
     }
 
+    pub(super) fn has_active_mesh_shader(&self) -> bool {
+        self.nodes
+            .values()
+            .any(|node| node.materials.iter().any(|m| m.custom_shader.is_some()))
+    }
+
     fn needs_frame(&self) -> bool {
         if self.last_render_frame == 0 || self.backdrop_last_rev != self.revision {
             return true;
@@ -365,14 +377,20 @@ impl SceneInstance {
         if self.paused {
             return false;
         }
-        self.camera_vmd.is_some()
+        let has_music = self.music.is_some();
+        self.camera_vmd
+            .as_ref()
+            .is_some_and(|cam| cam.is_active(has_music))
             || self.world.post.glitch > 0.0
             || self.world.post.grain > 0.0
             || self.world.post.custom_shader.is_some()
-            || !self.mesh_shaders.is_empty()
+            || self.has_active_mesh_shader()
             || self.physics.is_active()
             || self.particles.is_active()
-            || self.nodes.values().any(|node| node.anim.is_active())
+            || self
+                .nodes
+                .values()
+                .any(|node| node.anim.is_active(has_music))
     }
 
     fn clear_color_is_opaque(&self) -> bool {
@@ -483,19 +501,16 @@ impl SceneManager {
         Ok(())
     }
 
-    fn with_renderer(
+    pub(super) fn with_renderer<R>(
         &self,
         msaa: u8,
-        update: impl FnOnce(&Device, &mut Renderer),
-    ) -> LuaResult<()> {
+        update: impl FnOnce(&Device, &mut Renderer) -> R,
+    ) -> Result<R, String> {
         let mut comp = self.compositor.borrow_mut();
-        let dev = comp.ensure_device().map_err(mlua::Error::external)?;
+        let dev = comp.ensure_device().map_err(|e| e.to_string())?;
         let mut gpu = self.gpu.borrow_mut();
-        let renderer = gpu
-            .ensure_renderer(dev, msaa)
-            .map_err(mlua::Error::runtime)?;
-        update(dev, renderer);
-        Ok(())
+        let renderer = gpu.ensure_renderer(dev, msaa)?;
+        Ok(update(dev, renderer))
     }
 
     fn ensure_audio(&mut self) -> Result<&mut AudioEngine, String> {
@@ -569,9 +584,10 @@ impl SceneManager {
         let mut comp = self.compositor.borrow_mut();
         let dev = comp.ensure_device().map_err(|e| e.to_string())?;
         let mut gpu = self.gpu.borrow_mut();
-        let renderer = gpu.ensure_renderer(dev, scene.msaa_samples)?;
-
-        sync_scene_env(renderer, dev, scene)?;
+        {
+            let renderer = gpu.ensure_renderer(dev, scene.msaa_samples)?;
+            sync_scene_env(renderer, dev, scene)?;
+        }
 
         let opaque = scene.clear_color_is_opaque();
         let msaa_samples = scene.msaa_samples;
@@ -583,20 +599,22 @@ impl SceneManager {
             .iter()
             .position(|vt| vt.width_px == w && vt.height_px == h)
         {
-            scene.viewports[idx].ensure_size(dev, w, h, msaa_samples);
+            scene.viewports[idx].ensure_size(dev, w, h, msaa_samples, || gpu.next_rt_generation());
             idx
         } else {
             if scene.viewports.len() >= 4 {
                 scene.viewports.remove(0);
             }
+            let generation = gpu.next_rt_generation();
             scene
                 .viewports
-                .push(ViewportTarget::new(dev, w, h, msaa_samples));
+                .push(ViewportTarget::new(dev, w, h, msaa_samples, generation));
             scene.viewports.len() - 1
         };
         let vt = &mut scene.viewports[vt_idx];
 
         if vt.last_rev != scene.revision {
+            let renderer = gpu.ensure_renderer(dev, msaa_samples)?;
             renderer
                 .set_msaa_samples(dev, &mut vt.render_target, msaa_samples)
                 .map_err(|e| e.to_string())?;
@@ -637,10 +655,12 @@ impl SceneManager {
             return Ok(());
         };
         let mut gpu = self.gpu.borrow_mut();
-        let renderer = gpu
-            .ensure_renderer(dev, scene.msaa_samples)
-            .map_err(CompositorError::LayerHook)?;
-        sync_scene_env(renderer, dev, scene).map_err(CompositorError::LayerHook)?;
+        {
+            let renderer = gpu
+                .ensure_renderer(dev, scene.msaa_samples)
+                .map_err(CompositorError::LayerHook)?;
+            sync_scene_env(renderer, dev, scene).map_err(CompositorError::LayerHook)?;
+        }
 
         let opaque = scene.clear_color_is_opaque();
         let msaa_samples = scene.msaa_samples;
@@ -656,25 +676,26 @@ impl SceneManager {
         let rt = match scene.backdrop_rt.as_mut() {
             Some(rt) => {
                 let prev_gen = rt.generation;
-                let max_w = rt.width_px.max(w);
-                let max_h = rt.height_px.max(h);
                 rt.set_msaa_samples(dev, msaa_samples);
-                rt.resize(dev, max_w, max_h);
+                rt.resize(dev, w, h);
                 if rt.generation != prev_gen {
-                    rt.generation = next_rt_generation();
+                    rt.generation = gpu.next_rt_generation();
                     rt_changed = true;
                 }
                 rt
             }
             None => {
                 let mut rt = RenderTarget::new(dev, w, h, msaa_samples);
-                rt.generation = next_rt_generation();
+                rt.generation = gpu.next_rt_generation();
                 scene.backdrop_rt = Some(rt);
                 rt_changed = true;
                 scene.backdrop_rt.as_mut().unwrap()
             }
         };
 
+        let renderer = gpu
+            .ensure_renderer(dev, msaa_samples)
+            .map_err(CompositorError::LayerHook)?;
         renderer
             .set_msaa_samples(dev, rt, msaa_samples)
             .map_err(|e| CompositorError::LayerHook(e.to_string()))?;
@@ -698,7 +719,7 @@ impl SceneManager {
             }
             scene.last_render_frame = frame_id;
         }
-        if rt_changed || (step && scene.backdrop_last_rev != scene.revision) {
+        if rt_changed || scene.backdrop_last_rev != scene.revision {
             renderer.shadows_enabled = scene.shadows_enabled;
             let rt = scene.backdrop_rt.as_ref().unwrap();
             renderer.render_offscreen(
@@ -759,27 +780,12 @@ impl SceneManager {
         bind!("node_get_velocity", lua_node_get_velocity);
         bind!("raycast", lua_raycast);
         bind!("node_set", lua_node_set);
-        for (name, component) in [
-            ("pos", nodes::Component::Position),
-            ("rot", nodes::Component::Rotation),
-            ("scale", nodes::Component::Scale),
-        ] {
-            let mgr = Rc::clone(&this);
-            tbl.set(
-                format!("node_{name}"),
-                lua.create_function(move |lua, args| component.set(&mgr, lua, args))?,
-            )?;
-            let mgr = Rc::clone(&this);
-            tbl.set(
-                format!("node_get_{name}"),
-                lua.create_function(move |lua, args: MultiValue| {
-                    match component.get(&mgr.borrow(), &args) {
-                        Some(xyz) => lua.pack_multi(xyz),
-                        None => Ok(MultiValue::new()),
-                    }
-                })?,
-            )?;
-        }
+        bind!("node_pos", lua_node_pos);
+        bind!("node_get_pos", lua_node_get_pos);
+        bind!("node_rot", lua_node_rot);
+        bind!("node_get_rot", lua_node_get_rot);
+        bind!("node_scale", lua_node_scale);
+        bind!("node_get_scale", lua_node_get_scale);
         bind!("node_visible", lua_node_visible);
         bind!("node_look_at", lua_node_look_at);
         bind!("node_bounds", lua_node_bounds);
@@ -820,21 +826,28 @@ fn sync_scene_env(
     scene: &mut SceneInstance,
 ) -> Result<(), String> {
     if scene.env_dirty {
-        scene.env_dirty = false;
-        scene.sky_dirty = false;
-        let ibl_id = *scene.ibl_id.get_or_insert_with(|| renderer.create_ibl(dev));
         if let Some(path) = scene.env_hdr.as_deref() {
+            let ibl_id = *scene.ibl_id.get_or_insert_with(|| renderer.create_ibl(dev));
             renderer
                 .load_hdr_ibl(dev, ibl_id, Path::new(path))
                 .map_err(|e| e.to_string())?;
-        } else {
-            renderer.bake_sky_ibl(dev, ibl_id, &scene.world.sky);
-        }
-    } else if scene.sky_dirty {
-        scene.sky_dirty = false;
-        if scene.world.sky.enabled && scene.env_hdr.is_none() {
+        } else if scene.world.sky.enabled {
             let ibl_id = *scene.ibl_id.get_or_insert_with(|| renderer.create_ibl(dev));
             renderer.bake_sky_ibl(dev, ibl_id, &scene.world.sky);
+        } else if let Some(ibl_id) = scene.ibl_id.take() {
+            renderer.destroy_ibl(ibl_id);
+        }
+        scene.env_dirty = false;
+        scene.sky_dirty = false;
+    } else if scene.sky_dirty {
+        scene.sky_dirty = false;
+        if scene.env_hdr.is_none() {
+            if scene.world.sky.enabled {
+                let ibl_id = *scene.ibl_id.get_or_insert_with(|| renderer.create_ibl(dev));
+                renderer.bake_sky_ibl(dev, ibl_id, &scene.world.sky);
+            } else if let Some(ibl_id) = scene.ibl_id.take() {
+                renderer.destroy_ibl(ibl_id);
+            }
         }
     }
     renderer.set_active_ibl(scene.ibl_id);

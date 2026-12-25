@@ -26,4 +26,4 @@ export type Bluetooth = {
     refresh: () -> (),
 }
 
-return (nil :: any) :: Bluetooth
+return {} :: Bluetooth

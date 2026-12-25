@@ -2,7 +2,13 @@
 
 local _, req = ...
 local raw = req("@hati/_audio")
-local state = req("@hati/state")
+local state = require("@hati/state")
+
+export type AudioState = {
+    available: boolean,
+    volume: number,
+    muted: boolean,
+}
 
 export type AudioDevice = {
     id: number,
@@ -19,7 +25,7 @@ export type AudioDevice = {
 export type AudioApp = {
     id: number,
     name: string,
-    icon_name: string,
+    icon: string,
     media: string,
     vol: number,
     muted: boolean,
@@ -33,31 +39,50 @@ export type AudioMixerState = {
     apps: { AudioApp },
 }
 
+type MixerNode = {
+    id: number, kind: string, name: string, nick: string, description: string,
+    app_name: string, icon: string, media_name: string, form_factor: string,
+    bus: string, volume: number, muted: boolean, corked: boolean,
+}
+
+type MixerSnapshot = {
+    loaded: boolean,
+    default_sink: string,
+    default_source: string,
+    nodes: { MixerNode },
+}
+
 local audio = {}
 
-local snapshot_sig = state.signal({
+local state_sig = state.signal({
     available = false,
     volume = 0,
     muted = false,
-})
+} :: AudioState)
+local available_sig = state.signal(false)
 local started = false
+
+local function apply_state(snap: AudioState)
+    state_sig:set(snap)
+    if available_sig:peek() ~= snap.available then
+        available_sig:set(snap.available)
+    end
+end
 
 local function ensure_started()
     if started then return end
     started = true
-    snapshot_sig:set(raw.state())
-    raw.watch(function(snap: any)
-        snapshot_sig:set(snap)
-    end)
+    raw.watch(apply_state)
 end
 
-audio.snapshot = state.lazy(snapshot_sig, ensure_started)
+audio.state = state.lazy(state_sig, ensure_started)
+audio.available = state.lazy(available_sig, ensure_started)
 
 function audio.toggle_mute(): boolean
     return raw.toggle_mute()
 end
 
-function audio.adjust_volume(delta: number, limit: number?): boolean
+function audio.adjust_volume(delta: number, limit: number?): (boolean?, string?)
     return raw.adjust_volume(delta, limit)
 end
 
@@ -73,11 +98,11 @@ end
 local mixer_sig = state.signal(empty_mixer())
 local mixer_unwatch: (() -> ())? = nil
 
-local function device_tags_and_icon(node: any, is_sink: boolean): (string, string)
-    local name = tostring(node.name or ""):lower()
-    local desc = tostring(node.description or ""):lower()
-    local form = tostring(node.form_factor or ""):lower()
-    local bus = tostring(node.bus or ""):lower()
+local function device_tags_and_icon(node: MixerNode, is_sink: boolean): (string, string)
+    local name = node.name:lower()
+    local desc = node.description:lower()
+    local form = node.form_factor:lower()
+    local bus = node.bus:lower()
 
     local tags: { string } = {}
     if bus == "bluetooth" or name:find("bluez", 1, true) ~= nil then
@@ -98,70 +123,63 @@ local function device_tags_and_icon(node: any, is_sink: boolean): (string, strin
     return table.concat(tags, " - "), icon
 end
 
-local function clean_device_title(node: any): string
-    local nick = if type(node.nick) == "string" and #node.nick > 0
+local function clean_device_title(node: MixerNode): string
+    local nick = if #node.nick > 0
         then node.nick
-        elseif type(node.description) == "string" and #node.description > 0 then node.description
-        elseif type(node.name) == "string" and #node.name > 0 then node.name
+        elseif #node.description > 0 then node.description
+        elseif #node.name > 0 then node.name
         else "Audio Device"
     local s = nick:gsub("%s+Analog Stereo$", ""):gsub("%s+Digital Stereo.*$", ""):gsub("%s+Mono$", "")
     return s
 end
 
-local function build_mixer_state(snap: any): AudioMixerState
-    if type(snap) ~= "table" then
-        return empty_mixer()
-    end
-    local ds = tostring(snap.default_sink or "")
-    local dsrc = tostring(snap.default_source or "")
+local function build_mixer_state(snap: MixerSnapshot): AudioMixerState
+    local ds = snap.default_sink
+    local dsrc = snap.default_source
     local sinks: { AudioDevice } = {}
     local sources: { AudioDevice } = {}
     local apps: { AudioApp } = {}
 
-    if type(snap.nodes) == "table" then
-        for _, node in ipairs(snap.nodes) do
-            if type(node) == "table" then
-                local kind = node.kind
-                if kind == "sink" or kind == "source" then
-                    local is_sink = (kind == "sink")
-                    local sub, icon = device_tags_and_icon(node, is_sink)
-                    local name = tostring(node.name or "")
-                    local dev: AudioDevice = {
-                        id = tonumber(node.id) or 0,
-                        name = name,
-                        title = clean_device_title(node),
-                        sub = sub,
-                        icon = icon,
-                        vol = math.clamp(math.floor((tonumber(node.volume) or 0) + 0.5), 0, 150),
-                        muted = node.muted == true,
-                        is_default = if is_sink then (name == ds) else (name == dsrc),
-                        sink = is_sink,
-                    }
-                    if is_sink then
-                        sinks[#sinks + 1] = dev
-                    else
-                        sources[#sources + 1] = dev
-                    end
-                elseif kind == "app" then
-                    local app_name = if type(node.app_name) == "string" and #node.app_name > 0
-                        then node.app_name
-                        elseif type(node.name) == "string" and #node.name > 0 then node.name
-                        else "App"
-                    local media_name = tostring(node.media_name or "")
-                    if media_name == app_name then
-                        media_name = ""
-                    end
-                    apps[#apps + 1] = {
-                        id = tonumber(node.id) or 0,
-                        name = app_name,
-                        icon_name = tostring(node.app_icon or ""),
-                        media = media_name,
-                        vol = math.clamp(math.floor((tonumber(node.volume) or 0) + 0.5), 0, 150),
-                        muted = node.muted == true,
-                        corked = node.corked == true,
-                    }
-                end
+    for _, node in ipairs(snap.nodes) do
+        local kind = node.kind
+        if kind == "sink" or kind == "source" then
+            local is_sink = (kind == "sink")
+            local sub, icon = device_tags_and_icon(node, is_sink)
+            local name = node.name
+            local dev: AudioDevice = {
+                id = node.id,
+                name = name,
+                title = clean_device_title(node),
+                sub = sub,
+                icon = icon,
+                vol = math.clamp(math.floor(node.volume + 0.5), 0, 150),
+                muted = node.muted,
+                is_default = if is_sink then (name == ds) else (name == dsrc),
+                sink = is_sink,
+            }
+            if is_sink then
+                sinks[#sinks + 1] = dev
+            else
+                sources[#sources + 1] = dev
             end
+        elseif kind == "app" then
+            local app_name = if #node.app_name > 0
+                then node.app_name
+                elseif #node.name > 0 then node.name
+                else "App"
+            local media_name = node.media_name
+            if media_name == app_name then
+                media_name = ""
+            end
+            apps[#apps + 1] = {
+                id = node.id,
+                name = app_name,
+                icon = node.icon,
+                media = media_name,
+                vol = math.clamp(math.floor(node.volume + 0.5), 0, 150),
+                muted = node.muted,
+                corked = node.corked,
+            }
         end
     end
 
@@ -175,7 +193,7 @@ local function build_mixer_state(snap: any): AudioMixerState
     table.sort(sources, sort_devs)
 
     return {
-        loaded = snap.loaded == true,
+        loaded = snap.loaded,
         sinks = sinks,
         sources = sources,
         apps = apps,
@@ -184,7 +202,7 @@ end
 
 local function find_device(is_sink: boolean, name: string): AudioDevice?
     local cur = mixer_sig:peek()
-    local list = if is_sink then cur.sinks else cur.sources
+    local list: { AudioDevice } = if is_sink then cur.sinks else cur.sources
     for _, d in ipairs(list) do
         if d.name == name then
             return d
@@ -193,17 +211,37 @@ local function find_device(is_sink: boolean, name: string): AudioDevice?
     return nil
 end
 
+local function set_device_volume(is_sink: boolean, name: string, pct: number)
+    local dev = find_device(is_sink, name)
+    if dev == nil then
+        return
+    end
+    local v = math.clamp(math.floor(pct + 0.5), 0, 150)
+    if dev.vol == v then
+        return
+    end
+    raw.set_node_volume(dev.id, v)
+end
+
+local function toggle_device_mute(is_sink: boolean, name: string)
+    local dev = find_device(is_sink, name)
+    if dev == nil then
+        return
+    end
+    raw.set_node_mute(dev.id, not dev.muted)
+end
+
 local function ensure_mixer_started()
     if mixer_unwatch ~= nil then
         return
     end
-    mixer_unwatch = raw.watch_mixer(function(snap: any)
+    mixer_unwatch = raw.watch_mixer(function(snap: MixerSnapshot)
         mixer_sig:set(build_mixer_state(snap))
     end)
 end
 
 local mixer = {
-    data = state.lazy(mixer_sig, ensure_mixer_started),
+    state = state.lazy(mixer_sig, ensure_mixer_started),
 }
 
 function mixer.refresh()
@@ -219,47 +257,23 @@ function mixer.set_default_source(name: string)
 end
 
 function mixer.set_sink_volume(name: string, pct: number)
-    local dev = find_device(true, name)
-    if dev == nil then
-        return
-    end
-    local v = math.clamp(math.floor(pct + 0.5), 0, 100)
-    if dev.vol == v then
-        return
-    end
-    raw.set_node_volume(dev.id, v)
+    set_device_volume(true, name, pct)
 end
 
 function mixer.toggle_sink_mute(name: string)
-    local dev = find_device(true, name)
-    if dev == nil then
-        return
-    end
-    raw.set_node_mute(dev.id, not dev.muted)
+    toggle_device_mute(true, name)
 end
 
 function mixer.set_source_volume(name: string, pct: number)
-    local dev = find_device(false, name)
-    if dev == nil then
-        return
-    end
-    local v = math.clamp(math.floor(pct + 0.5), 0, 100)
-    if dev.vol == v then
-        return
-    end
-    raw.set_node_volume(dev.id, v)
+    set_device_volume(false, name, pct)
 end
 
 function mixer.toggle_source_mute(name: string)
-    local dev = find_device(false, name)
-    if dev == nil then
-        return
-    end
-    raw.set_node_mute(dev.id, not dev.muted)
+    toggle_device_mute(false, name)
 end
 
 function mixer.set_app_volume(id: number, pct: number)
-    local v = math.clamp(math.floor(pct + 0.5), 0, 100)
+    local v = math.clamp(math.floor(pct + 0.5), 0, 150)
     for _, a in ipairs(mixer_sig:peek().apps) do
         if a.id == id and a.vol == v then
             return
@@ -290,9 +304,28 @@ end
 
 audio.mixer = mixer
 
+export type AudioMonitorOptions = {
+    bands: number?,
+    smoothing: number?,
+    waveform: number?,
+    source: (string | number)?,
+}
+
+export type AudioMonitorFrame = {
+    active: boolean,
+    bands: { number },
+    waveform: { number },
+    bass: number,
+    mid: number,
+    treble: number,
+    rms: number,
+    peak: number,
+    beat: boolean,
+}
+
 local monitor = {}
 
-function monitor.start(opts: { [string]: any }?): (boolean, string?)
+function monitor.start(opts: AudioMonitorOptions?): (boolean, string?)
     local ok, err = raw.monitor_start(opts)
     if not ok then
         return false, err
@@ -304,7 +337,7 @@ function monitor.stop()
     raw.monitor_stop()
 end
 
-function monitor.read(): any
+function monitor.read(): AudioMonitorFrame
     return raw.monitor_read()
 end
 

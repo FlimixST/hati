@@ -29,7 +29,7 @@ pub fn load_fallback_chain(fonts: &mut FontAtlas, default_font: &mut Option<Font
         if loaded >= FALLBACK_FONTS_MAX {
             break;
         }
-        if !seen.insert(path.clone()) {
+        if seen.contains(&path) {
             continue;
         }
         if let Ok(id) = fonts.load_font_file(&path) {
@@ -38,6 +38,7 @@ pub fn load_fallback_chain(fonts: &mut FontAtlas, default_font: &mut Option<Font
             }
             loaded += 1;
         }
+        seen.insert(path);
     }
 
     if default_font.is_some() {
@@ -60,15 +61,16 @@ pub fn load_fallback_chain(fonts: &mut FontAtlas, default_font: &mut Option<Font
     }
 }
 
-fn fc_match_single(pattern: &str) -> Option<PathBuf> {
-    let output = Command::new("fc-match")
-        .args(["--format=%{file}", pattern])
-        .output()
-        .ok()?;
+fn run_fc_match(args: &[&str]) -> Option<String> {
+    let output = Command::new("fc-match").args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
-    let raw = String::from_utf8(output.stdout).ok()?;
+    String::from_utf8(output.stdout).ok()
+}
+
+fn fc_match_single(pattern: &str) -> Option<PathBuf> {
+    let raw = run_fc_match(&["--format=%{file}", "--", pattern])?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -78,16 +80,7 @@ fn fc_match_single(pattern: &str) -> Option<PathBuf> {
 }
 
 fn fc_match_sort(pattern: &str) -> Vec<PathBuf> {
-    let Ok(output) = Command::new("fc-match")
-        .args(["--sort", "--format=%{file}\n", pattern])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let Ok(text) = String::from_utf8(output.stdout) else {
+    let Some(text) = run_fc_match(&["--sort", "--format=%{file}\n", "--", pattern]) else {
         return Vec::new();
     };
     text.lines()
@@ -111,25 +104,33 @@ fn system_font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn normalize_font_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 fn scan_system_font_dirs(needle: &str) -> Option<PathBuf> {
-    let needle_lower = needle.to_ascii_lowercase();
+    let needle_norm = normalize_font_name(needle);
     for dir in system_font_dirs() {
-        if let Some(found) = scan_dir_recursive(&dir, &needle_lower, 0) {
+        if let Some(found) = scan_dir_recursive(&dir, &needle_norm, 0) {
             return Some(found);
         }
     }
     None
 }
 
-fn scan_dir_recursive(dir: &Path, needle_lower: &str, depth: usize) -> Option<PathBuf> {
+fn scan_dir_recursive(dir: &Path, needle_norm: &str, depth: usize) -> Option<PathBuf> {
     if depth > 4 {
         return None;
     }
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
+    let mut entries: Vec<_> = fs::read_dir(dir).ok()?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         let path = entry.path();
         if path.is_dir() {
-            if let Some(found) = scan_dir_recursive(&path, needle_lower, depth + 1) {
+            if let Some(found) = scan_dir_recursive(&path, needle_norm, depth + 1) {
                 return Some(found);
             }
             continue;
@@ -140,11 +141,11 @@ fn scan_dir_recursive(dir: &Path, needle_lower: &str, depth: usize) -> Option<Pa
         if !matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc") {
             continue;
         }
-        if needle_lower.is_empty() {
+        if needle_norm.is_empty() {
             return Some(path);
         }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            && stem.to_ascii_lowercase().contains(needle_lower)
+            && normalize_font_name(stem).contains(needle_norm)
         {
             return Some(path);
         }

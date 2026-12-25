@@ -1,11 +1,11 @@
-use std::ffi::CStr;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::io;
+use std::os::fd::{AsFd, AsRawFd};
+use std::time::{Duration, Instant};
 
-use rustix::fs::{ftruncate, memfd_create, MemfdFlags};
 use thiserror::Error;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_output::WlOutput;
-use wayland_client::protocol::wl_shm::{self, WlShm};
+use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
@@ -20,10 +20,13 @@ use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_captu
     self, ExtImageCopyCaptureSessionV1,
 };
 
+use crate::platform::capture::{
+    classify_shm_format, MappedShm, ShmFormatInfo, MAX_CAPTURE_DIM_PX,
+};
 use crate::platform::types::CapturedImage;
 
-const MAX_CAPTURE_DIM_PX: u32 = 8192;
 const MAX_DISPATCH_ITERS: usize = 256;
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum OutputCaptureError {
@@ -37,115 +40,9 @@ pub enum OutputCaptureError {
     CaptureFailed,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ShmFormatChoice {
-    format: wl_shm::Format,
-    priority: u8,
-    bpp: u8,
-    bgra: bool,
-    opaque_alpha: bool,
-}
-
-fn classify_shm_format(fmt: wl_shm::Format) -> Option<ShmFormatChoice> {
-    match fmt {
-        wl_shm::Format::Xrgb8888 => Some(ShmFormatChoice {
-            format: fmt,
-            priority: 6,
-            bpp: 4,
-            bgra: true,
-            opaque_alpha: true,
-        }),
-        wl_shm::Format::Argb8888 => Some(ShmFormatChoice {
-            format: fmt,
-            priority: 5,
-            bpp: 4,
-            bgra: true,
-            opaque_alpha: false,
-        }),
-        wl_shm::Format::Xbgr8888 => Some(ShmFormatChoice {
-            format: fmt,
-            priority: 4,
-            bpp: 4,
-            bgra: false,
-            opaque_alpha: true,
-        }),
-        wl_shm::Format::Abgr8888 => Some(ShmFormatChoice {
-            format: fmt,
-            priority: 3,
-            bpp: 4,
-            bgra: false,
-            opaque_alpha: false,
-        }),
-        wl_shm::Format::Bgr888 => Some(ShmFormatChoice {
-            format: fmt,
-            priority: 2,
-            bpp: 3,
-            bgra: false,
-            opaque_alpha: true,
-        }),
-        wl_shm::Format::Rgb888 => Some(ShmFormatChoice {
-            format: fmt,
-            priority: 1,
-            bpp: 3,
-            bgra: true,
-            opaque_alpha: true,
-        }),
-        _ => None,
-    }
-}
-
-struct MappedShm {
-    _fd: OwnedFd,
-    ptr: *mut u8,
-    len: usize,
-}
-
-impl MappedShm {
-    fn create(byte_len: usize) -> Option<Self> {
-        let name = CStr::from_bytes_with_nul(b"hati-capture\0").ok()?;
-        let fd = memfd_create(name, MemfdFlags::CLOEXEC).ok()?;
-        ftruncate(&fd, byte_len as u64).ok()?;
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                byte_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return None;
-        }
-        Some(Self {
-            _fd: fd,
-            ptr: ptr.cast::<u8>(),
-            len: byte_len,
-        })
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-
-    fn fd(&self) -> &OwnedFd {
-        &self._fd
-    }
-}
-
-impl Drop for MappedShm {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() && self.len > 0 {
-            unsafe {
-                libc::munmap(self.ptr.cast(), self.len);
-            }
-        }
-    }
-}
-
 struct CaptureState {
     shm: WlShm,
+    source: Option<ExtImageCaptureSourceV1>,
     session: Option<ExtImageCopyCaptureSessionV1>,
     frame: Option<ExtImageCopyCaptureFrameV1>,
     pool: Option<WlShmPool>,
@@ -154,15 +51,16 @@ struct CaptureState {
     width: u32,
     height: u32,
     stride: u32,
-    choice: Option<ShmFormatChoice>,
+    choice: Option<ShmFormatInfo>,
     done: bool,
     ok: bool,
 }
 
 impl CaptureState {
-    fn new(shm: WlShm) -> Self {
+    fn new(shm: WlShm, source: ExtImageCaptureSourceV1) -> Self {
         Self {
             shm,
+            source: Some(source),
             session: None,
             frame: None,
             pool: None,
@@ -196,7 +94,7 @@ impl CaptureState {
 
         let stride = self.width * u32::from(choice.bpp);
         let byte_len = (stride as usize) * (self.height as usize);
-        let Some(mapped) = MappedShm::create(byte_len) else {
+        let Some(mapped) = MappedShm::create(c"hati-capture", byte_len) else {
             log::warn!("output_capture: shm allocation failed");
             self.done = true;
             return;
@@ -231,6 +129,9 @@ impl CaptureState {
         if let Some(session) = self.session.take() {
             session.destroy();
         }
+        if let Some(source) = self.source.take() {
+            source.destroy();
+        }
         if let Some(buffer) = self.buffer.take() {
             buffer.destroy();
         }
@@ -247,41 +148,9 @@ impl Drop for CaptureState {
     }
 }
 
-impl Dispatch<ExtImageCaptureSourceV1, ()> for CaptureState {
-    fn event(
-        _: &mut Self,
-        _: &ExtImageCaptureSourceV1,
-        _: <ExtImageCaptureSourceV1 as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WlShmPool, ()> for CaptureState {
-    fn event(
-        _: &mut Self,
-        _: &WlShmPool,
-        _: <WlShmPool as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WlBuffer, ()> for CaptureState {
-    fn event(
-        _: &mut Self,
-        _: &WlBuffer,
-        _: <WlBuffer as wayland_client::Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(CaptureState: ignore ExtImageCaptureSourceV1);
+wayland_client::delegate_noop!(CaptureState: ignore WlShmPool);
+wayland_client::delegate_noop!(CaptureState: ignore WlBuffer);
 
 impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for CaptureState {
     fn event(
@@ -299,7 +168,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for CaptureState {
             }
             ext_image_copy_capture_session_v1::Event::ShmFormat { format } => {
                 let WEnum::Value(fmt) = format else { return };
-                let Some(candidate) = classify_shm_format(fmt) else {
+                let Some(candidate) = classify_shm_format(fmt, true) else {
                     return;
                 };
                 if state
@@ -358,26 +227,63 @@ pub fn capture_output_rgba(
     let qh = queue.handle();
 
     let source = output_source_mgr.create_source(output, &qh, ());
-    let mut state = CaptureState::new(shm.clone());
     let session = capture_mgr.create_session(
         &source,
         ext_image_copy_capture_manager_v1::Options::empty(),
         &qh,
         (),
     );
+    let mut state = CaptureState::new(shm.clone(), source);
     state.session = Some(session);
 
+    let deadline = Instant::now() + CAPTURE_TIMEOUT;
     let _ = conn.flush();
     for _ in 0..MAX_DISPATCH_ITERS {
         if state.done {
             break;
         }
         queue
-            .blocking_dispatch(&mut state)
+            .dispatch_pending(&mut state)
             .map_err(|_| OutputCaptureError::DispatchFailed)?;
+        if state.done {
+            break;
+        }
+        let _ = conn.flush();
+        if let Some(guard) = queue.prepare_read() {
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break 0;
+                }
+                let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+                // SAFETY: pfd points to a valid pollfd for 1 descriptor.
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break rc;
+            };
+            if ready <= 0 {
+                drop(guard);
+                return Err(OutputCaptureError::CaptureFailed);
+            }
+            if let Err(err) = guard.read()
+                && !matches!(
+                    err,
+                    wayland_client::backend::WaylandError::Io(ref io_err)
+                        if io_err.kind() == io::ErrorKind::WouldBlock
+                )
+            {
+                return Err(OutputCaptureError::DispatchFailed);
+            }
+        }
     }
 
-    source.destroy();
     if !state.ok {
         return Err(OutputCaptureError::CaptureFailed);
     }
@@ -403,7 +309,7 @@ pub fn capture_output_rgba(
                 pixels[i + 1] = src[i + 1];
                 pixels[i + 2] = src[i + 2];
             }
-            pixels[i + 3] = if choice.opaque_alpha { 255 } else { src[i + 3] };
+            pixels[i + 3] = if choice.force_opaque { 255 } else { src[i + 3] };
         }
     } else {
         for px in 0..pixel_count {

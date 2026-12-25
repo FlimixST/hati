@@ -15,13 +15,15 @@ export type CameraOptions = {
     target: Vec3?,
     up: Vec3?,
     orbit: OrbitOptions?,
-    vmd: (string | boolean)?,
-    loop: boolean?,
-    speed: number?,
     fov: number?,
     ortho: number?,
     near: number?,
     far: number?,
+}
+
+export type CameraPlayOptions = {
+    loop: boolean?,
+    speed: number?,
 }
 
 export type SunOptions = {
@@ -43,10 +45,10 @@ export type SkyOptions = {
 export type FogOptions = {
     enabled: boolean?,
     color: Color?,
-    start: number?,
-    end_dist: number?,
+    near: number?,
+    far: number?,
     density: number?,
-    mode: ("linear" | "exp" | "exp2")?,
+    mode: ("linear" | "exp")?,
 }
 
 export type PostOptions = {
@@ -102,9 +104,9 @@ export type RaycastHit = {
 }
 
 export type SceneOptions = {
-    bg: (Color | "transparent" | boolean)?,
+    background: (Color | "transparent")?,
     camera: CameraOptions?,
-    sun: SunOptions?,
+    sun: (boolean | SunOptions)?,
     sky: (boolean | SkyOptions)?,
     env: string?,
     fog: (boolean | FogOptions)?,
@@ -130,12 +132,15 @@ export type MaterialOptions = {
     params: { number }?,
 }
 
-export type NodeOptions = MaterialOptions & {
+export type TransformOptions = {
     pos: Vec3?,
     rot: Vec3?,
     scale: (number | Vec3)?,
     visible: boolean?,
-    parent: (Node | boolean)?,
+    parent: Node?,
+}
+
+export type NodeOptions = TransformOptions & MaterialOptions & {
     physics: boolean?,
 }
 
@@ -157,7 +162,7 @@ export type MeshOptions = NodeOptions & {
 
 export type ShaderOptions = {
     cull: ("back" | "front" | "none")?,
-    blend: ("none" | "alpha" | "straight" | "premul" | "premultiplied")?,
+    blend: ("none" | "alpha" | "premul")?,
     depth_write: boolean?,
 }
 
@@ -247,15 +252,15 @@ export type Node = {
     scale: (self: Node, sx: number, sy: number?, sz: number?) -> Node,
     visible: (self: Node, v: boolean) -> Node,
     look_at: (self: Node, x: number, y: number, z: number) -> Node,
-    get_pos: (self: Node) -> (number, number, number),
-    get_rot: (self: Node) -> (number, number, number),
-    get_scale: (self: Node) -> (number, number, number),
+    get_pos: (self: Node) -> (number?, number?, number?),
+    get_rot: (self: Node) -> (number?, number?, number?),
+    get_scale: (self: Node) -> (number?, number?, number?),
     bounds: (self: Node) -> Bounds?,
     morphs: (self: Node) -> { string },
     materials: (self: Node) -> { string },
     -- For shared primitives use tint for per-instance color and emission.
     -- Set other material properties and shaders before cloning.
-    material: ((self: Node, opts: MaterialOptions) -> Node) & ((self: Node, index: number, opts: MaterialOptions) -> Node),
+    material: (self: Node, opts: MaterialOptions, index: number?) -> Node,
     tint: (self: Node, opts_or_color: Color | TintOptions) -> Node,
     shader: (self: Node, sh: Shader?, mat_index: number?) -> Node,
     parent: (self: Node, parent_node: Node?) -> Node,
@@ -264,7 +269,7 @@ export type Node = {
     clips: (self: Node) -> { string },
     morph: (self: Node, name: string, weight: number) -> boolean,
     clone: (self: Node, opts: NodeOptions?) -> (Node?, string?),
-    body: (self: Node, opts: boolean | BodyOptions) -> Node,
+    body: (self: Node, opts: (boolean | BodyOptions)?) -> Node,
     impulse: (self: Node, x: number, y: number, z: number) -> Node,
     velocity: (self: Node, x: number, y: number, z: number) -> Node,
     get_velocity: (self: Node) -> (number?, number?, number?),
@@ -287,22 +292,22 @@ export type MusicOptions = {
 }
 
 export type Scene = {
-    bg: (self: Scene, col: Color | "transparent" | boolean) -> Scene,
-    camera: (self: Scene, opts_or_vmd: CameraOptions | string, play_opts: PlayOptions?) -> (Scene?, string?),
+    background: (self: Scene, col: (Color | "transparent")?) -> Scene,
+    camera: (self: Scene, opts: CameraOptions) -> Scene,
+    camera_play: (self: Scene, vmd: string?, opts: CameraPlayOptions?) -> (boolean, string?),
     music: (self: Scene, path: string?, opts: MusicOptions?) -> (boolean, string?),
     fps: (self: Scene) -> number,
     pause: (self: Scene, paused: boolean) -> Scene,
     fps_limit: (self: Scene, fps: (number | boolean)?) -> Scene,
-    sun: (self: Scene, opts: SunOptions) -> Scene,
+    sun: (self: Scene, opts: boolean | SunOptions) -> Scene,
     sky: (self: Scene, opts: boolean | SkyOptions) -> Scene,
     env: (self: Scene, path: string?) -> Scene,
     fog: (self: Scene, opts: boolean | FogOptions) -> Scene,
     post: (self: Scene, opts: PostOptions) -> Scene,
     shadows: (self: Scene, enabled: boolean) -> Scene,
     msaa: (self: Scene, samples: number) -> Scene,
-    add: (self: Scene, path: string, opts: NodeOptions?) -> (Node?, string?),
-    add_async: ((self: Scene, path: string, cb: (node: Node?, err: string?) -> ()) -> (boolean, string?))
-        & ((self: Scene, path: string, opts: NodeOptions?, cb: (node: Node?, err: string?) -> ()) -> (boolean, string?)),
+    model: (self: Scene, path: string, opts: NodeOptions?) -> (Node?, string?),
+    model_async: (self: Scene, path: string, cb: (node: Node?, err: string?) -> (), opts: NodeOptions?) -> (boolean, string?),
     instances: (self: Scene, source: Node, transforms: { NodeOptions }) -> ({ Node }?, string?),
     physics: (self: Scene, opts: boolean | PhysicsOptions) -> Scene,
     raycast: (self: Scene, origin: Vec3, dir: Vec3, max_dist: number?, mask: number?) -> RaycastHit?,
@@ -310,7 +315,7 @@ export type Scene = {
     sphere: (self: Scene, opts: PrimitiveOptions?) -> (Node?, string?),
     cylinder: (self: Scene, opts: PrimitiveOptions?) -> (Node?, string?),
     plane: (self: Scene, opts: PrimitiveOptions?) -> (Node?, string?),
-    group: (self: Scene, opts: NodeOptions?) -> (Node?, string?),
+    group: (self: Scene, opts: TransformOptions?) -> (Node?, string?),
     mesh: (self: Scene, opts: MeshOptions) -> (Node?, string?),
     shader: (self: Scene, source_or_path: string, opts: ShaderOptions?) -> (Shader?, string?),
     post_shader: (self: Scene, source_or_path: string) -> (PostShader?, string?),
@@ -326,4 +331,4 @@ export type SceneModule = {
     new: (opts: SceneOptions?) -> Scene,
 }
 
-return (nil :: any) :: SceneModule
+return {} :: SceneModule

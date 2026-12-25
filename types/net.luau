@@ -5,14 +5,17 @@ export type HttpResponse = {
     body: string,
 }
 
-export type Net = {
-    get: (url: string, callback: (ok: boolean, response: HttpResponse | string) -> ()) -> (boolean?, string?),
-    request: (opts: {
-        url: string,
-        method: string?,
-        headers: { [string]: string }?,
-        body: string?,
-    }, callback: (ok: boolean, response: HttpResponse | string) -> ()) -> (boolean?, string?),
+export type RequestOptions = {
+    url: string,
+    method: string?,
+    headers: { [string]: string }?,
+    body: string?,
+    timeout: number?,
 }
 
-return (nil :: any) :: Net
+export type Net = {
+    get: (url: string, callback: (ok: boolean, response: HttpResponse | string) -> ()) -> (boolean?, string?),
+    request: (opts: RequestOptions, callback: (ok: boolean, response: HttpResponse | string) -> ()) -> (boolean?, string?),
+}
+
+return {} :: Net

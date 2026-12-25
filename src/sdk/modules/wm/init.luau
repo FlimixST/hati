@@ -1,80 +1,36 @@
 --!strict
 
-local native, req = ...
-local state = req("@hati/state")
-local skoll_wm = req("@hati/wm/skoll")
-local hyprland_wm = req("@hati/wm/hyprland")
-local wayland_wm = req("@hati/wm/wayland")
-
-export type Workspace = {
-    id: number,
-    name: string,
-    active: boolean,
-    focused: boolean,
-    occupied: boolean,
-    urgent: boolean,
-    output: string,
+type CaptureNative = {
+    wl_capture_on_change: (cb: (revision: number) -> ()) -> (),
+    wl_capture_available: () -> boolean,
+    wl_capture_start: () -> number,
+    wl_capture_stop: () -> (),
+    wl_capture_refresh: () -> number,
 }
 
-export type WindowInfo = {
-    id: string,
-    app_id: string,
-    title: string,
-    icon: string?,
-    tag: string?,
-    workspace: number?,
-    output: string,
-    floating: boolean,
-    fullscreen: boolean,
-    pinned: boolean,
-    focused: boolean,
-    urgent: boolean,
-    pid: number?,
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-}
+local native_raw, req = ...
+local native = native_raw :: CaptureNative
+local state = require("@hati/state")
+local wm_types = require("@hati/wm/types")
 
-export type ActiveWindow = {
-    id: string?,
-    title: string,
-    app_id: string,
-    icon: string?,
-    tag: string?,
-    workspace: number?,
-    floating: boolean,
-    fullscreen: boolean,
-}
+export type Rect = wm_types.Rect
+export type LayerInfo = wm_types.LayerInfo
+export type Workspace = wm_types.Workspace
+export type WindowInfo = wm_types.WindowInfo
+export type ActiveWindow = wm_types.ActiveWindow
+export type OutputInfo = wm_types.OutputInfo
+export type KeyboardInfo = wm_types.KeyboardInfo
+export type BellEvent = wm_types.BellEvent
+export type OutputConfig = wm_types.OutputConfig
+export type Emit = wm_types.Emit
+export type WmDriver = wm_types.WmDriver
+export type BackendName = wm_types.BackendName
 
-export type OutputInfo = {
-    name: string,
-    enabled: boolean,
-    active_workspace: number,
-    focused: boolean,
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-    scale: number,
-    mode: string,
-    modes: { string },
-    transform: number,
-    usable: any?,
-}
+type WmBackend = wm_types.WmBackend
 
-export type KeyboardInfo = {
-    layouts: { string },
-    variants: { string },
-    current: number,
-    name: string,
-}
-
-export type BellEvent = {
-    app_id: string?,
-    title: string?,
-    workspace: number?,
-}
+local skoll_wm: WmBackend = req("@hati/wm/skoll")
+local hyprland_wm: WmBackend = req("@hati/wm/hyprland")
+local wayland_wm: WmBackend = req("@hati/wm/wayland")
 
 local wm = {}
 
@@ -84,15 +40,15 @@ local active_window_sig = state.signal(nil :: ActiveWindow?)
 local outputs_sig = state.signal({} :: { OutputInfo })
 local keyboard_sig = state.signal({ layouts = {}, variants = {}, current = 0, name = "" } :: KeyboardInfo)
 local cursor_sig = state.signal({ x = 0, y = 0 })
-local layers_sig = state.signal({} :: { any })
-local snapshot_sig = state.signal(nil :: any)
+local layers_sig = state.signal({} :: { LayerInfo })
+local snapshot_sig = state.signal(nil :: { [string]: unknown }?)
 
 local bell_watchers: { (BellEvent) -> () } = {}
-local backend_name: string = "none"
-local driver: any = nil
+local backend_name: BackendName = "none"
+local driver: WmDriver? = nil
 local initialized = false
 
-local function detect_backend(): (string, any?)
+local function detect_backend(): (BackendName, WmBackend?)
     if skoll_wm.available() then
         return "skoll", skoll_wm
     end
@@ -118,8 +74,8 @@ local function ensure_connected()
             outputs = function(list: { OutputInfo }) outputs_sig:set(list) end,
             keyboard = function(kb: KeyboardInfo) keyboard_sig:set(kb) end,
             cursor = function(pos: { x: number, y: number }) cursor_sig:set(pos) end,
-            layers = function(list: { any }) layers_sig:set(list) end,
-            snapshot = function(snap: any) snapshot_sig:set(snap) end,
+            layers = function(list: { LayerInfo }) layers_sig:set(list) end,
+            snapshot = function(snap: { [string]: unknown }?) snapshot_sig:set(snap) end,
             bell = function(ev: BellEvent)
                 local copy = table.clone(bell_watchers)
                 for _, cb in ipairs(copy) do
@@ -127,6 +83,15 @@ local function ensure_connected()
                 end
             end,
         })
+    end
+end
+
+local function call_driver(method: string, ...: any)
+    ensure_connected()
+    if not driver then return end
+    local fn: ((...any) -> ())? = (driver :: { [string]: ((...any) -> ())? })[method]
+    if fn then
+        fn(...)
     end
 end
 
@@ -139,18 +104,24 @@ wm.cursor = state.lazy(cursor_sig, ensure_connected)
 wm.layers = state.lazy(layers_sig, ensure_connected)
 wm.snapshot = state.lazy(snapshot_sig, ensure_connected)
 
-local preview_rev_sig = state.signal(0)
-native.wl_capture_on_change(function(revision: number)
-    preview_rev_sig:set(revision)
-end)
+local previews_rev_sig = state.signal(0)
+local previews_bound = false
 
-wm.preview_revision = preview_rev_sig
+local function ensure_previews()
+    if previews_bound then return end
+    previews_bound = true
+    native.wl_capture_on_change(function(revision: number)
+        previews_rev_sig:set(revision)
+    end)
+end
+
+wm.previews_revision = state.lazy(previews_rev_sig, ensure_previews)
 wm.previews_available = native.wl_capture_available
 wm.start_previews = native.wl_capture_start
 wm.stop_previews = native.wl_capture_stop
 wm.refresh_previews = native.wl_capture_refresh
 
-function wm.backend(): string
+function wm.backend(): BackendName
     if not initialized then
         local name = detect_backend()
         return name
@@ -171,56 +142,53 @@ function wm.on_bell(cb: (BellEvent) -> ()): () -> ()
     end
 end
 
-local function invoke(method: string, ...: any)
-    ensure_connected()
-    local action = if driver then driver[method] else nil
-    if type(action) == "function" then action(...) end
-end
-
 function wm.focus_workspace(target: number | string)
-    invoke("focus_workspace", target)
+    call_driver("focus_workspace", target)
 end
 
 function wm.focus_window(id: string | number)
-    invoke("focus_window", id)
+    call_driver("focus_window", id)
 end
 
 function wm.close_window(id: string | number)
-    invoke("close_window", id)
+    call_driver("close_window", id)
 end
 
 function wm.move_window(id: string | number, workspace: number | string)
-    invoke("move_window", id, workspace)
+    call_driver("move_window", id, workspace)
 end
 
 function wm.set_layout(index: number)
-    invoke("set_layout", index)
+    call_driver("set_layout", index)
 end
 
 function wm.next_layout()
-    invoke("next_layout")
+    call_driver("next_layout")
 end
 
-function wm.configure_output(name: string, opts: {
-    enabled: boolean?,
-    scale: number?,
-    mode: string?,
-    position: string?,
-    transform: number?,
-})
-    invoke("configure_output", name, opts)
+function wm.configure_output(name: string, opts: OutputConfig)
+    call_driver("configure_output", name, opts)
 end
 
 function wm.reload()
-    invoke("reload")
+    call_driver("reload")
 end
 
-function wm.dispatch(cmd: string, ...: any)
-    invoke("dispatch", cmd, ...)
+function wm.dispatch(cmd: string, ...: unknown)
+    call_driver("dispatch", cmd, ...)
 end
 
 function wm.refresh()
-    invoke("refresh")
+    call_driver("refresh")
+end
+
+function wm.close()
+    if driver and driver.close then
+        driver.close()
+    end
+    driver = nil
+    initialized = false
+    backend_name = "none"
 end
 
 return wm

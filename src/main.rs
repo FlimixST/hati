@@ -7,7 +7,7 @@ use hati::app::{self, RunOptions};
 const USAGE: &str = "\
 Usage:
   hati [options] [script.luau]
-  hati check <script.luau>
+  hati check [script.luau]
 
 Options:
   --no-reload    Disable automatic reload on .luau file changes
@@ -19,30 +19,23 @@ or ~/.config/hati/init.luau.
 ";
 
 fn default_config_path() -> Option<String> {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(
-            PathBuf::from(xdg)
-                .join("hati")
-                .join("init.luau")
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
-    if let Ok(home) = env::var("HOME")
-        && !home.is_empty()
-    {
-        return Some(
-            PathBuf::from(home)
-                .join(".config")
-                .join("hati")
-                .join("init.luau")
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
-    None
+    let config_dir = env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })?;
+    Some(
+        config_dir
+            .join("hati")
+            .join("init.luau")
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 fn main() -> ExitCode {
@@ -73,7 +66,6 @@ fn main() -> ExitCode {
             "check" if script_arg.is_none() && !check_only => {
                 check_only = true;
             }
-            "run" if script_arg.is_none() && !check_only => {}
             s if s.starts_with('-') || script_arg.is_some() => {
                 eprint!("{USAGE}");
                 return ExitCode::FAILURE;

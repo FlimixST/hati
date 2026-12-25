@@ -1,6 +1,6 @@
 use std::f32::consts::{PI, TAU};
 use std::io::Cursor;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,12 +23,23 @@ use spa::utils::{Direction, SpaTypes};
 const FFT_SIZE: usize = 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const BEAT_COOLDOWN: Duration = Duration::from_millis(120);
+const AGC_TARGET_RMS: f32 = 0.10;
+const AGC_MIN_RMS: f32 = 5e-5;
+const AGC_MAX_GAIN: f32 = 120.0;
+
+static PW_INIT: Once = Once::new();
+
+pub(crate) fn init_pipewire() {
+    PW_INIT.call_once(|| {
+        pw::init();
+    });
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MonitorSource {
     DefaultSink,
     DefaultMic,
-    Target(String),
+    Target { object: String, capture_sink: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +198,7 @@ struct Analyzer {
     re: [f32; FFT_SIZE],
     im: [f32; FFT_SIZE],
     smoothed: Vec<f32>,
+    agc_rms: f32,
     bass_avg: f32,
     last_beat: Instant,
     shared: Arc<Mutex<MonitorFrame>>,
@@ -209,6 +221,7 @@ impl Analyzer {
             re: [0.0; FFT_SIZE],
             im: [0.0; FFT_SIZE],
             smoothed: vec![0.0; bands],
+            agc_rms: AGC_TARGET_RMS,
             bass_avg: 0.05,
             last_beat: Instant::now() - BEAT_COOLDOWN,
             shared,
@@ -219,6 +232,7 @@ impl Analyzer {
         self.ring.fill(0.0);
         self.ring_pos = 0;
         self.smoothed.fill(0.0);
+        self.agc_rms = AGC_TARGET_RMS;
         self.bass_avg = 0.05;
         self.last_beat = Instant::now() - BEAT_COOLDOWN;
         if let Ok(mut out) = self.shared.lock() {
@@ -263,6 +277,18 @@ impl Analyzer {
     }
 
     fn compute_spectrum(&mut self, rms: f32, peak: f32) {
+        // Track RMS envelope above silence so low playback volume still drives the spectrum.
+        if rms > AGC_MIN_RMS {
+            // Slow release tracks overall playback volume without compressing beats.
+            let alpha = if rms > self.agc_rms { 0.08 } else { 0.008 };
+            self.agc_rms = self.agc_rms * (1.0 - alpha) + rms * alpha;
+        }
+        let gain = if rms > AGC_MIN_RMS {
+            (AGC_TARGET_RMS / self.agc_rms.max(AGC_MIN_RMS)).clamp(1.0, AGC_MAX_GAIN)
+        } else {
+            1.0
+        };
+
         for i in 0..FFT_SIZE {
             let idx = (self.ring_pos + i) & (FFT_SIZE - 1);
             self.re[i] = self.ring[idx] * self.window[i];
@@ -295,7 +321,7 @@ impl Analyzer {
             }
             // Compensate natural ~3 dB/oct music rolloff so highs match bass perceptually.
             let tilt_db = 18.0 * (b as f32) / ((bands_n.saturating_sub(1)).max(1) as f32);
-            let db = 20.0 * (acc + 1e-6).log10();
+            let db = 20.0 * (acc * gain + 1e-6).log10();
             let norm = ((db + 50.0 + tilt_db) / 54.0).clamp(0.0, 1.0);
             let prev = self.smoothed[b];
             self.smoothed[b] = if norm > prev {
@@ -325,7 +351,7 @@ impl Analyzer {
         let step = FFT_SIZE / self.cfg.waveform_len;
         for (i, sample) in out.waveform.iter_mut().enumerate() {
             let idx = (self.ring_pos + i * step) & (FFT_SIZE - 1);
-            *sample = self.ring[idx].clamp(-1.0, 1.0);
+            *sample = (self.ring[idx] * gain).clamp(-1.0, 1.0);
         }
         out.active = true;
         out.bands.copy_from_slice(&self.smoothed);
@@ -400,7 +426,7 @@ fn run_monitor_thread(
     shared: Arc<Mutex<MonitorFrame>>,
     ready_tx: crossbeam_channel::Sender<Result<(), String>>,
 ) {
-    pw::init();
+    init_pipewire();
 
     let mainloop = match MainLoopRc::new(None) {
         Ok(m) => m,
@@ -435,9 +461,14 @@ fn run_monitor_thread(
             props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
         }
         MonitorSource::DefaultMic => {}
-        MonitorSource::Target(target) => {
-            props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
-            props.insert("target.object", target.as_str());
+        MonitorSource::Target {
+            object,
+            capture_sink,
+        } => {
+            if *capture_sink {
+                props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
+            }
+            props.insert("target.object", object.as_str());
         }
     }
 
@@ -602,5 +633,50 @@ mod tests {
             .map(|(i, _)| i)
             .unwrap();
         assert!((5..=8).contains(&peak_band), "peak_band={peak_band}");
+    }
+
+    #[test]
+    fn agc_lifts_quiet_signal_and_keeps_silence_zero() {
+        let cfg = MonitorConfig {
+            bands: 16,
+            smoothing: 0.0,
+            waveform_len: 32,
+            source: MonitorSource::DefaultSink,
+        };
+        let shared = Arc::new(Mutex::new(MonitorFrame::empty(16, 32)));
+        let mut an = Analyzer::new(cfg, Arc::clone(&shared));
+        an.sample_rate = 48_000;
+        an.channels = 1;
+
+        let mut quiet = Vec::with_capacity(FFT_SIZE * 4);
+        for i in 0..FFT_SIZE {
+            let s = (TAU * 120.0 * (i as f32) / 48_000.0).sin() * 0.001;
+            quiet.extend_from_slice(&s.to_le_bytes());
+        }
+        for _ in 0..600 {
+            let (rms, peak) = an.push_interleaved(&quiet).unwrap();
+            an.compute_spectrum(rms, peak);
+        }
+        {
+            let frame = shared.lock().unwrap();
+            let peak_band = frame.bands.iter().copied().fold(0.0f32, f32::max);
+            assert!(
+                peak_band > 0.35,
+                "expected AGC-boosted peak band, got {peak_band}"
+            );
+            assert!(frame.bass > 0.1, "expected AGC-boosted bass, got {}", frame.bass);
+            let wf_peak = frame
+                .waveform
+                .iter()
+                .fold(0.0f32, |m, &s| m.max(s.abs()));
+            assert!(wf_peak > 0.05, "expected AGC-boosted waveform, got {wf_peak}");
+        }
+
+        let silence = vec![0u8; FFT_SIZE * 4];
+        let (rms, peak) = an.push_interleaved(&silence).unwrap();
+        an.compute_spectrum(rms, peak);
+        let frame = shared.lock().unwrap();
+        assert_eq!(frame.bass, 0.0);
+        assert!(frame.bands.iter().all(|&b| b == 0.0));
     }
 }

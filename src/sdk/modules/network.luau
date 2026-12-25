@@ -1,9 +1,10 @@
 --!strict
 
 local _, req = ...
-local dbus = req("@hati/dbus")
-local state = req("@hati/state")
-local process = req("@hati/process")
+local dbus = require("@hati/dbus")
+local dbus_util = req("@hati/modules/dbus_util")
+local state = require("@hati/state")
+local process = require("@hati/process")
 
 export type NetworkState = {
     available: boolean,
@@ -28,34 +29,37 @@ local NM_IFACE = "org.freedesktop.NetworkManager"
 local DEV_IFACE = "org.freedesktop.NetworkManager.Device"
 local WIFI_IFACE = "org.freedesktop.NetworkManager.Device.Wireless"
 local AP_IFACE = "org.freedesktop.NetworkManager.AccessPoint"
-local PROPS_IFACE = "org.freedesktop.DBus.Properties"
+local PROPS_IFACE = dbus_util.PROPS_IFACE
 
 local network = {}
 
-local state_sig = state.signal({
+local initial: NetworkState = {
     available = false,
     connected = false,
     kind = "none",
     ssid = "",
     strength = 0,
     wifi_enabled = false,
-} :: NetworkState)
-
+}
+local state_sig = state.signal(initial)
+local available_sig = state.signal(false)
 local networks_sig = state.signal({} :: { WifiNetwork })
 
-local sys_bus: any = nil
+local get_bus = dbus_util.lazy_bus("system")
+local sys_bus: dbus.DbusBus? = nil
 local wifi_dev_path: string? = nil
 local active_ap_path: string? = nil
 local initialized = false
 
-local function decode_ssid(raw: any): string
+local function decode_ssid(raw: unknown): string
     if type(raw) == "string" then
         return raw
     end
     if type(raw) == "table" then
-        local chars = table.create(#raw)
-        for i = 1, #raw do
-            chars[i] = string.char(bit32.band(tonumber(raw[i]) or 0, 0xff))
+        local bytes = raw :: { unknown }
+        local chars = table.create(#bytes)
+        for i = 1, #bytes do
+            chars[i] = string.char(bit32.band(tonumber(bytes[i]) or 0, 0xff))
         end
         return table.concat(chars)
     end
@@ -70,9 +74,10 @@ local function fetch_active_ap(ap_path: string)
         state_sig:set(cur)
         return
     end
-    sys_bus:call(NM_DEST, ap_path, PROPS_IFACE, "GetAll", { AP_IFACE }, function(ok: boolean, res: any)
-        if not ok or type(res) ~= "table" or type(res[1]) ~= "table" then return end
-        local props = res[1]
+    sys_bus:call(NM_DEST, ap_path, PROPS_IFACE, "GetAll", { AP_IFACE }, function(ok: boolean, res: unknown)
+        local raw = dbus_util.first_reply(ok, res)
+        if type(raw) ~= "table" then return end
+        local props = raw :: { [string]: unknown }
         local cur = table.clone(state_sig:peek())
         cur.ssid = decode_ssid(props.Ssid)
         cur.strength = tonumber(props.Strength) or 0
@@ -81,10 +86,18 @@ local function fetch_active_ap(ap_path: string)
 end
 
 local function refresh_access_points()
-    if not sys_bus or not wifi_dev_path then return end
-    sys_bus:call(NM_DEST, wifi_dev_path, WIFI_IFACE, "GetAccessPoints", {}, function(ok: boolean, res: any)
-        if not ok or type(res) ~= "table" or type(res[1]) ~= "table" then return end
-        local paths = res[1]
+    local bus = sys_bus
+    local path = wifi_dev_path
+    if not bus or not path then return end
+    bus:call(NM_DEST, path, WIFI_IFACE, "GetAccessPoints", {}, function(ok: boolean, res: unknown)
+        local raw_paths = dbus_util.first_reply(ok, res)
+        if type(raw_paths) ~= "table" then return end
+        local paths: { string } = {}
+        for _, p in ipairs(raw_paths :: { unknown }) do
+            if type(p) == "string" then
+                paths[#paths + 1] = p
+            end
+        end
         local remaining = #paths
         if remaining == 0 then
             networks_sig:set({})
@@ -98,7 +111,7 @@ local function refresh_access_points()
             for _, item in pairs(by_ssid) do
                 out[#out + 1] = item
             end
-            table.sort(out, function(a, b)
+            table.sort(out, function(a: WifiNetwork, b: WifiNetwork)
                 if a.active ~= b.active then return a.active end
                 if a.strength ~= b.strength then return a.strength > b.strength end
                 return a.ssid < b.ssid
@@ -107,9 +120,10 @@ local function refresh_access_points()
         end
 
         for _, ap_path in ipairs(paths) do
-            sys_bus:call(NM_DEST, ap_path, PROPS_IFACE, "GetAll", { AP_IFACE }, function(aok: boolean, ares: any)
-                if aok and type(ares) == "table" and type(ares[1]) == "table" then
-                    local p = ares[1]
+            bus:call(NM_DEST, ap_path, PROPS_IFACE, "GetAll", { AP_IFACE }, function(aok: boolean, ares: unknown)
+                local raw_ap = dbus_util.first_reply(aok, ares)
+                if type(raw_ap) == "table" then
+                    local p = raw_ap :: { [string]: unknown }
                     local ssid = decode_ssid(p.Ssid)
                     if #ssid > 0 then
                         local strength = tonumber(p.Strength) or 0
@@ -136,10 +150,17 @@ local function refresh_access_points()
 end
 
 local function probe_devices()
-    if not sys_bus then return end
-    sys_bus:call(NM_DEST, NM_PATH, NM_IFACE, "GetDevices", {}, function(ok: boolean, res: any)
-        if not ok or type(res) ~= "table" or type(res[1]) ~= "table" then return end
-        local devices = res[1]
+    local bus = sys_bus
+    if not bus then return end
+    bus:call(NM_DEST, NM_PATH, NM_IFACE, "GetDevices", {}, function(ok: boolean, res: unknown)
+        local raw_devices = dbus_util.first_reply(ok, res)
+        if type(raw_devices) ~= "table" then return end
+        local devices: { string } = {}
+        for _, d in ipairs(raw_devices :: { unknown }) do
+            if type(d) == "string" then
+                devices[#devices + 1] = d
+            end
+        end
         local eth_connected = false
         local wifi_connected = false
         local remaining = #devices
@@ -164,12 +185,16 @@ local function probe_devices()
                 cur.strength = 0
             end
             state_sig:set(cur)
+            if wifi_dev_path ~= nil then
+                refresh_access_points()
+            end
         end
 
         for _, dev_path in ipairs(devices) do
-            sys_bus:call(NM_DEST, dev_path, PROPS_IFACE, "GetAll", { DEV_IFACE }, function(dok: boolean, dres: any)
-                if dok and type(dres) == "table" and type(dres[1]) == "table" then
-                    local p = dres[1]
+            bus:call(NM_DEST, dev_path, PROPS_IFACE, "GetAll", { DEV_IFACE }, function(dok: boolean, dres: unknown)
+                local raw_dev = dbus_util.first_reply(dok, dres)
+                if type(raw_dev) == "table" then
+                    local p = raw_dev :: { [string]: unknown }
                     local dtype = tonumber(p.DeviceType) or 0
                     local dstate = tonumber(p.State) or 0
                     if dtype == 1 and dstate == 100 then
@@ -178,10 +203,11 @@ local function probe_devices()
                         wifi_dev_path = dev_path
                         if dstate == 100 then
                             wifi_connected = true
-                            sys_bus:call(NM_DEST, dev_path, PROPS_IFACE, "Get", { WIFI_IFACE, "ActiveAccessPoint" }, function(apok: boolean, apres: any)
-                                if apok and type(apres) == "table" and type(apres[1]) == "string" then
-                                    active_ap_path = apres[1]
-                                    fetch_active_ap(apres[1])
+                            bus:call(NM_DEST, dev_path, PROPS_IFACE, "Get", { WIFI_IFACE, "ActiveAccessPoint" }, function(apok: boolean, apres: unknown)
+                                local ap = dbus_util.first_reply(apok, apres)
+                                if type(ap) == "string" then
+                                    active_ap_path = ap
+                                    fetch_active_ap(ap)
                                 end
                             end)
                         else
@@ -197,15 +223,19 @@ end
 
 local function refresh_nm()
     if not sys_bus then return end
-    sys_bus:call(NM_DEST, NM_PATH, PROPS_IFACE, "GetAll", { NM_IFACE }, function(ok: boolean, res: any)
-        if not ok or type(res) ~= "table" or type(res[1]) ~= "table" then return end
-        local props = res[1]
+    sys_bus:call(NM_DEST, NM_PATH, PROPS_IFACE, "GetAll", { NM_IFACE }, function(ok: boolean, res: unknown)
+        local raw = dbus_util.first_reply(ok, res)
+        if type(raw) ~= "table" then return end
+        local props = raw :: { [string]: unknown }
         local nm_state = tonumber(props.State) or 0
         local cur = table.clone(state_sig:peek())
         cur.available = true
         cur.wifi_enabled = props.WirelessEnabled == true
         cur.connected = nm_state >= 50
         state_sig:set(cur)
+        if not available_sig:peek() then
+            available_sig:set(true)
+        end
         probe_devices()
     end)
 end
@@ -213,8 +243,8 @@ end
 local function ensure_init()
     if initialized then return end
     initialized = true
-    local ok, bus = pcall(dbus.system)
-    if not ok or not bus then return end
+    local bus = get_bus()
+    if not bus then return end
     sys_bus = bus
 
     bus:on(NM_DEST, NM_PATH, PROPS_IFACE, "PropertiesChanged", function()
@@ -227,6 +257,7 @@ local function ensure_init()
 end
 
 network.state = state.lazy(state_sig, ensure_init)
+network.available = state.lazy(available_sig, ensure_init)
 network.networks = state.lazy(networks_sig, ensure_init)
 
 function network.refresh()
@@ -236,8 +267,9 @@ end
 
 function network.scan()
     ensure_init()
-    if not sys_bus or not wifi_dev_path then return end
-    sys_bus:call_typed(NM_DEST, wifi_dev_path, WIFI_IFACE, "RequestScan", "a{sv}", { {} }, function()
+    local path = wifi_dev_path
+    if not sys_bus or not path then return end
+    sys_bus:call_typed(NM_DEST, path, WIFI_IFACE, "RequestScan", "a{sv}", { {} }, function()
         refresh_access_points()
     end)
 end
@@ -245,13 +277,13 @@ end
 function network.set_wifi(enabled: boolean)
     ensure_init()
     if not sys_bus then return end
-    sys_bus:call_typed(
+    dbus_util.set_property(
+        sys_bus,
         NM_DEST,
         NM_PATH,
-        PROPS_IFACE,
-        "Set",
-        "ssv",
-        { NM_IFACE, "WirelessEnabled", { signature = "b", value = enabled == true } },
+        NM_IFACE,
+        "WirelessEnabled",
+        { signature = "b", value = enabled == true },
         function()
             refresh_nm()
         end
@@ -265,8 +297,8 @@ function network.connect(ssid: string, password: string?, cb: ((boolean) -> ())?
         argv[#argv + 1] = "password"
         argv[#argv + 1] = password
     end
-    process.exec(argv, function(ok: boolean, res: any)
-        local success = ok and res and res.code == 0
+    process.exec(argv, function(ok: boolean, res: process.ExecResult)
+        local success = ok and res.code == 0
         refresh_nm()
         if cb then cb(success) end
     end)
@@ -274,11 +306,12 @@ end
 
 function network.disconnect(cb: ((boolean) -> ())?)
     ensure_init()
-    if not sys_bus or not wifi_dev_path then
+    local path = wifi_dev_path
+    if not sys_bus or not path then
         if cb then cb(false) end
         return
     end
-    sys_bus:call(NM_DEST, wifi_dev_path, DEV_IFACE, "Disconnect", {}, function(ok: boolean)
+    sys_bus:call(NM_DEST, path, DEV_IFACE, "Disconnect", {}, function(ok: boolean)
         refresh_nm()
         if cb then cb(ok) end
     end)

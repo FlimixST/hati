@@ -4,8 +4,11 @@ pub mod reactor;
 pub mod vm;
 
 use std::cell::RefCell;
+use std::io::Read;
 use std::path::Path;
 use std::rc::Rc;
+
+const MAX_MODULE_BYTES: u64 = 1024 * 1024;
 
 use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
 use thiserror::Error;
@@ -56,16 +59,17 @@ pub struct Runtime {
     pub reactor: Rc<RefCell<Reactor>>,
     pub entry_dir: Rc<RefCell<String>>,
     pub module_paths: Rc<RefCell<Vec<String>>>,
-    pub fs: Rc<RefCell<FsService>>,
-    pub time: Rc<RefCell<TimeService>>,
-    pub process: Rc<RefCell<ProcessService>>,
-    pub ipc: Rc<RefCell<IpcService>>,
-    pub net: Rc<RefCell<NetService>>,
-    pub dbus: Rc<RefCell<DbusService>>,
-    pub audio: Rc<RefCell<AudioService>>,
+    pub fs: FsService,
+    pub time: TimeService,
+    pub process: ProcessService,
+    pub ipc: IpcService,
+    pub net: NetService,
+    pub dbus: DbusService,
+    pub audio: AudioService,
     pub scenes: Rc<RefCell<SceneManager>>,
     pub windows: Rc<RefCell<WindowManager>>,
     pub assets: Rc<RefCell<UiAssets>>,
+    shut_down: bool,
 }
 
 impl Runtime {
@@ -81,13 +85,13 @@ impl Runtime {
         let entry_dir = Rc::new(RefCell::new(".".to_string()));
         let module_paths = Rc::new(RefCell::new(Vec::<String>::new()));
 
-        let fs = Rc::new(RefCell::new(FsService::new(Rc::clone(&reactor))));
-        let time = Rc::new(RefCell::new(TimeService::new(Rc::clone(&reactor))));
-        let process = Rc::new(RefCell::new(ProcessService::new(Rc::clone(&reactor))));
-        let ipc = Rc::new(RefCell::new(IpcService::new(Rc::clone(&reactor))));
-        let net = Rc::new(RefCell::new(NetService::new(waker.clone())));
-        let dbus = Rc::new(RefCell::new(DbusService::new(waker.clone())));
-        let audio = Rc::new(RefCell::new(AudioService::new(waker.clone())));
+        let fs = FsService::new(Rc::clone(&reactor));
+        let time = TimeService::new(Rc::clone(&reactor));
+        let process = ProcessService::new(Rc::clone(&reactor));
+        let ipc = IpcService::new(Rc::clone(&reactor));
+        let net = NetService::new(waker.clone());
+        let dbus = DbusService::new(waker.clone());
+        let audio = AudioService::new(waker.clone());
         let scenes = Rc::new(RefCell::new(SceneManager::new(
             Rc::clone(&host.compositor),
             Rc::clone(&host.scene_gpu),
@@ -113,13 +117,13 @@ impl Runtime {
         }
 
         {
-            let fs_c = Rc::clone(&fs);
-            let time_c = Rc::clone(&time);
-            let process_c = Rc::clone(&process);
-            let ipc_c = Rc::clone(&ipc);
-            let net_c = Rc::clone(&net);
-            let dbus_c = Rc::clone(&dbus);
-            let audio_c = Rc::clone(&audio);
+            let fs_c = fs.clone();
+            let time_c = time.clone();
+            let process_c = process.clone();
+            let ipc_c = ipc.clone();
+            let net_c = net.clone();
+            let dbus_c = dbus.clone();
+            let audio_c = audio.clone();
             let scenes_c = Rc::clone(&scenes);
             loader_table.set(
                 "load_native",
@@ -128,16 +132,14 @@ impl Runtime {
                         return Ok(Value::Nil);
                     };
                     let tbl: Option<Table> = match name.as_str() {
-                        "fs" => Some(FsService::create_module(Rc::clone(&fs_c), lua)?),
+                        "fs" => Some(fs_c.create_module(lua)?),
                         "json" => Some(json::create_module(lua)?),
-                        "time" => Some(TimeService::create_module(Rc::clone(&time_c), lua)?),
-                        "process" => {
-                            Some(ProcessService::create_module(Rc::clone(&process_c), lua)?)
-                        }
-                        "ipc" => Some(IpcService::create_module(Rc::clone(&ipc_c), lua)?),
-                        "net" => Some(NetService::create_module(Rc::clone(&net_c), lua)?),
-                        "dbus" => Some(DbusService::create_module(Rc::clone(&dbus_c), lua)?),
-                        "_audio" => Some(AudioService::create_module(Rc::clone(&audio_c), lua)?),
+                        "time" => Some(time_c.create_module(lua)?),
+                        "process" => Some(process_c.create_module(lua)?),
+                        "ipc" => Some(ipc_c.create_module(lua)?),
+                        "net" => Some(net_c.create_module(lua)?),
+                        "dbus" => Some(dbus_c.create_module(lua)?),
+                        "_audio" => Some(audio_c.create_module(lua)?),
                         "_scene" => Some(SceneManager::create_module(Rc::clone(&scenes_c), lua)?),
                         _ => None,
                     };
@@ -176,21 +178,26 @@ impl Runtime {
                     if path.is_empty() || path.len() > 4096 || path.contains('\0') {
                         return vm::nil_err(lua, "invalid module path");
                     }
-                    let source = match std::fs::read_to_string(&path) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            use std::io::ErrorKind;
-                            let msg = match err.kind() {
-                                ErrorKind::NotFound
-                                | ErrorKind::PermissionDenied
-                                | ErrorKind::NotADirectory
-                                | ErrorKind::IsADirectory => "missing".to_string(),
-                                _ => err.to_string(),
-                            };
-                            return vm::nil_err(lua, msg);
-                        }
+                    let file = match std::fs::File::open(&path) {
+                        Ok(f) => f,
+                        Err(err) => return vm::nil_err(lua, module_io_error(&err)),
                     };
-                    if source.len() > 1024 * 1024 {
+                    if let Ok(meta) = file.metadata() {
+                        if meta.is_dir() {
+                            return vm::nil_err(lua, "missing");
+                        }
+                        if meta.len() > MAX_MODULE_BYTES {
+                            return vm::nil_err(lua, "module file too large");
+                        }
+                    }
+                    let mut source = String::new();
+                    if let Err(err) = file
+                        .take(MAX_MODULE_BYTES + 1)
+                        .read_to_string(&mut source)
+                    {
+                        return vm::nil_err(lua, module_io_error(&err));
+                    }
+                    if source.len() as u64 > MAX_MODULE_BYTES {
                         return vm::nil_err(lua, "module file too large");
                     }
                     let chunk_name = format!("@{path}");
@@ -237,6 +244,7 @@ impl Runtime {
             scenes,
             windows,
             assets: Rc::clone(&host.assets),
+            shut_down: false,
         })
     }
 
@@ -256,6 +264,7 @@ impl Runtime {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn load_and_run_buffer(&mut self, source: &str, name: &str) -> Result<Value, RuntimeError> {
         let func = vm::load_chunk(&self.lua, source, name)?;
         let val: Value = func.call(())?;
@@ -263,22 +272,22 @@ impl Runtime {
     }
 
     pub fn dispatch_event(&mut self, event: ReactorEvent) {
-        if self.time.borrow_mut().handle_event(&self.lua, event) {
+        if self.time.handle_event(&self.lua, event) {
             return;
         }
-        if self.fs.borrow_mut().handle_event(&self.lua, event) {
+        if self.fs.handle_event(&self.lua, event) {
             return;
         }
-        if self.process.borrow_mut().handle_event(&self.lua, event) {
+        if self.process.handle_event(&self.lua, event) {
             return;
         }
-        self.ipc.borrow_mut().handle_event(&self.lua, event);
+        self.ipc.handle_event(&self.lua, event);
     }
 
     pub fn pump(&mut self) {
-        self.net.borrow_mut().pump(&self.lua);
-        self.dbus.borrow_mut().pump(&self.lua);
-        self.audio.borrow_mut().pump(&self.lua);
+        self.net.pump(&self.lua);
+        self.dbus.pump(&self.lua);
+        self.audio.pump(&self.lua);
         SceneManager::pump(&self.scenes, &self.lua);
     }
 
@@ -287,14 +296,29 @@ impl Runtime {
     }
 
     pub fn shutdown(&mut self) {
-        self.time.borrow_mut().shutdown();
-        self.audio.borrow_mut().shutdown();
-        self.dbus.borrow_mut().shutdown();
-        self.process.borrow_mut().shutdown();
-        self.ipc.borrow_mut().shutdown();
-        self.net.borrow_mut().shutdown();
-        self.fs.borrow_mut().shutdown();
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
+        self.time.shutdown();
+        self.audio.shutdown();
+        self.dbus.shutdown();
+        self.process.shutdown();
+        self.ipc.shutdown();
+        self.net.shutdown();
+        self.fs.shutdown();
         self.windows.borrow_mut().shutdown();
+    }
+}
+
+fn module_io_error(err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound
+        | ErrorKind::PermissionDenied
+        | ErrorKind::NotADirectory
+        | ErrorKind::IsADirectory => "missing".to_string(),
+        _ => err.to_string(),
     }
 }
 
@@ -313,7 +337,7 @@ pub(crate) fn test_runtime() -> Runtime {
         .unwrap(),
     ));
     let host = Host::new(reactor.borrow().waker());
-    Runtime::new(reactor, &host, None, 120).unwrap()
+    Runtime::new(reactor, &host, None, crate::platform::SCALE_BASE).unwrap()
 }
 
 #[cfg(test)]
@@ -358,17 +382,17 @@ local t1 = m3e.setup("#7aa2f7")
 local t2 = m3e.theme("#7aa2f7")
 assert(t1 == t2)
 local win = ui.window({ width = 320, height = 160 }, function()
-    return m3e.card({
-        m3e.text("Hello", "title_medium"),
-        m3e.button("Click", function() end),
-        m3e.button("XL", { size = "xl", shape = "square", selected = true }),
-        m3e.chip("Wi-Fi", true, function() end),
-        m3e.switch(true, function() end),
-        m3e.checkbox(false, function() end),
-        m3e.slider(0.4, function() end),
-        m3e.progress(0.5),
-        m3e.circular_progress(0.75),
-        m3e.badge(9),
+    return m3e.card({}, {
+        m3e.text("Hello", { style = "title_medium" }),
+        m3e.button({ label = "Click", on_click = function() end }),
+        m3e.button({ label = "XL", size = "xl", shape = "square", selected = true }),
+        m3e.chip({ label = "Wi-Fi", selected = true, on_click = function() end }),
+        m3e.switch({ checked = true, on_change = function() end }),
+        m3e.checkbox({ checked = false, on_change = function() end }),
+        m3e.slider({ value = 0.4, on_change = function() end }),
+        m3e.progress({ value = 0.5 }),
+        m3e.circular_progress({ value = 0.75 }),
+        m3e.badge({ label = "9" }),
         m3e.loading_indicator({ contained = true }),
     })
 end)
@@ -618,7 +642,7 @@ local got_bell = nil
 wm.on_bell(function(ev) got_bell = ev end)
 
 local got_raw = nil
-hypr.on_event("submap", function(data) got_raw = data end)
+hypr.on_event("submap", function(_ev, data) got_raw = data end)
 
 local _ = wm.workspaces:get()
 

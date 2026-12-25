@@ -1,26 +1,63 @@
 --!strict
 
-local _, req = ...
-local ui = req("@hati/ui")
-local shapes = req("@hati/m3e/shapes")
-local tokens = req("@hati/m3e/tokens")
+local ui = require("@hati/ui")
+local shapes = require("@hati/m3e/shapes")
+local tokens = require("@hati/m3e/tokens")
+local common = require("@hati/m3e/common")
+
+export type ShapeProps = {
+    theme: tokens.Theme?,
+    key: string?,
+    size: number?,
+    width: (number | string)?,
+    height: (number | string)?,
+    color: ui.Color?,
+    to: string?,
+    progress: number?,
+    rotation: number?,
+}
+
+export type LoadingIndicatorProps = {
+    theme: tokens.Theme?,
+    key: string?,
+    size: number?,
+    shapes: { string }?,
+    period: number?,
+    contained: boolean?,
+    color: ui.Color?,
+    background: ui.Color?,
+}
+
+export type ProgressProps = {
+    theme: tokens.Theme?,
+    key: string?,
+    value: number?,
+    wavy: boolean?,
+    color: ui.Color?,
+    track_color: ui.Color?,
+    width: (number | string)?,
+    height: number?,
+    flex_grow: number?,
+    amplitude: number?,
+}
+
+export type CircularProgressProps = {
+    theme: tokens.Theme?,
+    key: string?,
+    value: number?,
+    wavy: boolean?,
+    size: number?,
+    thickness: number?,
+    color: ui.Color?,
+    track_color: ui.Color?,
+}
 
 local indicators = {}
 
-local function resolve_color(theme: any, value: any, fallback: string)
-    if value == nil then
-        return theme.colors[fallback] or { 255, 255, 255, 255 }
-    end
-    if type(value) == "string" and theme.colors[value] ~= nil then
-        return theme.colors[value]
-    end
-    return ui.color(value)
-end
-
-function indicators.shape(theme: any, name: string, props: any?): any
-    local p = props or {}
+function indicators.shape(theme: tokens.Theme, name: string, props: ShapeProps?): ui.Node
+    local p: ShapeProps = props or {}
     local size = p.size or 48
-    local tint = resolve_color(theme, p.color or p.tint, "primary")
+    local color = common.resolve_color(theme, p.color) or theme.colors.primary
     local svg = if p.to ~= nil
         then shapes.morph_svg(name, p.to, p.progress or 0, p.rotation)
         else shapes.svg(name, p.rotation)
@@ -28,12 +65,12 @@ function indicators.shape(theme: any, name: string, props: any?): any
         key = p.key,
         width = p.width or size,
         height = p.height or size,
-        tint = tint,
+        color = color,
     })
 end
 
-function indicators.loading_indicator(theme: any, props: any?): any
-    local p = props or {}
+function indicators.loading_indicator(theme: tokens.Theme, props: LoadingIndicatorProps?): ui.Node
+    local p: LoadingIndicatorProps = props or {}
     local key = p.key or ui.next_key("m3_load")
     local t = ui.clock()
     local seq = p.shapes or shapes.loading_sequence
@@ -51,13 +88,10 @@ function indicators.loading_indicator(theme: any, props: any?): any
         then math.floor(container_size * (tokens.loading_indicator.indicator_size / tokens.loading_indicator.container_size))
         else container_size
 
-    local fg = resolve_color(
-        theme,
-        p.color,
-        if p.contained then "on_primary_container" else "primary"
-    )
+    local default_fg = if p.contained then theme.colors.on_primary_container else theme.colors.primary
+    local fg = common.resolve_color(theme, p.color) or default_fg
     local svg = shapes.morph_svg(seq[idx + 1], seq[next_idx + 1], frac, rot)
-    local glyph = ui.icon(svg, { width = inner_size, height = inner_size, tint = fg })
+    local glyph = ui.icon(svg, { width = inner_size, height = inner_size, color = fg })
 
     if p.contained then
         return ui.box({
@@ -66,21 +100,21 @@ function indicators.loading_indicator(theme: any, props: any?): any
             height = container_size,
             align = "center",
             justify = "center",
-            bg = resolve_color(theme, p.container_color, "primary_container"),
+            background = common.resolve_color(theme, p.background) or theme.colors.primary_container,
             radius = container_size * 0.5,
         }, glyph)
     end
     return glyph
 end
 
-function indicators.progress(theme: any, props: any?): any
-    local p = props or {}
+function indicators.progress(theme: tokens.Theme, props: ProgressProps?): ui.Node
+    local p: ProgressProps = props or {}
     local key = p.key or ui.next_key("m3_prog")
     local indeterminate = p.value == nil
     local wavy = p.wavy == true
-    local active_c = resolve_color(theme, p.color, "primary")
-    local track_c = resolve_color(theme, p.track_color, "secondary_container")
-    local thick = if p.large then tokens.progress.large_height else (p.height or tokens.progress.height)
+    local active_c = common.resolve_color(theme, p.color) or theme.colors.primary
+    local track_c = common.resolve_color(theme, p.track_color) or theme.colors.secondary_container
+    local thick = p.height or tokens.progress.height
     local amp = if wavy then (p.amplitude or tokens.progress.wave_amplitude) else 0
     local box_h = thick + amp * 2
 
@@ -93,7 +127,7 @@ function indicators.progress(theme: any, props: any?): any
             val = (t * 0.7) % 1.0
         end
     end
-    if not indeterminate then
+    if p.value ~= nil then
         val = ui.spring(key .. ":v", math.clamp(p.value, 0, 1), theme.motion.default_spatial)
     end
 
@@ -157,16 +191,16 @@ function indicators.progress(theme: any, props: any?): any
     end)
 end
 
-function indicators.circular_progress(theme: any, props: any?): any
-    local p = props or {}
+function indicators.circular_progress(theme: tokens.Theme, props: CircularProgressProps?): ui.Node
+    local p: CircularProgressProps = props or {}
     local key = p.key or ui.next_key("m3_cprog")
     local indeterminate = p.value == nil
     local wavy = p.wavy == true
-    local size = if p.large then tokens.circular_progress.large_size else (p.size or tokens.circular_progress.size)
+    local size = p.size or tokens.circular_progress.size
     local thick = p.thickness or tokens.circular_progress.thickness
     local amp = if wavy then tokens.circular_progress.wave_amplitude else 0
-    local active_c = resolve_color(theme, p.color, "primary")
-    local track_c = resolve_color(theme, p.track_color, "secondary_container")
+    local active_c = common.resolve_color(theme, p.color) or theme.colors.primary
+    local track_c = common.resolve_color(theme, p.track_color) or theme.colors.secondary_container
 
     local start_deg = -90
     local sweep_deg = 0
@@ -180,7 +214,7 @@ function indicators.circular_progress(theme: any, props: any?): any
             sweep_deg = 70 + (math.sin(t * 3.0) * 0.5 + 0.5) * 190
         end
     end
-    if not indeterminate then
+    if p.value ~= nil then
         local val = ui.spring(key .. ":v", math.clamp(p.value, 0, 1), theme.motion.default_spatial)
         sweep_deg = val * 359.0
     end

@@ -1,7 +1,6 @@
 --!strict
 
-local _, req = ...
-local spring = req("@hati/ui/spring")
+local spring = require("@hati/ui/spring")
 
 -- Material 3 Expressive and Standard spring tokens (AndroidX v41.1.19).
 local motion = {}

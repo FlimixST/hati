@@ -54,6 +54,13 @@ impl ScrollFrame {
     }
 }
 
+pub(crate) struct SurfaceEnv<'a> {
+    pub compositor: &'a WlCompositor,
+    pub viewporter: Option<&'a WpViewporter>,
+    pub fractional_scale: Option<&'a WpFractionalScaleManagerV1>,
+    pub qh: &'a QueueHandle<WaylandState>,
+}
+
 /// Wayland window supporting layer-shell, xdg-popup, and xdg-toplevel surfaces.
 pub struct PlatformWindow {
     pub id: usize,
@@ -71,31 +78,33 @@ pub struct PlatformWindow {
     pub height: i32,
     pub mapped: bool,
     pub configured: bool,
-    pub closed: bool,
-    pub popup_done: bool,
     pub position: Option<Position>,
     scroll: ScrollFrame,
 }
 
 impl PlatformWindow {
-    pub fn new_layer(
+    pub(crate) fn new_layer(
         id: usize,
-        compositor: &WlCompositor,
+        env: &SurfaceEnv<'_>,
         layer_shell: &ZwlrLayerShellV1,
-        viewporter: Option<&WpViewporter>,
-        fractional_scale: Option<&WpFractionalScaleManagerV1>,
         output: Option<WlOutput>,
         scale_num: u32,
         options: &WindowOptions,
-        qh: &QueueHandle<WaylandState>,
     ) -> Self {
-        let surface = Surface::new(id, compositor, viewporter, fractional_scale, scale_num, qh);
+        let surface = Surface::new(
+            id,
+            env.compositor,
+            env.viewporter,
+            env.fractional_scale,
+            scale_num,
+            env.qh,
+        );
         let layer = layer_shell.get_layer_surface(
             surface.wl_surface(),
             output.as_ref(),
             to_protocol_layer(options.layer),
             options.namespace.clone(),
-            qh,
+            env.qh,
             WindowUserData(id),
         );
 
@@ -115,25 +124,20 @@ impl PlatformWindow {
             height: 0,
             mapped: true,
             configured: false,
-            closed: false,
-            popup_done: false,
             position: None,
             scroll: ScrollFrame::default(),
         };
-        win.apply_options(Some(compositor), options, qh);
+        win.apply_options(Some(env.compositor), options, env.qh);
         win
     }
 
-    pub fn new_toplevel(
+    pub(crate) fn new_toplevel(
         id: usize,
-        compositor: &WlCompositor,
+        env: &SurfaceEnv<'_>,
         wm_base: &XdgWmBase,
-        viewporter: Option<&WpViewporter>,
-        fractional_scale: Option<&WpFractionalScaleManagerV1>,
         output: Option<WlOutput>,
         scale_num: u32,
         options: &WindowOptions,
-        qh: &QueueHandle<WaylandState>,
     ) -> Self {
         let init_w = if options.width > 0 {
             options.width as i32
@@ -145,9 +149,16 @@ impl PlatformWindow {
         } else {
             640
         };
-        let surface = Surface::new(id, compositor, viewporter, fractional_scale, scale_num, qh);
-        let xdg_surface = wm_base.get_xdg_surface(surface.wl_surface(), qh, WindowUserData(id));
-        let toplevel = xdg_surface.get_toplevel(qh, WindowUserData(id));
+        let surface = Surface::new(
+            id,
+            env.compositor,
+            env.viewporter,
+            env.fractional_scale,
+            scale_num,
+            env.qh,
+        );
+        let xdg_surface = wm_base.get_xdg_surface(surface.wl_surface(), env.qh, WindowUserData(id));
+        let toplevel = xdg_surface.get_toplevel(env.qh, WindowUserData(id));
         toplevel.set_title(options.title.clone());
         toplevel.set_app_id(options.app_id.clone());
         if options.min_width > 0 || options.min_height > 0 {
@@ -174,8 +185,6 @@ impl PlatformWindow {
             height: 0,
             mapped: true,
             configured: false,
-            closed: false,
-            popup_done: false,
             position: None,
             scroll: ScrollFrame::default(),
         }
@@ -203,24 +212,18 @@ impl PlatformWindow {
             height: 0,
             mapped: false,
             configured: false,
-            closed: false,
-            popup_done: false,
             position: None,
             scroll: ScrollFrame::default(),
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn show_popup(
+    pub(crate) fn show_popup(
         &mut self,
         parent: &ZwlrLayerSurfaceV1,
         placement: PopupPlacement,
-        compositor: &WlCompositor,
+        env: &SurfaceEnv<'_>,
         wm_base: &XdgWmBase,
         seat: &WlSeat,
-        viewporter: Option<&WpViewporter>,
-        fractional_scale: Option<&WpFractionalScaleManagerV1>,
-        qh: &QueueHandle<WaylandState>,
     ) -> Result<(), &'static str> {
         if self.kind != WindowKind::Popup || self.xdg_popup.is_some() {
             return Ok(());
@@ -232,13 +235,13 @@ impl PlatformWindow {
 
         let surface = Surface::new(
             self.id,
-            compositor,
-            viewporter,
-            fractional_scale,
+            env.compositor,
+            env.viewporter,
+            env.fractional_scale,
             self.scale_num,
-            qh,
+            env.qh,
         );
-        let positioner = wm_base.create_positioner(qh, ());
+        let positioner = wm_base.create_positioner(env.qh, ());
         positioner.set_size(self.requested_width, self.requested_height);
         positioner.set_anchor_rect(anchor.x, anchor.y, anchor.width, anchor.height);
         match placement.alignment {
@@ -258,8 +261,9 @@ impl PlatformWindow {
                 | xdg_positioner::ConstraintAdjustment::FlipY,
         );
 
-        let xdg_surface = wm_base.get_xdg_surface(surface.wl_surface(), qh, WindowUserData(self.id));
-        let popup = xdg_surface.get_popup(None, &positioner, qh, WindowUserData(self.id));
+        let xdg_surface =
+            wm_base.get_xdg_surface(surface.wl_surface(), env.qh, WindowUserData(self.id));
+        let popup = xdg_surface.get_popup(None, &positioner, env.qh, WindowUserData(self.id));
         positioner.destroy();
         parent.get_popup(&popup);
         if placement.serial != 0 {
@@ -269,7 +273,6 @@ impl PlatformWindow {
         self.width = 0;
         self.height = 0;
         self.configured = false;
-        self.popup_done = false;
         self.mapped = true;
         surface.commit();
 
@@ -296,7 +299,6 @@ impl PlatformWindow {
         self.width = 0;
         self.height = 0;
         self.configured = false;
-        self.popup_done = false;
         self.position = None;
         self.scroll = ScrollFrame::default();
     }
@@ -428,16 +430,6 @@ impl PlatformWindow {
         if let Some(surface) = &mut self.surface {
             surface.request_frame(id, qh);
         }
-    }
-
-    pub fn set_dirty(&mut self, dirty: bool) {
-        if let Some(surface) = &mut self.surface {
-            surface.dirty = dirty;
-        }
-    }
-
-    pub fn is_dirty(&self) -> bool {
-        self.surface.as_ref().is_some_and(|s| s.dirty)
     }
 
     pub fn set_pointer_position(&mut self, position: Option<Position>) {

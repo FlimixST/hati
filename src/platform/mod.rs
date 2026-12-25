@@ -11,7 +11,7 @@ pub mod wm_tracker;
 
 pub use capture::{CaptureSlot, GpuPreview, ToplevelCapture};
 pub use dmabuf::{DmaBufBuffer, DmaBufFormatInfo, GbmDevice};
-pub use hotkeys::{parse_combo, parse_keysym, HotkeyError, Hotkeys, ParsedCombo, XxModifiers};
+pub use hotkeys::{parse_combo, HotkeyError, Hotkeys, ParsedCombo, XxModifiers};
 pub use output_capture::OutputCaptureError;
 pub use surface::{Surface, SCALE_BASE};
 pub use types::*;

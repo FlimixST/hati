@@ -1,29 +1,73 @@
 --!strict
 
 local native, req = ...
-local state = req("@hati/state")
+local state = require("@hati/state")
 local time = req("@hati/time")
-local color = req("@hati/ui/color")
-local spring = req("@hati/ui/spring")
-local draw = req("@hati/ui/draw")
-local tree = req("@hati/ui/tree")
+local color = require("@hati/ui/color")
+local spring = require("@hati/ui/spring")
+local draw = require("@hati/ui/draw")
+local tree = require("@hati/ui/tree")
 
-export type Modifiers = {
-    shift: boolean,
-    ctrl: boolean,
-    alt: boolean,
-    super: boolean,
+export type Modifiers = tree.Modifiers
+
+local Window = {}
+Window.__index = Window
+
+type Node = tree.Node
+export type Options = {
+    width: number?, height: number?, background: draw.Color?,
+    scene: (draw.SceneRef | false)?, popup: boolean?, parent: number?,
+    on_frame: ((number, number) -> ())?,
+    on_key: ((string, string, Modifiers) -> ())?,
+    on_resize: ((number, number) -> ())?,
+    on_scale: ((number) -> ())?,
+    on_move: ((number, number) -> ())?,
+    on_leave: (() -> ())?,
+    on_press: ((number, number, string) -> ())?,
+    on_release: ((number, number, string) -> ())?,
+    on_drag: ((number, number) -> ())?,
+    on_scroll: ((number, number) -> ())?,
+    on_close: (() -> ())?,
 }
+export type WindowCallback =
+    (() -> ())
+    | ((number) -> ())
+    | ((number, number) -> ())
+    | ((number, number, string) -> ())
+    | ((string, string, Modifiers) -> ())
+type WindowData = {
+    width: number, height: number,
+    _options: Options, _handle: number?, _scale: number, _draw_ctx: draw.DrawCtx,
+    _parent: WindowInstance?, _children: { [WindowInstance]: boolean },
+    _render: ((WindowInstance) -> Node?)?, _tree: Node?, _dispose_track: (() -> ())?,
+    _springs: { [string]: spring.SpringEntry }, _ripples: { [string]: tree.RippleEntry },
+    _locals: { [string]: unknown }, _locals_seen: { [string]: boolean }, _overlays: { Node },
+    _input_hooked: boolean, _has_active_springs: boolean, _needs_clock: boolean,
+    _needs_caret: boolean, _caret_visible: boolean, _caret_reset_ms: number, _caret_timer: number?,
+    _needs_redraw: boolean, _clock_s: number, _frame_hooked: boolean, _last_frame_s: number?,
+    _hovered_key: string?, _hovered_keys: { [string]: boolean }, _pressed_key: string?,
+    _pressed_button: string?, _focused_key: string?, _focus_visible: boolean,
+    _dragging: boolean, _last_cursor: string, _waiting_images: boolean,
+    _user_frame: ((number, number) -> ())?, _user_key: ((string, string, Modifiers) -> ())?,
+    _user_resize: ((number, number) -> ())?, _user_leave: (() -> ())?,
+    _user_move: ((number, number) -> ())?, _user_scale: ((number) -> ())?,
+    _user_press: ((number, number, string) -> ())?,
+    _user_release: ((number, number, string) -> ())?,
+    _user_drag: ((number, number) -> ())?,
+    _user_scroll: ((number, number) -> ())?,
+    _user_close: (() -> ())?,
+}
+export type WindowInstance = setmetatable<WindowData, typeof(Window)>
 
 local window_mod = {}
 
-local active_window: any = nil
+local active_window: WindowInstance? = nil
 local auto_id_counter = 0
-local waiting_image_windows: { [any]: boolean } = {}
-local live_windows: { [any]: boolean } = {}
+local waiting_image_windows: { [WindowInstance]: boolean } = {}
+local live_windows: { [WindowInstance]: boolean } = {}
 
-local function schedule_other_windows(except_win: any?)
-    for w in pairs(live_windows) do
+local function schedule_other_windows(except_win: WindowInstance?)
+    for w in live_windows do
         if w ~= except_win and w._handle and w._render then
             w:schedule_redraw()
         end
@@ -32,7 +76,7 @@ end
 
 if native.ui_on_images_ready then
     native.ui_on_images_ready(function()
-        local to_redraw: { any } = {}
+        local to_redraw: { WindowInstance } = {}
         for win in pairs(waiting_image_windows) do
             to_redraw[#to_redraw + 1] = win
         end
@@ -46,8 +90,23 @@ if native.ui_on_images_ready then
     end)
 end
 
-function window_mod.active(): any
+function window_mod.active(): WindowInstance?
     return active_window
+end
+
+function window_mod.reset_caret(win: WindowInstance)
+    win._caret_visible = true
+    win._caret_reset_ms = time.now()
+end
+
+local function with_active(win: WindowInstance, fn: () -> ())
+    local prev = active_window
+    active_window = win
+    local ok, err = pcall(fn)
+    active_window = prev
+    if not ok then
+        error(err, 0)
+    end
 end
 
 function window_mod.next_key(prefix: string?): string
@@ -55,24 +114,21 @@ function window_mod.next_key(prefix: string?): string
     return (prefix or "k") .. "_" .. tostring(auto_id_counter)
 end
 
-local Window = {}
-Window.__index = Window
-
-local function has_active_ripples(win: any): boolean
+local function has_active_ripples(win: WindowInstance): boolean
     for _, r in pairs(win._ripples) do
         if r.alpha > 0.002 or r.holding then return true end
     end
     return false
 end
 
-local function stop_caret_timer(self: any)
+local function stop_caret_timer(self: WindowInstance)
     if self._caret_timer ~= nil then
         time.cancel(self._caret_timer)
         self._caret_timer = nil
     end
 end
 
-local function sync_caret_timer(self: any)
+local function sync_caret_timer(self: WindowInstance)
     if self._needs_caret and self._focused_key ~= nil and self._handle ~= nil then
         if self._caret_timer == nil then
             local id = time.every(530, function()
@@ -97,7 +153,8 @@ local function sync_caret_timer(self: any)
     end
 end
 
-local function sync_frame_hook(self: any)
+local function sync_frame_hook(self: WindowInstance)
+    if not self._handle then return end
     local need_frame = self._needs_redraw
         or self._has_active_springs
         or self._needs_clock
@@ -146,6 +203,7 @@ local function sync_frame_hook(self: any)
                 self._needs_redraw = false
                 self:redraw()
             end
+            if not self._handle then return end
             if not self._needs_redraw
                 and not self._has_active_springs
                 and not self._needs_clock
@@ -164,14 +222,14 @@ local function sync_frame_hook(self: any)
     end
 end
 
-function Window:schedule_redraw()
+function Window.schedule_redraw(self: WindowInstance): WindowInstance
     if not self._handle then return self end
     self._needs_redraw = true
     sync_frame_hook(self)
     return self
 end
 
-function Window:redraw()
+function Window.redraw(self: WindowInstance): WindowInstance
     if not self._handle then return self end
     self._needs_redraw = false
     if self._render then
@@ -187,21 +245,23 @@ function Window:redraw()
         self._needs_caret = false
         self._overlays = {}
 
-        local prev_win = active_window
         local prev_counter = auto_id_counter
-        active_window = self
         auto_id_counter = 0
 
-        local ok_track, root_node, dispose = pcall(state.track, function()
-            return self._render(self)
-        end, function()
-            self:schedule_redraw()
+        local render = self._render
+        local root_node: Node? = nil
+        local dispose: (() -> ())? = nil
+        local ok_track, track_err = pcall(with_active, self, function()
+            root_node, dispose = state.track(function()
+                return render(self)
+            end, function()
+                self:schedule_redraw()
+            end)
         end)
 
-        active_window = prev_win
         auto_id_counter = prev_counter
         if not ok_track then
-            error(root_node, 0)
+            error(track_err, 0)
         end
         self._dispose_track = dispose
 
@@ -213,15 +273,16 @@ function Window:redraw()
         end
 
         if root_node and #self._overlays > 0 then
-            local layers = { root_node }
+            local layers: { Node } = { root_node }
             for i = 1, #self._overlays do
                 local ov = self._overlays[i]
-                ov.style = ov.style or {}
-                ov.style.position = "absolute"
-                ov.style.top = ov.style.top or 0
-                ov.style.left = ov.style.left or 0
-                ov.style.width = ov.style.width or "100%"
-                ov.style.height = ov.style.height or "100%"
+                local style: tree.Layout = ov.style or {}
+                ov.style = style
+                style.position = "absolute"
+                style.top = style.top or 0
+                style.left = style.left or 0
+                style.width = style.width or "100%"
+                style.height = style.height or "100%"
                 layers[#layers + 1] = ov
             end
             root_node = tree.stack({ width = "100%", height = "100%" }, layers)
@@ -230,7 +291,7 @@ function Window:redraw()
         self._tree = root_node
         if root_node then
             tree.assign_keys(root_node)
-            local ok, err = native.yoga_layout(root_node, self.width, self.height)
+            local ok, err = native.layout(root_node, self.width, self.height)
             if not ok then error(err, 2) end
         end
 
@@ -264,53 +325,67 @@ function Window:redraw()
     return self
 end
 
-local attach_input_handlers: (win: any) -> ()
+local attach_input_handlers: (win: WindowInstance) -> ()
 
-function Window:mount(render_fn: (any) -> any)
+function Window.mount(self: WindowInstance, render_fn: (WindowInstance) -> Node?)
     self._render = render_fn
     attach_input_handlers(self)
     self:redraw()
     return self
 end
 
-function Window:on(event: string, callback: any)
+function Window.on(self: WindowInstance, event: string, callback: WindowCallback?): WindowInstance
     if event == "frame" then
-        self._user_frame = callback
+        self._user_frame = callback :: ((number, number) -> ())?
         sync_frame_hook(self)
         return self
     end
-    if event == "key" then
-        self._user_key = callback
-        return self
-    end
     if event == "resize" then
-        self._user_resize = callback
-        return self
-    end
-    if event == "leave" then
-        self._user_leave = callback
-        return self
-    end
-    if event == "move" then
-        self._user_move = callback
+        self._user_resize = callback :: ((number, number) -> ())?
         return self
     end
     if event == "scale" then
-        self._user_scale = callback
+        self._user_scale = callback :: ((number) -> ())?
         return self
+    end
+    if event == "close" then
+        self._user_close = callback :: (() -> ())?
+        return self
+    end
+    if event == "key" then
+        self._user_key = callback :: ((string, string, Modifiers) -> ())?
+        if self._input_hooked then return self end
+    elseif event == "leave" then
+        self._user_leave = callback :: (() -> ())?
+        if self._input_hooked then return self end
+    elseif event == "move" then
+        self._user_move = callback :: ((number, number) -> ())?
+        if self._input_hooked then return self end
+    elseif event == "press" then
+        self._user_press = callback :: ((number, number, string) -> ())?
+        if self._input_hooked then return self end
+    elseif event == "release" then
+        self._user_release = callback :: ((number, number, string) -> ())?
+        if self._input_hooked then return self end
+    elseif event == "drag" then
+        self._user_drag = callback :: ((number, number) -> ())?
+        if self._input_hooked then return self end
+    elseif event == "scroll" then
+        self._user_scroll = callback :: ((number, number) -> ())?
+        if self._input_hooked then return self end
     end
     local ok, err = native.window_on(self._handle, event, callback)
     if not ok then error(err, 2) end
     return self
 end
 
-function Window:margin(top: number, right: number, bottom: number, left: number)
+function Window.margin(self: WindowInstance, top: number, right: number, bottom: number, left: number): WindowInstance
     local ok, err = native.margin(self._handle, top, right, bottom, left)
     if not ok then error(err, 2) end
     return self
 end
 
-function Window:configure(opts: { [string]: any })
+function Window.configure(self: WindowInstance, opts: Options): WindowInstance
     if opts.width then self.width = opts.width end
     if opts.height then self.height = opts.height end
     local ok, err = native.window_configure(self._handle, opts)
@@ -321,8 +396,8 @@ function Window:configure(opts: { [string]: any })
     return self
 end
 
-function Window:scene(s: any?)
-    local sid: any = if type(s) == "table" and s._id ~= nil then s._id else nil
+function Window.scene(self: WindowInstance, s: (draw.SceneRef | false)?): WindowInstance
+    local sid: number? = if type(s) == "table" and s._id ~= nil then s._id else nil
     local ok, err = native.window_scene(self._handle, sid)
     if not ok then error(err, 2) end
     return self
@@ -347,29 +422,49 @@ function Window:hide()
     return self
 end
 
-function Window:delete()
-    if not self._handle then return end
-    live_windows[self] = nil
-    waiting_image_windows[self] = nil
-    stop_caret_timer(self)
-    if self._dispose_track then
-        self._dispose_track()
-        self._dispose_track = nil
+local function cleanup_window_local(win: WindowInstance)
+    live_windows[win] = nil
+    waiting_image_windows[win] = nil
+    if win._parent then
+        win._parent._children[win] = nil
+        win._parent = nil
     end
-    local ok, err = native.window_remove(self._handle)
-    if not ok then error(err, 2) end
-    self._handle = nil
+    stop_caret_timer(win)
+    if win._dispose_track then
+        win._dispose_track()
+        win._dispose_track = nil
+    end
+    win._handle = nil
+    win._frame_hooked = false
+    local children: { WindowInstance } = {}
+    for child in pairs(win._children) do
+        children[#children + 1] = child
+    end
+    table.clear(win._children)
+    for _, child in ipairs(children) do
+        cleanup_window_local(child)
+    end
 end
 
-function window_mod.create(options: any?, render_fn: ((any) -> any)?): any
-    local opts = options or {}
+function Window.delete(self: WindowInstance)
+    if not self._handle then return end
+    local handle = self._handle
+    cleanup_window_local(self)
+    local ok, err = native.window_remove(handle)
+    if not ok then error(err, 2) end
+end
+
+function window_mod.create(options: Options?, render_fn: ((WindowInstance) -> Node?)?): WindowInstance
+    local opts: Options = options or {}
     local handle, scale_or_err = native.window(opts)
     if not handle then error(scale_or_err, 2) end
-    local win = setmetatable({
+    local data: WindowData = {
         _options = opts,
         _handle = handle,
         _scale = scale_or_err,
         _draw_ctx = draw.create(handle),
+        _parent = nil,
+        _children = {},
         _render = render_fn,
         _tree = nil,
         _dispose_track = nil,
@@ -385,6 +480,7 @@ function window_mod.create(options: any?, render_fn: ((any) -> any)?): any
         _caret_visible = true,
         _caret_reset_ms = 0,
         _caret_timer = nil,
+        _waiting_images = false,
         _needs_redraw = false,
         _clock_s = 0,
         _frame_hooked = false,
@@ -397,14 +493,21 @@ function window_mod.create(options: any?, render_fn: ((any) -> any)?): any
         _focus_visible = false,
         _dragging = false,
         _last_cursor = "default",
-        _user_frame = nil,
-        _user_key = nil,
-        _user_resize = nil,
-        _user_leave = nil,
-        _user_scale = nil,
+        _user_frame = opts.on_frame,
+        _user_key = opts.on_key,
+        _user_resize = opts.on_resize,
+        _user_leave = opts.on_leave,
+        _user_move = opts.on_move,
+        _user_scale = opts.on_scale,
+        _user_press = opts.on_press,
+        _user_release = opts.on_release,
+        _user_drag = opts.on_drag,
+        _user_scroll = opts.on_scroll,
+        _user_close = opts.on_close,
         width = opts.width or 1920,
         height = opts.height or 64,
-    }, Window)
+    }
+    local win: WindowInstance = setmetatable(data, Window)
 
     native.window_on(handle, "resize", function(w: number, h: number)
         win.width = w
@@ -419,11 +522,16 @@ function window_mod.create(options: any?, render_fn: ((any) -> any)?): any
         if win._render then win:schedule_redraw() end
     end)
 
+    native.window_on(handle, "close", function()
+        if win._user_close then win._user_close() end
+        cleanup_window_local(win)
+    end)
+
     if opts.scene ~= nil then
         win:scene(opts.scene)
     end
     if opts.on_frame ~= nil then
-        win:on("frame", opts.on_frame)
+        sync_frame_hook(win)
     end
 
     if render_fn ~= nil then
@@ -433,16 +541,6 @@ function window_mod.create(options: any?, render_fn: ((any) -> any)?): any
 
     live_windows[win] = true
     return win
-end
-
-local function with_active(win: any, fn: () -> ())
-    local prev = active_window
-    active_window = win
-    local ok, err = pcall(fn)
-    active_window = prev
-    if not ok then
-        error(err, 0)
-    end
 end
 
 local function keys_equal(a: { [string]: boolean }, b: { [string]: boolean }): boolean
@@ -455,7 +553,7 @@ local function keys_equal(a: { [string]: boolean }, b: { [string]: boolean }): b
     return true
 end
 
-attach_input_handlers = function(win: any)
+attach_input_handlers = function(win: WindowInstance)
     if win._input_hooked or not win._handle then return end
     win._input_hooked = true
     local handle = win._handle
@@ -509,7 +607,7 @@ attach_input_handlers = function(win: any)
                 win._pressed_button = nil
                 win._dragging = false
                 local target = tree.find_by_key(win._tree, pressed_key)
-                if target and target.on_release then
+                if target and target.on_release and target._box then
                     target.on_release(0, 0, target._box, pressed_btn)
                 end
                 dirty = true
@@ -532,8 +630,7 @@ attach_input_handlers = function(win: any)
                 win._focus_visible = false
                 if hit and hit.focusable and hit.key then
                     win._focused_key = hit.key
-                    win._caret_visible = true
-                    win._caret_reset_ms = time.now()
+                    window_mod.reset_caret(win)
                 else
                     win._focused_key = nil
                 end
@@ -547,22 +644,24 @@ attach_input_handlers = function(win: any)
                     }
                 end
             end
-            if hit and hit.on_press then hit.on_press(x, y, hit._box, btn) end
+            if hit and hit.on_press and hit._box then hit.on_press(x, y, hit._box, btn) end
+            if win._user_press then win._user_press(x, y, btn) end
             win:schedule_redraw()
         end)
     end)
 
     native.window_on(handle, "drag", function(x: number, y: number)
         with_active(win, function()
-            if not win._pressed_key then return end
-            win._dragging = true
-            win._caret_visible = true
-            win._caret_reset_ms = time.now()
-            local target = tree.find_by_key(win._tree, win._pressed_key)
-            if target and target.on_drag then
-                target.on_drag(x, y, target._box)
-                win:schedule_redraw()
+            if win._pressed_key then
+                win._dragging = true
+                window_mod.reset_caret(win)
+                local target = tree.find_by_key(win._tree, win._pressed_key)
+                if target and target.on_drag and target._box then
+                    (target.on_drag :: (number, number, tree.Box) -> ())(x, y, target._box)
+                    win:schedule_redraw()
+                end
             end
+            if win._user_drag then win._user_drag(x, y) end
         end)
     end)
 
@@ -578,31 +677,35 @@ attach_input_handlers = function(win: any)
                 if rip then rip.holding = false end
                 local target = tree.find_by_key(win._tree, pressed_key)
                 if target then
-                    if target.on_release then target.on_release(x, y, target._box, btn) end
+                    if target.on_release and target._box then target.on_release(x, y, target._box, btn) end
                     if target._box and tree.point_in_box(x, y, target._box) then
                         if btn == "left" and target.on_click then
-                            target.on_click(x, y, target._box)
+                            (target.on_click :: (number, number, tree.Box) -> ())(x, y, target._box)
                         elseif btn == "right" and target.on_right_click then
-                            target.on_right_click(x, y, target._box)
+                            (target.on_right_click :: (number, number, tree.Box) -> ())(x, y, target._box)
                         elseif btn == "middle" and target.on_middle_click then
-                            target.on_middle_click(x, y, target._box)
+                            (target.on_middle_click :: (number, number, tree.Box) -> ())(x, y, target._box)
                         end
                     end
                 end
             end
+            if win._user_release then win._user_release(x, y, btn) end
             win:schedule_redraw()
         end)
     end)
 
     native.window_on(handle, "scroll", function(dy: number, dx: number?)
         with_active(win, function()
+            local scroll_dx = dx or 0
             local px, py = native.pointer()
-            if px == nil or py == nil then return end
-            local hit = tree.hit_test(win._tree, px, py, function(n) return n.on_scroll ~= nil end)
-            if hit and hit.on_scroll then
-                hit.on_scroll(dy, dx or 0, hit)
-                win:schedule_redraw()
+            if px ~= nil and py ~= nil then
+                local hit = tree.hit_test(win._tree, px, py, function(n) return n.on_scroll ~= nil end)
+                if hit and hit.on_scroll then
+                    hit.on_scroll(dy, scroll_dx, hit)
+                    win:schedule_redraw()
+                end
             end
+            if win._user_scroll then win._user_scroll(dy, scroll_dx) end
         end)
     end)
 
@@ -615,15 +718,14 @@ attach_input_handlers = function(win: any)
                 local focused = tree.find_by_key(win._tree, win._focused_key)
                 if focused then
                     if focused.on_key then
-                        win._caret_visible = true
-                        win._caret_reset_ms = time.now()
-                        local consumed = focused.on_key(name, text, m)
+                        window_mod.reset_caret(win)
+                        local consumed = (focused.on_key :: (string, string, Modifiers) -> boolean?)(name, text, m)
                         if not is_tab or consumed == true then
                             win:schedule_redraw()
                             return
                         end
-                    elseif not is_tab and (name == "Return" or name == "space") and focused.on_click then
-                        focused.on_click(0, 0, focused._box)
+                    elseif not is_tab and (name == "Return" or name == "space") and focused.on_click and focused._box then
+                        (focused.on_click :: (number, number, tree.Box) -> ())(0, 0, focused._box)
                         win:schedule_redraw()
                         return
                     end
@@ -656,15 +758,15 @@ attach_input_handlers = function(win: any)
     end)
 end
 
-function window_mod.popup(parent: any, options: any?, render_fn: ((any) -> any)?): any
+function window_mod.popup(parent: WindowInstance, options: Options?, render_fn: ((WindowInstance) -> Node?)?): WindowInstance
     assert(type(parent) == "table" and parent._handle ~= nil, "expected a parent window")
-    local opts: { [string]: any } = {}
-    if type(options) == "table" then
-        for k, v in pairs(options) do opts[k] = v end
-    end
+    local opts: Options = if options then table.clone(options) else {}
     opts.popup = true
     opts.parent = parent._handle
-    return window_mod.create(opts, render_fn)
+    local child = window_mod.create(opts, render_fn)
+    child._parent = parent
+    parent._children[child] = true
+    return child
 end
 
 return window_mod

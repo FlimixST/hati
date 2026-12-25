@@ -1,9 +1,9 @@
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Weak, mpsc};
+use std::sync::{Arc, Weak};
 
 use mani::anim::{MorphState, Skeleton};
 use mani::core::asset::{AssetData, Bounds};
@@ -52,8 +52,8 @@ struct PendingJob {
 
 pub(super) struct AsyncLoader {
     requests: Option<Sender<LoadRequest>>,
-    tx: mpsc::Sender<LoadResult>,
-    rx: mpsc::Receiver<LoadResult>,
+    tx: Sender<LoadResult>,
+    rx: Receiver<LoadResult>,
     waker: Waker,
     pending: HashMap<u64, PendingJob>,
     next_job_id: u64,
@@ -61,7 +61,7 @@ pub(super) struct AsyncLoader {
 
 impl AsyncLoader {
     pub(super) fn new(waker: Waker) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = unbounded();
         Self {
             requests: None,
             tx,
@@ -119,9 +119,7 @@ impl AsyncLoader {
     }
 
     fn alloc_job_id(&mut self) -> u64 {
-        let id = self.next_job_id;
-        self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
-        id
+        next_u64_id(&mut self.next_job_id)
     }
 }
 
@@ -156,9 +154,8 @@ fn add_model(
 
     let opts = arg_table(&args, 2);
     let callback = if asynchronous {
-        match (args.get(2), args.get(3)) {
-            (Some(Value::Function(f)), _)
-            | (Some(Value::Table(_) | Value::Nil), Some(Value::Function(f))) => Some(f.clone()),
+        match args.get(3) {
+            Some(Value::Function(f)) => Some(f.clone()),
             _ => return vm::nil_err(lua, "expected callback function"),
         }
     } else {
@@ -341,34 +338,30 @@ fn finalize_loaded_model(
             morphs,
             physics,
         } => {
-            let mgr = mgr_rc.borrow();
-            let mut comp = mgr.compositor.borrow_mut();
-            let dev = comp.ensure_device().map_err(|e| e.to_string())?;
-            let mut gpu = mgr.gpu.borrow_mut();
-            let renderer = gpu.ensure_renderer(dev, msaa)?;
-
-            let base_materials = asset.materials.clone();
+            let (model_id, bounds) = mgr_rc.borrow().with_renderer(msaa, |dev, renderer| {
+                let model_id = renderer.upload_model(dev, &asset);
+                let bounds = renderer
+                    .models
+                    .get(model_id)
+                    .map(|m| m.bounds)
+                    .unwrap_or(Bounds {
+                        min: [-0.5, 0.0, -0.5],
+                        max: [0.5, 1.7, 0.5],
+                    });
+                renderer.update_bones(dev, model_id, &skeleton.skin_matrices);
+                (model_id, bounds)
+            })?;
             let node_materials: Vec<NodeMaterial> = asset
                 .materials
                 .iter()
                 .cloned()
                 .map(NodeMaterial::from_material)
                 .collect();
-            let model_id = renderer.upload_model(dev, &asset);
-            let bounds = renderer
-                .models
-                .get(model_id)
-                .map(|m| m.bounds)
-                .unwrap_or(Bounds {
-                    min: [-0.5, 0.0, -0.5],
-                    max: [0.5, 1.7, 0.5],
-                });
-            renderer.update_bones(dev, model_id, &skeleton.skin_matrices);
             (
                 model_id,
                 None,
                 bounds,
-                NodeAnim::mmd(*skeleton, *morphs, base_materials, physics.map(|p| *p)),
+                NodeAnim::mmd(*skeleton, *morphs, asset.materials, physics.map(|p| *p)),
                 node_materials,
             )
         }
@@ -419,8 +412,7 @@ fn finalize_loaded_model(
     };
 
     let mut mgr = mgr_rc.borrow_mut();
-    let node_id = mgr.next_node_id;
-    mgr.next_node_id = mgr.next_node_id.wrapping_add(1).max(1);
+    let node_id = next_u32_id(&mut mgr.next_node_id);
 
     let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
         if cached.is_none() {
@@ -435,15 +427,15 @@ fn finalize_loaded_model(
     }
     scene.nodes.insert(
         node_id,
-        SceneNode {
+        SceneNode::new(
             world_node,
             model_id,
             cached,
             bounds,
             euler_deg,
             anim,
-            materials,
-        },
+            Rc::new(materials),
+        ),
     );
     scene.bump();
     Ok(Some(node_id))
@@ -460,7 +452,7 @@ mod tests {
         rt.load_and_run_buffer(
             r#"
             local s = require("@hati/scene").new()
-            assert(s:add_async("cancelled.glb", function() load_state.called = true end))
+            assert(s:model_async("cancelled.glb", function() load_state.called = true end))
             assert(s:destroy())
         "#,
             "@cancel_load",

@@ -28,4 +28,4 @@ export type Fs = {
     cwd: () -> (string?, string?),
 }
 
-return (nil :: any) :: Fs
+return {} :: Fs

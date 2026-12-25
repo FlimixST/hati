@@ -1,33 +1,112 @@
 --!strict
 
-local _, req = ...
-local ui = req("@hati/ui")
-local text_input = req("@hati/ui/text_input")
-local tokens = req("@hati/m3e/tokens")
+local ui = require("@hati/ui")
+local text_input = require("@hati/ui/text_input")
+local tokens = require("@hati/m3e/tokens")
+local common = require("@hati/m3e/common")
+
+export type SearchItem = {
+    id: common.ItemId?,
+    key: string?,
+    title: string?,
+    subtitle: string?,
+    leading: ui.Node?,
+    trailing: ui.Node?,
+    icon: string?,
+    height: number?,
+    on_click: (() -> ())?,
+}
+
+export type SearchBarProps = {
+    key: string?,
+    theme: tokens.Theme?,
+    value: string?,
+    placeholder: string?,
+    width: (number | string)?,
+    expanded_width: number?,
+    expanded: boolean?,
+    height: number?,
+    flex: number?,
+    padding_x: number?,
+    gap: number?,
+    font: string?,
+    font_size: number?,
+    line_height: number?,
+    background: ui.Color?,
+    opacity: number?,
+    radius: number?,
+    elevation: number?,
+    border_width: number?,
+    border_color: ui.Color?,
+    input_background: ui.Color?,
+    input_height: number?,
+    input_radius: number?,
+    input_padding_x: number?,
+    input_border_width: number?,
+    input_border_color: ui.Color?,
+    input_focus_border_color: ui.Color?,
+    leading: ui.Node?,
+    leading_icon: string?,
+    icon_size: number?,
+    trailing: ui.Children?,
+    show_clear: boolean?,
+    disabled: boolean?,
+    auto_focus: boolean?,
+    on_back: (() -> ())?,
+    on_change: ((value: string) -> ())?,
+    on_submit: ((value: string) -> ())?,
+    on_escape: (() -> ())?,
+    on_key: ((name: string, text: string, mods: ui.Modifiers) -> boolean?)?,
+}
+
+export type SearchViewProps<T> = {
+    key: string?,
+    theme: tokens.Theme?,
+    style: ("contained" | "divided")?,
+    layout: ("docked" | "full_screen")?,
+    open: boolean?,
+    show_empty_results: boolean?,
+    value: string?,
+    placeholder: string?,
+    width: (number | string)?,
+    collapsed_width: number?,
+    expanded_width: number?,
+    height: (number | string)?,
+    max_height: number?,
+    item_height: number?,
+    item_gap: number?,
+    elevation: number?,
+    font: string?,
+    font_size: number?,
+    leading: ui.Node?,
+    leading_icon: string?,
+    trailing: ui.Children?,
+    chips: { ui.Node }?,
+    footer: ui.Node?,
+    empty: ui.Node?,
+    empty_text: string?,
+    show_clear: boolean?,
+    scrollbar: boolean?,
+    auto_focus: boolean?,
+    items: { T }?,
+    selected: number?,
+    on_selected_change: ((index: number) -> ())?,
+    on_change: ((value: string) -> ())?,
+    on_submit: ((value: string) -> ())?,
+    on_select: ((item: T, index: number) -> ())?,
+    on_back: (() -> ())?,
+    on_escape: (() -> ())?,
+    on_key: ((name: string, text: string, mods: ui.Modifiers) -> boolean?)?,
+    render_item: ((item: T, index: number, selected: boolean) -> ui.Node)?,
+}
 
 local search = {}
 
 local SEARCH_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="#ffffff" stroke-width="2"/><path d="M16.5 16.5L21 21" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/></svg>'
-local CLOSE_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 6L18 18M18 6L6 18" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/></svg>'
 local BACK_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 12H5M12 19L5 12L12 5" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 
-local function resolve_elevation(theme: any, level: number?): any?
-    if level == nil or level <= 0 then
-        return nil
-    end
-    local e = (theme.elevation :: any)["level" .. tostring(math.clamp(math.floor(level), 1, 5))]
-    if not e then
-        return nil
-    end
-    return {
-        blur = e.blur,
-        offset_y = e.offset_y,
-        color = { 0, 0, 0, e.alpha },
-    }
-end
-
-function search.search_bar(theme: any, props: any): any
-    local p = props or {}
+function search.search_bar(theme: tokens.Theme, props: SearchBarProps?): ui.Node
+    local p: SearchBarProps = props or {}
     local key = p.key or ui.next_key("m3_search")
     local value = tostring(p.value or "")
     local disabled = p.disabled == true
@@ -43,7 +122,7 @@ function search.search_bar(theme: any, props: any): any
         font_size = font_size,
         line_height = p.line_height or bspec.line_height,
         font = font,
-        text_color = theme.colors.on_surface,
+        color = theme.colors.on_surface,
         placeholder_color = theme.colors.on_surface_variant,
         caret_color = theme.colors.primary,
         selection_color = ui.with_alpha(theme.colors.primary, 0.28),
@@ -59,16 +138,16 @@ function search.search_bar(theme: any, props: any): any
     local focused = input.focused
     local hover_a = ui.spring(
         key .. ":ha",
-        if disabled then 0 elseif inter.pressed then theme.state.pressed elseif inter.hovered then theme.state.hover else 0,
+        common.state_alpha(theme, inter, disabled),
         theme.motion.fast_effects
     )
 
-    local bg = p.bg or theme.colors.surface_container_high
+    local bg: { number } = if p.background then ui.color(p.background) else theme.colors.surface_container_high
     if hover_a > 0.001 and (bg[4] or 255) > 0 then
         bg = ui.blend(bg, theme.colors.on_surface, hover_a)
     end
 
-    local bar_w: any = p.width
+    local bar_w: (number | string)? = p.width
     if type(p.width) == "number" and type(p.expanded_width) == "number" then
         local active = focused or #value > 0 or p.expanded == true
         bar_w = ui.spring(key .. ":w", if active then p.expanded_width else p.width, theme.motion.fast_spatial)
@@ -76,7 +155,7 @@ function search.search_bar(theme: any, props: any): any
         bar_w = "100%"
     end
 
-    local leading_node: any
+    local leading_node: ui.Node
     if p.leading ~= nil then
         leading_node = p.leading
     elseif p.on_back ~= nil then
@@ -90,16 +169,16 @@ function search.search_bar(theme: any, props: any): any
             cursor = "pointer",
             interactive = true,
             on_click = p.on_back,
-        }, ui.icon(BACK_SVG, { size = tokens.search_bar.icon_size, tint = theme.colors.on_surface }))
+        }, ui.icon(BACK_SVG, { size = tokens.search_bar.icon_size, color = theme.colors.on_surface }))
     else
         leading_node = ui.icon(p.leading_icon or SEARCH_SVG, {
             size = p.icon_size or tokens.search_bar.icon_size,
-            tint = if focused then theme.colors.primary else theme.colors.on_surface,
+            color = if focused then theme.colors.primary else theme.colors.on_surface,
         })
     end
 
-    local input_node: any = input.canvas
-    if p.input_bg ~= nil or (p.input_border_width ~= nil and p.input_border_width > 0) then
+    local input_node: ui.Node = input.canvas
+    if p.input_background ~= nil or (p.input_border_width ~= nil and p.input_border_width > 0) then
         local ih = p.input_height or math.max(32, h - 16)
         local iborder_c = if focused and p.input_focus_border_color ~= nil
             then p.input_focus_border_color
@@ -109,7 +188,7 @@ function search.search_bar(theme: any, props: any): any
             height = ih,
             padding_x = p.input_padding_x or 14,
             align = "center",
-            bg = p.input_bg or { 0, 0, 0, 0 },
+            background = p.input_background or { 0, 0, 0, 0 },
             radius = p.input_radius or (ih * 0.5),
             border_width = p.input_border_width or 0,
             border_color = iborder_c,
@@ -117,11 +196,12 @@ function search.search_bar(theme: any, props: any): any
         }, { input.canvas })
     end
 
-    local children: { any } = { leading_node, input_node }
+    local children: { ui.Node } = { leading_node, input_node }
 
     if #value > 0 and p.on_change and p.show_clear ~= false then
         local clr_key = key .. ":clr"
         local clr_inter = ui.interaction(clr_key)
+        local clr_sa = common.state_alpha(theme, clr_inter, false)
         children[#children + 1] = ui.box({
             key = clr_key,
             width = 32,
@@ -129,7 +209,7 @@ function search.search_bar(theme: any, props: any): any
             align = "center",
             justify = "center",
             radius = 16,
-            bg = if clr_inter.hovered then ui.with_alpha(theme.colors.on_surface, theme.state.hover) else nil,
+            background = if clr_sa > 0 then ui.with_alpha(theme.colors.on_surface, clr_sa) else nil,
             cursor = "pointer",
             interactive = true,
             on_click = function()
@@ -138,17 +218,11 @@ function search.search_bar(theme: any, props: any): any
                 input.state.scroll_x = 0
                 p.on_change("")
             end,
-        }, ui.icon(CLOSE_SVG, { size = 20, tint = theme.colors.on_surface_variant }))
+        }, ui.icon(common.CLOSE_SVG, { size = 20, color = theme.colors.on_surface_variant }))
     end
 
-    if p.trailing ~= nil then
-        if type(p.trailing) == "table" and p.trailing.kind ~= nil then
-            children[#children + 1] = p.trailing
-        elseif type(p.trailing) == "table" then
-            for _, node in ipairs(p.trailing) do
-                children[#children + 1] = node
-            end
-        end
+    for _, node in ipairs(common.normalize_children(p.trailing)) do
+        children[#children + 1] = node
     end
 
     local radius = if p.radius ~= nil then p.radius else math.min(h * 0.5, tokens.search_bar.radius)
@@ -163,14 +237,14 @@ function search.search_bar(theme: any, props: any): any
         padding_x = p.padding_x or tokens.search_bar.padding_x,
         gap = p.gap or tokens.search_bar.gap,
         align = "center",
-        bg = bg,
+        background = bg,
         radius = radius,
-        shadow = resolve_elevation(theme, elev),
+        shadow = tokens.shadow(theme, elev),
         border_width = if p.border_width ~= nil then p.border_width elseif focused then 1.5 else 0,
         border_color = p.border_color or theme.colors.secondary,
         cursor = if not disabled then "text" else "default",
         focusable = not disabled,
-        focus_ring = { color = theme.colors.secondary, width = 2, offset = 2 },
+        focus_ring = common.focus_ring(theme) :: any,
         interactive = not disabled,
         on_press = input.on_press,
         on_drag = input.on_drag,
@@ -178,61 +252,58 @@ function search.search_bar(theme: any, props: any): any
     }, children)
 end
 
-local function default_result_row(theme: any, item: any, idx: number, selected: boolean, key_prefix: string, on_select: (any, number) -> ()): any
+local function default_result_row(
+    theme: tokens.Theme,
+    item: SearchItem,
+    idx: number,
+    selected: boolean,
+    key_prefix: string,
+    on_activate: () -> ()
+): ui.Node
     local rkey = item.key or (key_prefix .. ":row:" .. tostring(idx))
     local inter = ui.interaction(rkey)
-    local bg: any = { 0, 0, 0, 0 }
-    if selected then
-        bg = theme.colors.secondary_container
-    elseif inter.hovered or inter.pressed then
-        bg = ui.with_alpha(theme.colors.on_surface, if inter.pressed then theme.state.pressed else theme.state.hover)
-    end
+    local sa = common.state_alpha(theme, inter, false)
+    local bg: ui.Color = if selected
+        then theme.colors.secondary_container
+        elseif sa > 0 then ui.with_alpha(theme.colors.on_surface, sa)
+        else { 0, 0, 0, 0 }
     local fg = if selected then theme.colors.on_secondary_container else theme.colors.on_surface
     local sub_c = if selected then theme.colors.on_secondary_container else theme.colors.on_surface_variant
 
     local tspec = theme.typography.body_large
     local sspec = theme.typography.body_medium
-    local title = item.title or item.headline or item.name or tostring(item)
-    local subtitle = item.subtitle or item.supporting or item.comment
+    local title = item.title or tostring(item)
 
-    local text_kids: { any } = {
+    local text_kids: { ui.Node } = {
         ui.text(title, {
-            size = tspec.size,
+            font_size = tspec.size,
             line_height = tspec.line_height,
             color = fg,
             font = if selected then (theme.font_emphasized or theme.font) else theme.font,
         }),
     }
-    if subtitle and #tostring(subtitle) > 0 then
-        text_kids[#text_kids + 1] = ui.text(subtitle, {
-            size = sspec.size,
+    if item.subtitle and #item.subtitle > 0 then
+        text_kids[#text_kids + 1] = ui.text(item.subtitle, {
+            font_size = sspec.size,
             line_height = sspec.line_height,
             color = sub_c,
             font = theme.font,
         })
     end
 
-    local row_kids: { any } = {}
+    local row_kids: { ui.Node } = {}
     if item.leading ~= nil then
         row_kids[#row_kids + 1] = item.leading
     elseif type(item.icon) == "string" and #item.icon > 0 then
         row_kids[#row_kids + 1] = ui.icon(item.icon, {
             size = 24,
             radius = 6,
-            tint = if item.icon:byte(1) == 60 then fg else "#ffffff",
+            color = if item.icon:byte(1) == 60 then fg else "#ffffff",
         })
     end
     row_kids[#row_kids + 1] = ui.column({ flex_grow = 1, gap = 2, clip = true }, text_kids)
     if item.trailing ~= nil then
         row_kids[#row_kids + 1] = item.trailing
-    elseif item.verb ~= nil and selected then
-        local lspec = theme.typography.label_medium
-        row_kids[#row_kids + 1] = ui.text(item.verb, {
-            size = lspec.size,
-            line_height = lspec.line_height,
-            color = fg,
-            font = theme.font_emphasized or theme.font,
-        })
     end
 
     return ui.row({
@@ -242,29 +313,22 @@ local function default_result_row(theme: any, item: any, idx: number, selected: 
         padding_x = 16,
         gap = 14,
         align = "center",
-        bg = bg,
+        background = bg,
         radius = if selected then theme.shape.large else theme.shape.medium,
         ripple_color = fg,
         cursor = "pointer",
         interactive = true,
-        on_click = function()
-            if item.on_click then
-                item.on_click(item, idx)
-            else
-                on_select(item, idx)
-            end
-        end,
+        on_click = on_activate,
     }, row_kids)
 end
 
--- Material 3 Expressive SearchView (Contained Docked, Divided Docked, or Full-Screen).
-function search.search_view(theme: any, props: any): any
-    local p = props or {}
+function search.search_view<T>(theme: tokens.Theme, props: SearchViewProps<T>?): ui.Node
+    local p: SearchViewProps<T> = props or {}
     local key = p.key or ui.next_key("m3_sv")
     local style_mode = p.style or "contained"
     local layout_mode = p.layout or "docked"
     local value = tostring(p.value or "")
-    local items = p.items or {}
+    local items: { T } = p.items or {}
     local count = #items
     local item_h = p.item_height or tokens.list_item.min_height
     local item_gap = p.item_gap or 2
@@ -290,11 +354,12 @@ function search.search_view(theme: any, props: any): any
         end
     end
 
-    local function activate_item(item: any, idx: number)
-        if p.on_select then
+    local function activate_item(item: T, idx: number)
+        local row: any = item
+        if type(row) == "table" and type(row.on_click) == "function" then
+            (row.on_click :: () -> ())()
+        elseif p.on_select then
             p.on_select(item, idx)
-        elseif item and item.on_click then
-            item.on_click(item, idx)
         end
     end
 
@@ -303,7 +368,7 @@ function search.search_view(theme: any, props: any): any
         then tokens.search_view.full_screen_header_height
         else tokens.search_view.docked_header_height
 
-    local view_w: any = p.width or "100%"
+    local view_w: number | string = p.width or "100%"
     if type(p.collapsed_width) == "number" and type(p.expanded_width) == "number" then
         view_w = ui.spring(key .. ":w", if is_open then p.expanded_width else p.collapsed_width, theme.motion.fast_spatial)
     end
@@ -322,7 +387,7 @@ function search.search_view(theme: any, props: any): any
         on_back = p.on_back,
         auto_focus = p.auto_focus,
         show_clear = p.show_clear,
-        bg = if style_mode == "contained" then theme.colors.surface_container_high else { 0, 0, 0, 0 },
+        background = if style_mode == "contained" then theme.colors.surface_container_high else { 0, 0, 0, 0 },
         radius = if style_mode == "contained" then bar_h * 0.5 else 0,
         border_width = if style_mode == "contained" then nil else 0,
         on_change = p.on_change,
@@ -334,7 +399,7 @@ function search.search_view(theme: any, props: any): any
                 p.on_submit(q)
             end
         end,
-        on_key = function(name: string, text: string, mods: any)
+        on_key = function(name: string, text: string, mods: ui.Modifiers)
             if p.on_key then
                 local handled = p.on_key(name, text, mods)
                 if handled == true then
@@ -364,8 +429,10 @@ function search.search_view(theme: any, props: any): any
     local target_results_h = if is_open then est_list_h else 0
     local anim_list_h = ui.spring(key .. ":lh", target_results_h, theme.motion.fast_spatial)
 
-    local render_item = p.render_item or function(item: any, idx: number)
-        return default_result_row(theme, item, idx, idx == sel_idx, key, activate_item)
+    local render_item: (T, number, boolean) -> ui.Node = p.render_item or function(item: T, idx: number, selected: boolean)
+        return default_result_row(theme, item :: any, idx, selected, key, function()
+            activate_item(item, idx)
+        end)
     end
 
     local empty_node = p.empty or ui.box({
@@ -374,13 +441,13 @@ function search.search_view(theme: any, props: any): any
         align = "center",
         justify = "center",
     }, ui.text(p.empty_text or "No results", {
-        size = theme.typography.body_medium.size,
+        font_size = theme.typography.body_medium.size,
         line_height = theme.typography.body_medium.line_height,
         color = theme.colors.on_surface_variant,
         font = theme.font,
     }))
 
-    local container_children: { any } = { bar_node }
+    local container_children: { ui.Node } = { bar_node }
 
     if is_open and p.chips ~= nil then
         container_children[#container_children + 1] = ui.row({
@@ -407,7 +474,7 @@ function search.search_view(theme: any, props: any): any
             empty_height = 64,
             scrollbar = p.scrollbar,
             scrollbar_color = ui.with_alpha(theme.colors.on_surface_variant, 0.35),
-            render_item = function(item: any, idx: number)
+            render_item = function(item: T, idx: number)
                 return render_item(item, idx, idx == sel_idx)
             end,
         })
@@ -416,7 +483,7 @@ function search.search_view(theme: any, props: any): any
             container_children[#container_children + 1] = ui.box({
                 width = "100%",
                 margin_top = tokens.search_view.contained_gap,
-                bg = theme.colors.surface_container_high,
+                background = theme.colors.surface_container_high,
                 radius = tokens.search_view.contained_results_radius,
                 clip = true,
             }, vlist)
@@ -424,7 +491,7 @@ function search.search_view(theme: any, props: any): any
             container_children[#container_children + 1] = ui.box({
                 width = "100%",
                 height = tokens.search_view.divider_height,
-                bg = theme.colors.outline_variant,
+                background = theme.colors.outline_variant,
             })
             container_children[#container_children + 1] = vlist
         end
@@ -453,9 +520,9 @@ function search.search_view(theme: any, props: any): any
         width = view_w,
         height = if layout_mode == "full_screen" then "100%" else p.height,
         padding = outer_pad,
-        bg = outer_bg,
+        background = outer_bg,
         radius = outer_radius,
-        shadow = resolve_elevation(theme, elev),
+        shadow = tokens.shadow(theme, elev),
         clip = true,
     }, container_children)
 end

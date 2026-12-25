@@ -6,6 +6,7 @@ use taffy::prelude::*;
 use taffy::{Overflow, Point};
 
 use crate::gpu::UiAssets;
+use crate::gpu::assets::fnv1a_64;
 use crate::runtime::vm;
 
 const TREE_DEPTH_MAX: u32 = 64;
@@ -149,23 +150,31 @@ impl LayoutEngine {
             return;
         }
 
-        let text = opt_string(node_tbl, "text").unwrap_or_default();
+        let text_val = opt_lua_string(node_tbl, "text");
+        let text_bytes = text_val.as_ref().map(|s| s.as_bytes());
+        let text = text_bytes
+            .as_ref()
+            .and_then(|b| std::str::from_utf8(b.as_ref()).ok())
+            .unwrap_or("");
         let size = opt_f32(node_tbl, "font_size").unwrap_or(14.0);
         let line_height = opt_f32(node_tbl, "line_height").unwrap_or(0.0);
-        let font_opt = opt_string(node_tbl, "font");
+        let font_val = opt_lua_string(node_tbl, "font");
+        let font_bytes = font_val.as_ref().map(|s| s.as_bytes());
+        let font_opt = font_bytes
+            .as_ref()
+            .and_then(|b| std::str::from_utf8(b.as_ref()).ok());
 
-        let mut measured_w = (text.len() as f32) * size * 0.55;
+        let mut measured_w = (text.chars().count() as f32) * size * 0.55;
         let mut measured_h = size * 1.25;
 
-        let _ = assets.ensure_fonts();
-        if let Some(font_id) = assets.resolve_font(font_opt.as_deref()) {
+        if let Some(font_id) = assets.resolve_font(font_opt) {
             let px_size = size.round().clamp(4.0, 512.0) as u16;
-            let key = (font_id, px_size, fnv1a_text(text.as_bytes()));
+            let key = (font_id, px_size, fnv1a_64(0, text.as_bytes()));
             if let Some(&(cw, ch)) = self.text_cache.get(&key) {
                 measured_w = cw;
                 measured_h = ch;
             } else if let Some(fonts) = assets.fonts.as_mut() {
-                let bounds = fonts.measure_text(font_id, px_size, &text);
+                let bounds = fonts.measure_text(font_id, px_size, text);
                 measured_w = bounds.width;
                 measured_h = bounds.height;
                 if self.text_cache.len() >= TEXT_CACHE_MAX {
@@ -246,60 +255,45 @@ fn read_style(tbl: &Table) -> Style {
         ..Style::DEFAULT
     };
 
-    if let Some(dir) = opt_string(tbl, "direction").or_else(|| opt_string(tbl, "flex_direction"))
-        && let Some(v) = parse_flex_direction(&dir)
-    {
+    if let Some(v) = opt_str_map(tbl, "direction", parse_flex_direction) {
         style.flex_direction = v;
     }
-    if let Some(j) = opt_string(tbl, "justify").or_else(|| opt_string(tbl, "justify_content"))
-        && let Some(v) = parse_justify(&j)
-    {
+    if let Some(v) = opt_str_map(tbl, "justify", parse_justify) {
         style.justify_content = Some(v);
     }
-    if let Some(a) = opt_string(tbl, "align").or_else(|| opt_string(tbl, "align_items"))
-        && let Some(v) = parse_align_items(&a)
-    {
+    if let Some(v) = opt_str_map(tbl, "align", parse_align_items) {
         style.align_items = v;
     }
-    if let Some(a) = opt_string(tbl, "align_self")
-        && let Some(v) = parse_align_items(&a)
-    {
+    if let Some(v) = opt_str_map(tbl, "align_self", parse_align_items) {
         style.align_self = v;
     }
-    if let Some(a) = opt_string(tbl, "align_content")
-        && let Some(v) = parse_align_content(&a)
-    {
+    if let Some(v) = opt_str_map(tbl, "align_content", parse_align_content) {
         style.align_content = v;
     }
-    if let Some(w) = opt_string(tbl, "wrap").or_else(|| opt_string(tbl, "flex_wrap"))
-        && let Some(v) = parse_wrap(&w)
-    {
+    if let Some(v) = opt_str_map(tbl, "wrap", parse_wrap) {
         style.flex_wrap = v;
     }
-    if let Some(p) = opt_string(tbl, "position") {
-        match p.as_str() {
-            "absolute" => style.position = Position::Absolute,
-            "relative" => style.position = Position::Relative,
-            _ => {}
-        }
+    if let Some(v) = opt_str_map(tbl, "position", |p| match p {
+        "absolute" => Some(Position::Absolute),
+        "relative" => Some(Position::Relative),
+        _ => None,
+    }) {
+        style.position = v;
     }
-    if let Some(d) = opt_string(tbl, "display") {
-        match d.as_str() {
-            "none" => style.display = Display::None,
-            "flex" => style.display = Display::Flex,
-            _ => {}
-        }
+    if let Some(v) = opt_str_map(tbl, "display", |d| match d {
+        "none" => Some(Display::None),
+        "flex" => Some(Display::Flex),
+        _ => None,
+    }) {
+        style.display = v;
     }
-    if let Some(ov) = opt_string(tbl, "overflow") {
-        let mode = match ov.as_str() {
-            "hidden" => Some(Overflow::Hidden),
-            "scroll" => Some(Overflow::Scroll),
-            "visible" => Some(Overflow::Visible),
-            _ => None,
-        };
-        if let Some(m) = mode {
-            style.overflow = Point { x: m, y: m };
-        }
+    if let Some(m) = opt_str_map(tbl, "overflow", |ov| match ov {
+        "hidden" => Some(Overflow::Hidden),
+        "scroll" => Some(Overflow::Scroll),
+        "visible" => Some(Overflow::Visible),
+        _ => None,
+    }) {
+        style.overflow = Point { x: m, y: m };
     }
 
     if let Some(v) = opt_f32(tbl, "flex") {
@@ -487,25 +481,33 @@ fn has_field(tbl: &Table, key: &str) -> bool {
 
 fn opt_f32(tbl: &Table, key: &str) -> Option<f32> {
     match tbl.raw_get::<Value>(key) {
-        Ok(Value::Number(n)) => Some(n as f32),
+        Ok(Value::Number(n)) if n.is_finite() => Some(n as f32),
         Ok(Value::Integer(i)) => Some(i as f32),
         _ => None,
     }
 }
 
-fn opt_string(tbl: &Table, key: &str) -> Option<String> {
+fn opt_lua_string(tbl: &Table, key: &str) -> Option<mlua::String> {
     match tbl.raw_get::<Value>(key) {
-        Ok(Value::String(s)) => s.to_str().ok().map(|s| s.to_string()),
+        Ok(Value::String(s)) => Some(s),
         _ => None,
     }
 }
 
+fn opt_str_map<T>(tbl: &Table, key: &str, f: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    let s = opt_lua_string(tbl, key)?;
+    let bytes = s.as_bytes();
+    let text = std::str::from_utf8(bytes.as_ref()).ok()?;
+    f(text)
+}
+
 fn read_dim(tbl: &Table, key: &str) -> DimValue {
     match tbl.raw_get::<Value>(key) {
-        Ok(Value::Number(n)) => DimValue::Point(n as f32),
+        Ok(Value::Number(n)) if n.is_finite() => DimValue::Point(n as f32),
         Ok(Value::Integer(i)) => DimValue::Point(i as f32),
         Ok(Value::String(s)) => {
-            let Ok(text) = s.to_str() else {
+            let bytes = s.as_bytes();
+            let Ok(text) = std::str::from_utf8(bytes.as_ref()) else {
                 return DimValue::None;
             };
             if text == "auto" {
@@ -513,6 +515,7 @@ fn read_dim(tbl: &Table, key: &str) -> DimValue {
             }
             if let Some(num) = text.strip_suffix('%')
                 && let Ok(parsed) = num.parse::<f32>()
+                && parsed.is_finite()
             {
                 return DimValue::Percent(parsed);
             }
@@ -534,9 +537,9 @@ fn parse_flex_direction(name: &str) -> Option<FlexDirection> {
 
 fn parse_justify(name: &str) -> Option<JustifyContent> {
     match name {
-        "start" | "flex_start" => Some(JustifyContent::FlexStart),
+        "start" => Some(JustifyContent::FlexStart),
         "center" => Some(JustifyContent::Center),
-        "end" | "flex_end" => Some(JustifyContent::FlexEnd),
+        "end" => Some(JustifyContent::FlexEnd),
         "space_between" => Some(JustifyContent::SpaceBetween),
         "space_around" => Some(JustifyContent::SpaceAround),
         "space_evenly" => Some(JustifyContent::SpaceEvenly),
@@ -547,9 +550,9 @@ fn parse_justify(name: &str) -> Option<JustifyContent> {
 fn parse_align_items(name: &str) -> Option<Option<AlignItems>> {
     match name {
         "auto" => Some(None),
-        "start" | "flex_start" => Some(Some(AlignItems::FlexStart)),
+        "start" => Some(Some(AlignItems::FlexStart)),
         "center" => Some(Some(AlignItems::Center)),
-        "end" | "flex_end" => Some(Some(AlignItems::FlexEnd)),
+        "end" => Some(Some(AlignItems::FlexEnd)),
         "stretch" => Some(Some(AlignItems::Stretch)),
         "baseline" => Some(Some(AlignItems::Baseline)),
         _ => None,
@@ -559,9 +562,9 @@ fn parse_align_items(name: &str) -> Option<Option<AlignItems>> {
 fn parse_align_content(name: &str) -> Option<Option<AlignContent>> {
     match name {
         "auto" => Some(None),
-        "start" | "flex_start" => Some(Some(AlignContent::FlexStart)),
+        "start" => Some(Some(AlignContent::FlexStart)),
         "center" => Some(Some(AlignContent::Center)),
-        "end" | "flex_end" => Some(Some(AlignContent::FlexEnd)),
+        "end" => Some(Some(AlignContent::FlexEnd)),
         "stretch" => Some(Some(AlignContent::Stretch)),
         "space_between" => Some(Some(AlignContent::SpaceBetween)),
         "space_around" => Some(Some(AlignContent::SpaceAround)),
@@ -577,15 +580,6 @@ fn parse_wrap(name: &str) -> Option<FlexWrap> {
         "wrap_reverse" => Some(FlexWrap::WrapReverse),
         _ => None,
     }
-}
-
-fn fnv1a_text(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 #[cfg(test)]

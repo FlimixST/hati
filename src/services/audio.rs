@@ -2,11 +2,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::rc::Rc;
-use std::sync::Once;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use mlua::{
     Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value as LuaValue,
 };
@@ -27,14 +26,13 @@ use spa::pod::{Object, Pod, Property, PropertyFlags, Value as SpaValue, ValueArr
 use spa::sys;
 use spa::utils::dict::DictRef;
 
-use crate::runtime::{Waker, vm};
-use crate::services::audio_monitor::{AudioMonitor, MonitorConfig, MonitorSource};
+use crate::runtime::{Waker, args, vm};
+use crate::services::audio_monitor::{AudioMonitor, MonitorConfig, MonitorSource, init_pipewire};
+use crate::services::{lua_to_f64, lua_to_i64, next_id_u64, remove_rc_key};
 
 pub const VOLUME_MAX: u16 = 500;
 const CHANNELS_MAX: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
-
-static PW_INIT: Once = Once::new();
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -118,7 +116,7 @@ enum PwEvent {
 
 struct WatcherEntry {
     id: u64,
-    key: RegistryKey,
+    key: Rc<RegistryKey>,
 }
 
 struct AudioInner {
@@ -145,7 +143,6 @@ impl AudioInner {
         if self.connected || self.thread.is_some() {
             return;
         }
-        self.requested = true;
 
         let (cmd_tx, cmd_rx) = pw_channel::channel::<PwCmd>();
         let (evt_tx, evt_rx) = unbounded::<PwEvent>();
@@ -160,12 +157,14 @@ impl AudioInner {
             Ok(h) => h,
             Err(err) => {
                 log::info!("audio: {err}");
+                self.requested = false;
                 return;
             }
         };
 
         match ready_rx.recv_timeout(CONNECT_TIMEOUT) {
             Ok(Ok(())) => {
+                self.requested = true;
                 self.connected = true;
                 self.cmd_tx = Some(cmd_tx);
                 self.evt_rx = Some(evt_rx);
@@ -175,12 +174,18 @@ impl AudioInner {
                 self.last_mixer_version = self.mixer_version;
             }
             Ok(Err(err)) => {
+                self.requested = false;
                 log::info!("audio: {err}");
                 let _ = handle.join();
             }
-            Err(_) => {
+            Err(RecvTimeoutError::Timeout) => {
+                self.requested = false;
                 log::info!("audio: PipeWire connect timeout");
                 let _ = cmd_tx.send(PwCmd::Shutdown);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.requested = false;
+                log::info!("audio: PipeWire exited during startup");
                 let _ = handle.join();
             }
         }
@@ -309,14 +314,13 @@ impl AudioInner {
     }
 
     fn selected_sink(&self) -> Option<&AudioNode> {
-        if !self.default_sink.is_empty() {
-            if let Some(node) = self
+        if !self.default_sink.is_empty()
+            && let Some(node) = self
                 .nodes
                 .iter()
                 .find(|n| n.kind == NodeKind::Sink && n.name == self.default_sink)
-            {
-                return Some(node);
-            }
+        {
+            return Some(node);
         }
         self.nodes.iter().find(|n| n.kind == NodeKind::Sink)
     }
@@ -421,9 +425,22 @@ impl AudioInner {
         self.waker.wake();
         true
     }
+    fn shutdown(&mut self) {
+        self.monitor.stop();
+        self.watchers.clear();
+        self.mixer_watchers.clear();
+        self.disconnect();
+    }
+}
+
+impl Drop for AudioInner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// PipeWire audio mixer and volume service running on a dedicated PipeWire loop thread.
+#[derive(Clone)]
 pub struct AudioService {
     inner: Rc<RefCell<AudioInner>>,
 }
@@ -452,8 +469,8 @@ impl AudioService {
         }
     }
 
-    pub fn create_module(this: Rc<RefCell<Self>>, lua: &Lua) -> LuaResult<Table> {
-        let inner = Rc::clone(&this.borrow().inner);
+    pub fn create_module(&self, lua: &Lua) -> LuaResult<Table> {
+        let inner = Rc::clone(&self.inner);
         let tbl = lua.create_table()?;
 
         {
@@ -499,9 +516,7 @@ impl AudioService {
                         let mut st = inner_c.borrow_mut();
                         st.ensure_connected();
                         st.drain_events();
-                        Ok(MultiValue::from_vec(vec![LuaValue::Boolean(
-                            st.adjust_volume(delta, limit),
-                        )]))
+                        args::ok_bool(st.adjust_volume(delta, limit))
                     },
                 )?,
             )?;
@@ -516,21 +531,20 @@ impl AudioService {
                         let Some(cb) = cb else {
                             return vm::nil_err(lua, "expected callback");
                         };
-                        let key = lua.create_registry_value(cb.clone())?;
+                        let key = Rc::new(lua.create_registry_value(cb.clone())?);
                         let (watcher_id, snap) = {
                             let mut st = inner_c.borrow_mut();
                             st.ensure_connected();
                             st.drain_events();
-                            let id = st.next_watcher_id;
-                            st.next_watcher_id = st.next_watcher_id.wrapping_add(1).max(1);
+                            let id = next_id_u64(&mut st.next_watcher_id);
                             st.watchers.push(WatcherEntry { id, key });
                             (id, st.snapshot())
                         };
 
-                        if let Ok(tbl) = snapshot_to_lua(lua, snap) {
-                            if let Err(err) = cb.call::<()>(tbl) {
-                                log::error!("audio.watch: {err}");
-                            }
+                        if let Ok(tbl) = snapshot_to_lua(lua, snap)
+                            && let Err(err) = cb.call::<()>(tbl)
+                        {
+                            log::error!("audio.watch: {err}");
                         }
 
                         let inner_unsub = Rc::clone(&inner_c);
@@ -538,7 +552,7 @@ impl AudioService {
                             let mut st = inner_unsub.borrow_mut();
                             if let Some(pos) = st.watchers.iter().position(|w| w.id == watcher_id) {
                                 let entry = st.watchers.remove(pos);
-                                let _ = lua.remove_registry_value(entry.key);
+                                remove_rc_key(lua, entry.key);
                             }
                             Ok(())
                         })?;
@@ -578,13 +592,12 @@ impl AudioService {
                         let Some(cb) = cb else {
                             return vm::nil_err(lua, "expected callback");
                         };
-                        let key = lua.create_registry_value(cb.clone())?;
+                        let key = Rc::new(lua.create_registry_value(cb.clone())?);
                         let (watcher_id, loaded, ds, dsrc, nodes) = {
                             let mut st = inner_c.borrow_mut();
                             st.ensure_connected();
                             st.drain_events();
-                            let id = st.next_watcher_id;
-                            st.next_watcher_id = st.next_watcher_id.wrapping_add(1).max(1);
+                            let id = next_id_u64(&mut st.next_watcher_id);
                             st.mixer_watchers.push(WatcherEntry { id, key });
                             (
                                 id,
@@ -595,10 +608,10 @@ impl AudioService {
                             )
                         };
 
-                        if let Ok(tbl) = mixer_state_to_lua(lua, loaded, &ds, &dsrc, &nodes) {
-                            if let Err(err) = cb.call::<()>(tbl) {
-                                log::error!("audio.watch_mixer: {err}");
-                            }
+                        if let Ok(tbl) = mixer_state_to_lua(lua, loaded, &ds, &dsrc, &nodes)
+                            && let Err(err) = cb.call::<()>(tbl)
+                        {
+                            log::error!("audio.watch_mixer: {err}");
                         }
 
                         let inner_unsub = Rc::clone(&inner_c);
@@ -608,7 +621,7 @@ impl AudioService {
                                 st.mixer_watchers.iter().position(|w| w.id == watcher_id)
                             {
                                 let entry = st.mixer_watchers.remove(pos);
-                                let _ = lua.remove_registry_value(entry.key);
+                                remove_rc_key(lua, entry.key);
                             }
                             Ok(())
                         })?;
@@ -633,9 +646,7 @@ impl AudioService {
                         let mut st = inner_c.borrow_mut();
                         st.ensure_connected();
                         st.drain_events();
-                        Ok(MultiValue::from_vec(vec![LuaValue::Boolean(
-                            st.set_node_volume(id as u32, pct as u16),
-                        )]))
+                        args::ok_bool(st.set_node_volume(id as u32, pct as u16))
                     },
                 )?,
             )?;
@@ -658,9 +669,7 @@ impl AudioService {
                         let mut st = inner_c.borrow_mut();
                         st.ensure_connected();
                         st.drain_events();
-                        Ok(MultiValue::from_vec(vec![LuaValue::Boolean(
-                            st.set_node_mute(id as u32, muted),
-                        )]))
+                        args::ok_bool(st.set_node_mute(id as u32, muted))
                     },
                 )?,
             )?;
@@ -683,9 +692,7 @@ impl AudioService {
                         let mut st = inner_c.borrow_mut();
                         st.ensure_connected();
                         st.drain_events();
-                        Ok(MultiValue::from_vec(vec![LuaValue::Boolean(
-                            st.set_default(is_sink, &name),
-                        )]))
+                        args::ok_bool(st.set_default(is_sink, &name))
                     },
                 )?,
             )?;
@@ -697,45 +704,67 @@ impl AudioService {
                 "monitor_start",
                 lua.create_function(move |lua, opts: Option<Table>| -> LuaResult<MultiValue> {
                     let mut cfg = MonitorConfig::default();
+                    let mut st = inner_c.borrow_mut();
                     if let Some(t) = opts {
-                        if let Ok(LuaValue::Integer(n)) = t.raw_get::<LuaValue>("bands") {
-                            cfg.bands = n.max(1) as usize;
-                        } else if let Ok(LuaValue::Number(n)) = t.raw_get::<LuaValue>("bands")
+                        if let Ok(val) = t.raw_get::<LuaValue>("bands")
+                            && let Some(n) = lua_to_f64(&val)
                             && n.is_finite()
                             && n >= 1.0
                         {
                             cfg.bands = n as usize;
                         }
-                        if let Ok(LuaValue::Number(s)) = t.raw_get::<LuaValue>("smoothing")
+                        if let Ok(val) = t.raw_get::<LuaValue>("smoothing")
+                            && let Some(s) = lua_to_f64(&val)
                             && s.is_finite()
                         {
                             cfg.smoothing = s as f32;
-                        } else if let Ok(LuaValue::Integer(s)) = t.raw_get::<LuaValue>("smoothing")
+                        }
+                        if let Ok(val) = t.raw_get::<LuaValue>("waveform")
+                            && let Some(w) = lua_to_f64(&val)
+                            && w.is_finite()
+                            && w >= 1.0
                         {
-                            cfg.smoothing = s as f32;
+                            cfg.waveform_len = w as usize;
                         }
-                        if let Ok(LuaValue::Integer(w)) = t.raw_get::<LuaValue>("waveform") {
-                            cfg.waveform_len = w.max(16) as usize;
-                        }
-                        match t.raw_get::<LuaValue>("source") {
-                            Ok(LuaValue::String(s)) => {
-                                if let Ok(s) = s.to_str() {
-                                    cfg.source = match &*s {
-                                        "default" | "sink" => MonitorSource::DefaultSink,
-                                        "mic" | "source" => MonitorSource::DefaultMic,
-                                        other => MonitorSource::Target(other.to_string()),
-                                    };
+                        if let Ok(src) = t.raw_get::<LuaValue>("source") {
+                            match src {
+                                LuaValue::String(s) => {
+                                    if let Ok(s) = s.to_str() {
+                                        cfg.source = match &*s {
+                                            "default" => MonitorSource::DefaultSink,
+                                            "mic" => MonitorSource::DefaultMic,
+                                            other => {
+                                                let is_source = st.nodes.iter().any(|n| {
+                                                    n.kind == NodeKind::Source && n.name == other
+                                                });
+                                                MonitorSource::Target {
+                                                    object: other.to_string(),
+                                                    capture_sink: !is_source,
+                                                }
+                                            }
+                                        };
+                                    }
+                                }
+                                other => {
+                                    if let Some(id) = lua_to_i64(&other)
+                                        && id > 0
+                                        && id <= u32::MAX as i64
+                                    {
+                                        let node_id = id as u32;
+                                        let is_source = st.nodes.iter().any(|n| {
+                                            n.kind == NodeKind::Source && n.id == node_id
+                                        });
+                                        cfg.source = MonitorSource::Target {
+                                            object: node_id.to_string(),
+                                            capture_sink: !is_source,
+                                        };
+                                    }
                                 }
                             }
-                            Ok(LuaValue::Integer(id)) if id > 0 => {
-                                cfg.source = MonitorSource::Target(id.to_string());
-                            }
-                            _ => {}
                         }
                     }
-                    let res = inner_c.borrow_mut().monitor.start(cfg);
-                    match res {
-                        Ok(()) => Ok(MultiValue::from_vec(vec![LuaValue::Boolean(true)])),
+                    match st.monitor.start(cfg) {
+                        Ok(()) => args::ok_bool(true),
                         Err(err) => vm::nil_err(lua, err),
                     }
                 })?,
@@ -785,7 +814,7 @@ impl AudioService {
         Ok(tbl)
     }
 
-    pub fn pump(&mut self, lua: &Lua) {
+    pub fn pump(&self, lua: &Lua) {
         let (snap_notify, mixer_notify) = {
             let mut st = self.inner.borrow_mut();
             if !st.requested {
@@ -826,55 +855,43 @@ impl AudioService {
 
         if let Some((snap, ids)) = snap_notify {
             for id in ids {
-                let func = {
+                let key = {
                     let st = self.inner.borrow();
                     st.watchers
                         .iter()
                         .find(|w| w.id == id)
-                        .and_then(|w| lua.registry_value::<Function>(&w.key).ok())
+                        .map(|w| Rc::clone(&w.key))
                 };
-                if let Some(func) = func {
+                if let Some(key) = key {
                     if let Ok(tbl) = snapshot_to_lua(lua, snap) {
-                        if let Err(err) = func.call::<()>(tbl) {
-                            log::error!("audio.watch: {err}");
-                        }
+                        vm::call_registry(lua, &key, tbl, "audio.watch");
                     }
+                    remove_rc_key(lua, key);
                 }
             }
         }
 
         if let Some((loaded, ds, dsrc, nodes, ids)) = mixer_notify {
             for id in ids {
-                let func = {
+                let key = {
                     let st = self.inner.borrow();
                     st.mixer_watchers
                         .iter()
                         .find(|w| w.id == id)
-                        .and_then(|w| lua.registry_value::<Function>(&w.key).ok())
+                        .map(|w| Rc::clone(&w.key))
                 };
-                if let Some(func) = func {
+                if let Some(key) = key {
                     if let Ok(tbl) = mixer_state_to_lua(lua, loaded, &ds, &dsrc, &nodes) {
-                        if let Err(err) = func.call::<()>(tbl) {
-                            log::error!("audio.watch_mixer: {err}");
-                        }
+                        vm::call_registry(lua, &key, tbl, "audio.watch_mixer");
                     }
+                    remove_rc_key(lua, key);
                 }
             }
         }
     }
 
-    pub fn shutdown(&mut self) {
-        let mut st = self.inner.borrow_mut();
-        st.monitor.stop();
-        st.watchers.clear();
-        st.mixer_watchers.clear();
-        st.disconnect();
-    }
-}
-
-impl Drop for AudioService {
-    fn drop(&mut self) {
-        self.shutdown();
+    pub fn shutdown(&self) {
+        self.inner.borrow_mut().shutdown();
     }
 }
 
@@ -907,7 +924,7 @@ fn mixer_state_to_lua(
         entry.set("nick", node.nick.as_str())?;
         entry.set("description", node.description.as_str())?;
         entry.set("app_name", node.app_name.as_str())?;
-        entry.set("app_icon", node.app_icon.as_str())?;
+        entry.set("icon", node.app_icon.as_str())?;
         entry.set("media_name", node.media_name.as_str())?;
         entry.set("form_factor", node.form_factor.as_str())?;
         entry.set("bus", node.bus.as_str())?;
@@ -978,9 +995,7 @@ fn run_pw_thread(
     waker: Waker,
     ready_tx: Sender<Result<(), String>>,
 ) {
-    PW_INIT.call_once(|| {
-        pw::init();
-    });
+    init_pipewire();
 
     let mainloop = match MainLoopRc::new(None) {
         Ok(m) => m,
@@ -1077,49 +1092,48 @@ fn run_pw_thread(
                                             state_changed = true;
                                         }
                                     }
-                                    if info.change_mask().contains(NodeChangeMask::PROPS)
-                                        || state_changed
+                                    if (info.change_mask().contains(NodeChangeMask::PROPS)
+                                        || state_changed)
+                                        && let Some(p) = info.props()
                                     {
-                                        if let Some(p) = info.props() {
-                                            let d = dict_u32(p, *pw::keys::DEVICE_ID, 0);
-                                            if d != 0 {
-                                                entry.device_id = d;
-                                            }
-                                            let cpd = dict_i32(p, "card.profile.device", -1);
-                                            if cpd >= 0 {
-                                                entry.card_profile_device = cpd;
-                                            }
-                                            let update =
-                                                build_node_info(node_id, entry.kind, entry.corked, p);
-                                            let _ = evt_tx.send(PwEvent::NodeInfo(update));
-                                            waker.wake();
+                                        let d = dict_u32(p, *pw::keys::DEVICE_ID, 0);
+                                        if d != 0 {
+                                            entry.device_id = d;
+                                        }
+                                        let cpd = dict_i32(p, "card.profile.device", -1);
+                                        if cpd >= 0 {
+                                            entry.card_profile_device = cpd;
+                                        }
+                                        let update =
+                                            build_node_info(node_id, entry.kind, entry.corked, p);
+                                        let _ = evt_tx.send(PwEvent::NodeInfo(update));
+                                        waker.wake();
 
-                                            let dev_id = entry.device_id;
-                                            let card_dev = entry.card_profile_device;
-                                            if dev_id != 0 && card_dev >= 0 {
-                                                let route_props = st
-                                                    .devices
-                                                    .get(&dev_id)
-                                                    .and_then(|dev| dev.routes.get(&card_dev))
-                                                    .map(|r| {
-                                                        (r.has_mute, r.muted, r.has_vol, r.max_vol)
+                                        let dev_id = entry.device_id;
+                                        let card_dev = entry.card_profile_device;
+                                        if dev_id != 0 && card_dev >= 0 {
+                                            let route_props = st
+                                                .devices
+                                                .get(&dev_id)
+                                                .and_then(|dev| dev.routes.get(&card_dev))
+                                                .map(|r| {
+                                                    (r.has_mute, r.muted, r.has_vol, r.max_vol)
+                                                });
+                                            if let Some((has_mute, muted, has_vol, max_vol)) =
+                                                route_props
+                                            {
+                                                if let Some(n) = st.nodes.get_mut(&node_id) {
+                                                    n.has_route = true;
+                                                }
+                                                if has_mute || has_vol {
+                                                    let _ = evt_tx.send(PwEvent::NodeProps {
+                                                        id: node_id,
+                                                        has_mute,
+                                                        muted,
+                                                        has_vol,
+                                                        linear_volume: max_vol,
                                                     });
-                                                if let Some((has_mute, muted, has_vol, max_vol)) =
-                                                    route_props
-                                                {
-                                                    if let Some(n) = st.nodes.get_mut(&node_id) {
-                                                        n.has_route = true;
-                                                    }
-                                                    if has_mute || has_vol {
-                                                        let _ = evt_tx.send(PwEvent::NodeProps {
-                                                            id: node_id,
-                                                            has_mute,
-                                                            muted,
-                                                            has_vol,
-                                                            linear_volume: max_vol,
-                                                        });
-                                                        waker.wake();
-                                                    }
+                                                    waker.wake();
                                                 }
                                             }
                                         }
@@ -1405,7 +1419,13 @@ fn run_pw_thread(
             move |id| {
                 let mut st = state.borrow_mut();
                 st.nodes.remove(&id);
-                st.devices.remove(&id);
+                if st.devices.remove(&id).is_some() {
+                    for node in st.nodes.values_mut() {
+                        if node.device_id == id {
+                            node.has_route = false;
+                        }
+                    }
+                }
                 if st.metadata.as_ref().is_some_and(|m| m.id == id) {
                     st.metadata = None;
                 }
@@ -1528,30 +1548,31 @@ fn parse_props_object(obj: &Object, channel_gains: &mut Vec<f32>) -> ParsedProps
                 }
             }
             sys::SPA_PROP_channelVolumes => {
-                if let SpaValue::ValueArray(ValueArray::Float(ref vols)) = prop.value {
-                    if !vols.is_empty() && vols.len() <= CHANNELS_MAX {
-                        let mut peak = 0.0f32;
-                        let mut valid = true;
-                        for &v in vols {
-                            if !v.is_finite() || v < 0.0 {
-                                valid = false;
-                                break;
-                            }
-                            if v > peak {
-                                peak = v;
+                if let SpaValue::ValueArray(ValueArray::Float(ref vols)) = prop.value
+                    && !vols.is_empty()
+                    && vols.len() <= CHANNELS_MAX
+                {
+                    let mut peak = 0.0f32;
+                    let mut valid = true;
+                    for &v in vols {
+                        if !v.is_finite() || v < 0.0 {
+                            valid = false;
+                            break;
+                        }
+                        if v > peak {
+                            peak = v;
+                        }
+                    }
+                    if valid {
+                        // Keep the last nonzero balance so lowering to zero does not reset it.
+                        if peak > 0.0 || vols.len() != channel_gains.len() {
+                            channel_gains.clear();
+                            for &v in vols {
+                                channel_gains.push(if peak > 0.0 { v / peak } else { 1.0 });
                             }
                         }
-                        if valid {
-                            // Keep the last nonzero balance so lowering to zero does not reset it.
-                            if peak > 0.0 || vols.len() != channel_gains.len() {
-                                channel_gains.clear();
-                                for &v in vols {
-                                    channel_gains.push(if peak > 0.0 { v / peak } else { 1.0 });
-                                }
-                            }
-                            out.has_vol = true;
-                            out.max_vol = peak;
-                        }
+                        out.has_vol = true;
+                        out.max_vol = peak;
                     }
                 }
             }

@@ -6,6 +6,7 @@ use std::time::Duration;
 use mlua::{Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
 
 use crate::runtime::{Reactor, ReactorEvent, TimerToken, vm};
+use crate::services::{lua_to_f64, next_id, remove_rc_key};
 
 struct TimerEntry {
     token: TimerToken,
@@ -27,11 +28,7 @@ impl TimeInner {
         let interval = if one_shot { None } else { Some(delay) };
         let token = self.reactor.borrow_mut().add_timer(delay, interval);
 
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        if self.next_id == 0 {
-            self.next_id = 1;
-        }
+        let id = next_id(&mut self.next_id);
 
         self.by_token.insert(token, id);
         self.by_id.insert(
@@ -45,16 +42,32 @@ impl TimeInner {
         Ok(id)
     }
 
-    fn cancel_by_id(&mut self, id: u32) {
+    fn cancel_by_id(&mut self, lua: &Lua, id: u32) {
         if let Some(entry) = self.by_id.remove(&id) {
             self.by_token.remove(&entry.token);
             self.reactor.borrow_mut().cancel_timer(entry.token);
+            remove_rc_key(lua, entry.callback);
+        }
+    }
+    fn shutdown(&mut self) {
+        let tokens: Vec<TimerToken> = self.by_id.values().map(|e| e.token).collect();
+        self.by_id.clear();
+        self.by_token.clear();
+        let mut reactor = self.reactor.borrow_mut();
+        for token in tokens {
+            reactor.cancel_timer(token);
         }
     }
 }
 
+impl Drop for TimeInner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Clone)]
 pub struct TimeService {
-    // Separate RefCell from Runtime's outer borrow so timer callbacks can re-entrantly call time APIs.
     inner: Rc<RefCell<TimeInner>>,
 }
 
@@ -70,8 +83,8 @@ impl TimeService {
         }
     }
 
-    pub fn create_module(this: Rc<RefCell<Self>>, lua: &Lua) -> LuaResult<Table> {
-        let inner = Rc::clone(&this.borrow().inner);
+    pub fn create_module(&self, lua: &Lua) -> LuaResult<Table> {
+        let inner = Rc::clone(&self.inner);
         let table = lua.create_table()?;
 
         table.set("now", lua.create_function(|_, ()| Ok(monotonic_ms()))?)?;
@@ -100,9 +113,9 @@ impl TimeService {
             let inner_c = Rc::clone(&inner);
             table.set(
                 "cancel",
-                lua.create_function(move |_, id: Value| {
+                lua.create_function(move |lua, id: Value| {
                     if let Some(id) = parse_positive_i32(&id) {
-                        inner_c.borrow_mut().cancel_by_id(id as u32);
+                        inner_c.borrow_mut().cancel_by_id(lua, id as u32);
                     }
                     Ok(())
                 })?,
@@ -112,7 +125,7 @@ impl TimeService {
         Ok(table)
     }
 
-    pub fn handle_event(&mut self, lua: &Lua, event: ReactorEvent) -> bool {
+    pub fn handle_event(&self, lua: &Lua, event: ReactorEvent) -> bool {
         let ReactorEvent::Timer { token } = event else {
             return false;
         };
@@ -138,20 +151,14 @@ impl TimeService {
         let (id, one_shot, callback) = fired;
         let ok = vm::call_registry(lua, &callback, (), "timer");
         if !one_shot && !ok {
-            self.inner.borrow_mut().cancel_by_id(id);
+            self.inner.borrow_mut().cancel_by_id(lua, id);
         }
+        remove_rc_key(lua, callback);
         true
     }
 
-    pub fn shutdown(&mut self) {
-        let mut inner = self.inner.borrow_mut();
-        let tokens: Vec<TimerToken> = inner.by_id.values().map(|e| e.token).collect();
-        inner.by_id.clear();
-        inner.by_token.clear();
-        let mut reactor = inner.reactor.borrow_mut();
-        for token in tokens {
-            reactor.cancel_timer(token);
-        }
+    pub fn shutdown(&self) {
+        self.inner.borrow_mut().shutdown();
     }
 }
 
@@ -173,11 +180,7 @@ fn lua_schedule(
 }
 
 fn parse_positive_i32(value: &Value) -> Option<i32> {
-    let n = match *value {
-        Value::Integer(i) => i as f64,
-        Value::Number(f) => f,
-        _ => return None,
-    };
+    let n = lua_to_f64(value)?;
     if !n.is_finite() || n < 1.0 || n > i32::MAX as f64 {
         return None;
     }

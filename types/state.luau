@@ -25,4 +25,4 @@ export type State = {
     track: <T>(fn: () -> T, on_change: () -> ()) -> (T, () -> ()),
 }
 
-return (nil :: any) :: State
+return {} :: State

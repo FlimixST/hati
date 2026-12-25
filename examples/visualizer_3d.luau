@@ -41,13 +41,13 @@ local pal_dst_a, pal_dst_b, pal_dst_c = pal_from_a, pal_from_b, pal_from_c
 local pal_t = 1.0
 
 local s = scene.new({
-    bg = "#000000",
+    background = "#000000",
     msaa = 1,
     fps_limit = 60,
     shadows = false,
     sky = { enabled = false, ibl = 0.0 },
     camera = { orbit = { target = { 0, 1.4, 0 }, distance = 11.2, yaw = 0, pitch = 13 }, fov = 40 },
-    sun = { dir = { -0.35, -0.7, -0.5 }, color = "#000000", intensity = 0.0, ambient = "#000000" },
+    sun = false,
     post = {
         tone = "aces",
         exposure = 1.0,
@@ -178,8 +178,8 @@ local function sync_cover(player: mpris.Player?)
 end
 
 mpris.start()
-mpris.data:subscribe(sync_cover)
-sync_cover(mpris.data:peek())
+mpris.player:subscribe(sync_cover)
+sync_cover(mpris.player:peek())
 
 local function update(dt: number)
     t += dt

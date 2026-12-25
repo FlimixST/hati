@@ -2,27 +2,81 @@
 
 local native, req = ...
 local paths = req("@hati/ui/paths")
-local color = req("@hati/ui/color")
+local color = require("@hati/ui/color")
+
+export type Color = { number } | string
+export type Radii = number | { number }
+export type RectOpts = {
+    radius: Radii?,
+    border_width: number?,
+    border_color: Color?,
+}
+export type ShadowOpts = {
+    offset_x: number?,
+    offset_y: number?,
+    blur: number?,
+    spread: number?,
+    radius: Radii?,
+    color: Color?,
+}
+export type GradientOpts = {
+    angle: number?,
+    radial: boolean?,
+    radius: Radii?,
+}
+export type ArcOpts = {
+    start_angle: number?,
+    sweep_angle: number?,
+    thickness: number?,
+    wave_amplitude: number?,
+    wave_cycles: number?,
+    wave_phase: number?,
+}
+export type WaveOpts = {
+    amplitude: number?,
+    wavelength: number?,
+    phase: number?,
+    thickness: number?,
+}
+export type ImageOpts = {
+    radius: Radii?,
+    tint: Color?,
+    fit: string?,
+}
+export type ViewportOpts = {
+    radius: Radii?,
+    tint: Color?,
+}
+export type WindowPreviewTarget = {
+    id: (string | number)?,
+    app_id: string?,
+    title: string?,
+}
+export type SceneRef = {
+    _id: number,
+}
 
 export type DrawCtx = {
-    rect: (self: DrawCtx, x: number, y: number, w: number, h: number, col: any, opts: any?) -> (),
-    shadow: (self: DrawCtx, x: number, y: number, w: number, h: number, opts: any?) -> (),
+    rect: (self: DrawCtx, x: number, y: number, w: number, h: number, col: Color?, opts: RectOpts?) -> (),
+    shadow: (self: DrawCtx, x: number, y: number, w: number, h: number, opts: ShadowOpts?) -> (),
     gradient: (
         self: DrawCtx,
         x: number,
         y: number,
         w: number,
         h: number,
-        start_color: any,
-        end_color: any,
-        opts: any?
+        start_color: Color?,
+        end_color: Color?,
+        opts: GradientOpts?
     ) -> (),
-    arc: (self: DrawCtx, x: number, y: number, w: number, h: number, col: any, opts: any?) -> (),
-    wave: (self: DrawCtx, x: number, y: number, w: number, h: number, col: any, opts: any?) -> (),
-    text: (self: DrawCtx, x: number, y: number, value: string, size: number?, col: any, font: string?) -> (),
-    svg: (self: DrawCtx, x: number, y: number, w: number, h: number, src: string, tint: any?, radii: any?) -> (),
-    image: (self: DrawCtx, x: number, y: number, w: number, h: number, path: string, opts: any?) -> (),
-    push_clip: (self: DrawCtx, x: number, y: number, w: number, h: number, radii: any?) -> (),
+    arc: (self: DrawCtx, x: number, y: number, w: number, h: number, col: Color?, opts: ArcOpts?) -> (),
+    wave: (self: DrawCtx, x: number, y: number, w: number, h: number, col: Color?, opts: WaveOpts?) -> (),
+    text: (self: DrawCtx, x: number, y: number, value: string, size: number?, col: Color?, font: string?) -> (),
+    svg: (self: DrawCtx, x: number, y: number, w: number, h: number, src: string, tint: Color?, radius: Radii?) -> (),
+    image: (self: DrawCtx, x: number, y: number, w: number, h: number, path: string, opts: ImageOpts?) -> (boolean, boolean),
+    window_preview: (self: DrawCtx, x: number, y: number, w: number, h: number, target: WindowPreviewTarget, opts: ImageOpts?) -> boolean,
+    viewport: (self: DrawCtx, x: number, y: number, w: number, h: number, scene: SceneRef, opts: ViewportOpts?) -> boolean,
+    push_clip: (self: DrawCtx, x: number, y: number, w: number, h: number, radius: Radii?) -> (),
     pop_clip: (self: DrawCtx) -> (),
     push_opacity: (self: DrawCtx, alpha: number) -> (),
     pop_opacity: (self: DrawCtx) -> (),
@@ -101,16 +155,15 @@ local function build_arc_svg(
 end
 
 function draw.create(handle: number): DrawCtx
-    local ctx: any = {}
     local opacity = 1.0
     local opacity_stack: { number } = {}
 
-    function ctx:push_opacity(alpha: number)
+    local function push_opacity(_self: DrawCtx, alpha: number)
         opacity_stack[#opacity_stack + 1] = opacity
         opacity = opacity * math.clamp(alpha, 0, 1)
     end
 
-    function ctx:pop_opacity()
+    local function pop_opacity(_self: DrawCtx)
         local n = #opacity_stack
         if n > 0 then
             opacity = opacity_stack[n]
@@ -120,13 +173,13 @@ function draw.create(handle: number): DrawCtx
         end
     end
 
-    function ctx:get_opacity(): number
+    local function get_opacity(_self: DrawCtx): number
         return opacity
     end
 
-    function ctx:rect(x: number, y: number, w: number, h: number, col: any, opts: any?)
+    local function rect(_self: DrawCtx, x: number, y: number, w: number, h: number, col: Color?, opts: RectOpts?)
         local rgba = color.parse(col)
-        local radius = if opts then (opts.radii or opts.radius or 0) else 0
+        local radius: Radii = if opts and opts.radius then opts.radius else 0
         local border_w = if opts and opts.border_width then opts.border_width else 0
         local border = if opts and opts.border_color then color.parse(opts.border_color) else { 0, 0, 0, 0 }
         local ok, err = native.window_rect(
@@ -138,41 +191,53 @@ function draw.create(handle: number): DrawCtx
         if not ok then error(err, 2) end
     end
 
-    function ctx:shadow(x: number, y: number, w: number, h: number, opts: any?)
-        local o = opts or {}
+    local function shadow(_self: DrawCtx, x: number, y: number, w: number, h: number, opts: ShadowOpts?)
+        local o: ShadowOpts = opts or {}
         local rgba = color.parse(o.color, { 0, 0, 0, 90 })
+        local radius: Radii = o.radius or 0
         local ok, err = native.window_shadow(
-            handle, x, y, w, h,
-            o.radii or o.radius or 0, o.blur or 12, o.spread or 0,
+            handle, x + (o.offset_x or 0), y + (o.offset_y or 0), w, h,
+            radius, o.blur or 12, o.spread or 0,
             rgba[1], rgba[2], rgba[3], rgba[4] * opacity
         )
         if not ok then error(err, 2) end
     end
 
-    function ctx:gradient(
+    local function gradient(
+        _self: DrawCtx,
         x: number,
         y: number,
         w: number,
         h: number,
-        start_color: any,
-        end_color: any,
-        opts: any?
+        start_color: Color?,
+        end_color: Color?,
+        opts: GradientOpts?
     )
-        local o = opts or {}
+        local o: GradientOpts = opts or {}
         local c0 = color.parse(start_color, { 255, 255, 255, 255 })
         local c1 = color.parse(end_color, { 0, 0, 0, 255 })
+        local radius: Radii = o.radius or 0
         local ok, err = native.window_gradient(
             handle, x, y, w, h,
             c0[1], c0[2], c0[3], c0[4] * opacity,
             c1[1], c1[2], c1[3], c1[4] * opacity,
-            o.angle or 0, o.radial == true, o.radii or o.radius or 0
+            o.angle or 0, o.radial == true, radius
         )
         if not ok then error(err, 2) end
     end
 
-    function ctx:arc(x: number, y: number, w: number, h: number, col: any, opts: any?)
-        local o = opts or {}
-        local svg = build_arc_svg(
+    local function svg(_self: DrawCtx, x: number, y: number, w: number, h: number, src: string, tint: Color?, radius: Radii?)
+        local rgba = color.parse(tint, { 255, 255, 255, 255 })
+        local ok, err = native.window_svg(
+            handle, x, y, w, h, src,
+            rgba[1], rgba[2], rgba[3], rgba[4] * opacity, radius or 0
+        )
+        if not ok then error(err, 2) end
+    end
+
+    local function arc(self: DrawCtx, x: number, y: number, w: number, h: number, col: Color?, opts: ArcOpts?)
+        local o: ArcOpts = opts or {}
+        local svg_str = build_arc_svg(
             w, h,
             o.start_angle or 0,
             o.sweep_angle or TWO_PI,
@@ -181,22 +246,22 @@ function draw.create(handle: number): DrawCtx
             o.wave_cycles or 0,
             o.wave_phase or 0
         )
-        self:svg(x, y, w, h, svg, col, 0)
+        self:svg(x, y, w, h, svg_str, col, 0)
     end
 
-    function ctx:wave(x: number, y: number, w: number, h: number, col: any, opts: any?)
-        local o = opts or {}
-        local svg = build_wave_svg(
+    local function wave(self: DrawCtx, x: number, y: number, w: number, h: number, col: Color?, opts: WaveOpts?)
+        local o: WaveOpts = opts or {}
+        local svg_str = build_wave_svg(
             w, h,
             o.amplitude or 3,
             o.wavelength or 24,
             o.phase or 0,
             o.thickness or 4
         )
-        self:svg(x, y, w, h, svg, col, 0)
+        self:svg(x, y, w, h, svg_str, col, 0)
     end
 
-    function ctx:text(x: number, y: number, value: string, size: number?, col: any, font: string?)
+    local function text(_self: DrawCtx, x: number, y: number, value: string, size: number?, col: Color?, font: string?)
         local rgba = color.parse(col, { 255, 255, 255, 255 })
         local ok, err = native.window_text(
             handle, x, y, value, size or 14,
@@ -205,21 +270,13 @@ function draw.create(handle: number): DrawCtx
         if not ok then error(err, 2) end
     end
 
-    function ctx:svg(x: number, y: number, w: number, h: number, src: string, tint: any?, radii: any?)
-        local rgba = color.parse(tint, { 255, 255, 255, 255 })
-        local ok, err = native.window_svg(
-            handle, x, y, w, h, src,
-            rgba[1], rgba[2], rgba[3], rgba[4] * opacity, radii or 0
-        )
-        if not ok then error(err, 2) end
-    end
-
-    function ctx:image(x: number, y: number, w: number, h: number, path: string, opts: any?): (boolean, boolean)
-        local o = opts or {}
+    local function image(_self: DrawCtx, x: number, y: number, w: number, h: number, path: string, opts: ImageOpts?): (boolean, boolean)
+        local o: ImageOpts = opts or {}
         local rgba = color.parse(o.tint, { 255, 255, 255, 255 })
+        local radius: Radii = o.radius or 0
         local ok, status = native.window_image(
             handle, x, y, w, h, path,
-            o.radii or o.radius or 0,
+            radius,
             rgba[1], rgba[2], rgba[3], rgba[4] * opacity,
             o.fit
         )
@@ -229,10 +286,11 @@ function draw.create(handle: number): DrawCtx
         return false, status == "loading"
     end
 
-    function ctx:window_preview(x: number, y: number, w: number, h: number, target: any, opts: any?): boolean
-        local o = opts or {}
-        local t = if type(target) == "table" then target else {}
+    local function window_preview(_self: DrawCtx, x: number, y: number, w: number, h: number, target: WindowPreviewTarget, opts: ImageOpts?): boolean
+        local o: ImageOpts = opts or {}
+        local t: WindowPreviewTarget = if type(target) == "table" then target else {}
         local rgba = color.parse(o.tint, { 255, 255, 255, 255 })
+        local radius: Radii = o.radius or 0
         local ok, res = pcall(
             native.window_preview,
             handle,
@@ -243,7 +301,7 @@ function draw.create(handle: number): DrawCtx
             tostring(t.id or ""),
             tostring(t.app_id or ""),
             tostring(t.title or ""),
-            o.radii or o.radius or 0,
+            radius,
             rgba[1],
             rgba[2],
             rgba[3],
@@ -253,12 +311,13 @@ function draw.create(handle: number): DrawCtx
         return ok and res == true
     end
 
-    function ctx:viewport(x: number, y: number, w: number, h: number, scene: any, opts: any?): boolean
+    local function viewport(_self: DrawCtx, x: number, y: number, w: number, h: number, scene: SceneRef, opts: ViewportOpts?): boolean
         if type(scene) ~= "table" or scene._id == nil then
             return false
         end
-        local o = opts or {}
+        local o: ViewportOpts = opts or {}
         local rgba = color.parse(o.tint, { 255, 255, 255, 255 })
+        local radius: Radii = o.radius or 0
         local ok, res = pcall(
             native.window_viewport,
             handle,
@@ -267,7 +326,7 @@ function draw.create(handle: number): DrawCtx
             w,
             h,
             scene._id,
-            o.radii or o.radius or 0,
+            radius,
             rgba[1],
             rgba[2],
             rgba[3],
@@ -276,16 +335,33 @@ function draw.create(handle: number): DrawCtx
         return ok and res == true
     end
 
-    function ctx:push_clip(x: number, y: number, w: number, h: number, radii: any?)
-        local ok, err = native.window_push_clip(handle, x, y, w, h, radii or 0)
+    local function push_clip(_self: DrawCtx, x: number, y: number, w: number, h: number, radius: Radii?)
+        local ok, err = native.window_push_clip(handle, x, y, w, h, radius or 0)
         if not ok then error(err, 2) end
     end
 
-    function ctx:pop_clip()
+    local function pop_clip(_self: DrawCtx)
         local ok, err = native.window_pop_clip(handle)
         if not ok then error(err, 2) end
     end
 
+    local ctx: DrawCtx = {
+        rect = rect,
+        shadow = shadow,
+        gradient = gradient,
+        arc = arc,
+        wave = wave,
+        text = text,
+        svg = svg,
+        image = image,
+        window_preview = window_preview,
+        viewport = viewport,
+        push_clip = push_clip,
+        pop_clip = pop_clip,
+        push_opacity = push_opacity,
+        pop_opacity = pop_opacity,
+        get_opacity = get_opacity,
+    }
     return ctx
 end
 

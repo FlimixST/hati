@@ -39,20 +39,45 @@ pub(super) struct VmdCameraTrack {
 }
 
 impl VmdCameraTrack {
+    pub(super) fn is_active(&self, has_music: bool) -> bool {
+        if has_music || self.looping || self.duration_seconds <= 0.0 {
+            return true;
+        }
+        if self.speed > 0.0 {
+            self.time < self.duration_seconds
+        } else if self.speed < 0.0 {
+            self.time > 0.0
+        } else {
+            false
+        }
+    }
+
     pub(super) fn step(&mut self, world: &mut World, synced_time: Option<f32>, dt: f32) -> bool {
         let eval_t = if let Some(st) = synced_time {
-            st
+            if self.duration_seconds > 0.0 {
+                if self.looping {
+                    st.rem_euclid(self.duration_seconds)
+                } else {
+                    st.clamp(0.0, self.duration_seconds)
+                }
+            } else {
+                st.max(0.0)
+            }
         } else {
+            if !self.is_active(false) {
+                return false;
+            }
             self.time += dt * self.speed;
             if self.duration_seconds > 0.0 {
                 if self.looping {
-                    self.time.rem_euclid(self.duration_seconds)
+                    self.time = self.time.rem_euclid(self.duration_seconds);
                 } else {
-                    self.time.min(self.duration_seconds)
+                    self.time = self.time.clamp(0.0, self.duration_seconds);
                 }
             } else {
-                self.time
+                self.time = self.time.max(0.0);
             }
+            self.time
         };
         if let Some(sample) = rmmd_vmd::sample_camera(&self.frames, eval_t) {
             apply_vmd_camera_sample(world, sample);
@@ -111,14 +136,16 @@ pub(super) fn lua_set_camera(
     }
 
     if let Some(ortho_h) = tbl_f32(opts, "ortho") {
-        let (near, far) = match scene.world.camera.projection {
+        let (cur_near, cur_far) = match scene.world.camera.projection {
             Projection::Perspective { near, far, .. }
             | Projection::Orthographic { near, far, .. } => (near, far),
         };
+        let near = tbl_f32(opts, "near").unwrap_or(cur_near).max(0.001);
+        let far = tbl_f32(opts, "far").unwrap_or(cur_far).max(near + 0.1);
         scene.world.camera.projection = Projection::Orthographic {
             half_height: ortho_h.max(0.01),
-            near: tbl_f32(opts, "near").unwrap_or(near),
-            far: tbl_f32(opts, "far").unwrap_or(far),
+            near,
+            far,
         };
     } else if tbl_f32(opts, "fov").is_some()
         || tbl_f32(opts, "near").is_some()

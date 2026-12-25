@@ -9,9 +9,11 @@ use mlua::{Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
 use rustix::event::epoll::EventFlags;
 use rustix::io::Errno;
 
-use crate::runtime::{FdToken, Reactor, ReactorEvent, vm};
+use crate::runtime::{FdToken, Reactor, ReactorEvent, args, vm};
+use crate::services::{lua_to_i64, next_id, read_hook, remove_rc_key};
 
 const MAX_EXEC_CAPTURE: usize = 4 * 1024 * 1024;
+const MAX_STDIN_BUF: usize = 4 * 1024 * 1024;
 const READ_BUF_SIZE: usize = 8192;
 const MAX_READ_ITERS: usize = 64;
 
@@ -100,46 +102,64 @@ impl ProcessInner {
             None
         };
         let on_exit = if let Some(cb) = exec_cb {
-            Some(Rc::new(
-                lua.create_registry_value(cb).map_err(|e| e.to_string())?,
-            ))
+            match lua.create_registry_value(cb) {
+                Ok(key) => Some(Rc::new(key)),
+                Err(e) => {
+                    if let Some(k) = on_stdout {
+                        remove_rc_key(lua, k);
+                    }
+                    if let Some(k) = on_stderr {
+                        remove_rc_key(lua, k);
+                    }
+                    reap_kill(pid);
+                    return Err(e.to_string());
+                }
+            }
         } else {
             read_hook(lua, opts_val.as_ref(), "exit")
         };
 
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        if self.next_id == 0 {
-            self.next_id = 1;
-        }
+        let id = next_id(&mut self.next_id);
 
         let (pid_token, stdout_token, stderr_token) = {
             let mut reactor = self.reactor.borrow_mut();
-            let pt = match reactor.add_fd(pidfd.as_raw_fd(), EventFlags::IN) {
-                Ok(t) => t,
-                Err(e) => {
+            let add_result = (|| -> Result<(FdToken, FdToken, FdToken), String> {
+                let pt = reactor
+                    .add_fd(pidfd.as_raw_fd(), EventFlags::IN)
+                    .map_err(|e| e.to_string())?;
+                let ot = match reactor.add_fd(stdout_fd.as_raw_fd(), EventFlags::IN) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        reactor.remove_fd(pt);
+                        return Err(e.to_string());
+                    }
+                };
+                let et = match reactor.add_fd(stderr_fd.as_raw_fd(), EventFlags::IN) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        reactor.remove_fd(ot);
+                        reactor.remove_fd(pt);
+                        return Err(e.to_string());
+                    }
+                };
+                Ok((pt, ot, et))
+            })();
+            match add_result {
+                Ok(tokens) => tokens,
+                Err(err) => {
+                    if let Some(k) = on_stdout {
+                        remove_rc_key(lua, k);
+                    }
+                    if let Some(k) = on_stderr {
+                        remove_rc_key(lua, k);
+                    }
+                    if let Some(k) = on_exit {
+                        remove_rc_key(lua, k);
+                    }
                     reap_kill(pid);
-                    return Err(e.to_string());
+                    return Err(err);
                 }
-            };
-            let ot = match reactor.add_fd(stdout_fd.as_raw_fd(), EventFlags::IN) {
-                Ok(t) => t,
-                Err(e) => {
-                    reactor.remove_fd(pt);
-                    reap_kill(pid);
-                    return Err(e.to_string());
-                }
-            };
-            let et = match reactor.add_fd(stderr_fd.as_raw_fd(), EventFlags::IN) {
-                Ok(t) => t,
-                Err(e) => {
-                    reactor.remove_fd(ot);
-                    reactor.remove_fd(pt);
-                    reap_kill(pid);
-                    return Err(e.to_string());
-                }
-            };
-            (pt, ot, et)
+            }
         };
 
         self.tokens.insert(pid_token, (id, WatchKind::Pidfd));
@@ -181,8 +201,15 @@ impl ProcessInner {
         if data.is_empty() {
             return true;
         }
+        let pending = child.stdin_buf.len() - child.stdin_pos;
+        if pending + data.len() > MAX_STDIN_BUF {
+            return false;
+        }
         if child.stdin_pos == child.stdin_buf.len() {
             child.stdin_buf.clear();
+            child.stdin_pos = 0;
+        } else if child.stdin_pos >= 4096 {
+            child.stdin_buf.drain(..child.stdin_pos);
             child.stdin_pos = 0;
         }
         child.stdin_buf.extend_from_slice(data);
@@ -206,6 +233,10 @@ impl ProcessInner {
                 Ok(n) => child.stdin_pos += n,
                 Err(Errno::INTR) => continue,
                 Err(Errno::AGAIN) => {
+                    if child.stdin_pos >= 4096 {
+                        child.stdin_buf.drain(..child.stdin_pos);
+                        child.stdin_pos = 0;
+                    }
                     if child.stdin_token.is_none()
                         && let Ok(tok) = self
                             .reactor
@@ -266,6 +297,7 @@ impl ProcessInner {
         &mut self,
         id: u32,
         is_stdout: bool,
+        drain_all: bool,
     ) -> (Option<Rc<RegistryKey>>, Vec<Vec<u8>>) {
         let mut chunks = Vec::new();
         let Some(child) = self.children.get_mut(&id) else {
@@ -273,8 +305,9 @@ impl ProcessInner {
         };
         let mut buf = [0u8; READ_BUF_SIZE];
         let mut close_now = false;
+        let mut iters = 0usize;
 
-        for _ in 0..MAX_READ_ITERS {
+        while drain_all || iters < MAX_READ_ITERS {
             let fd_opt = if is_stdout {
                 child.stdout_fd.as_ref()
             } else {
@@ -288,6 +321,7 @@ impl ProcessInner {
                     break;
                 }
                 Ok(n) => {
+                    iters += 1;
                     let data = &buf[..n];
                     if child.exec_mode {
                         let target = if is_stdout {
@@ -337,8 +371,8 @@ impl ProcessInner {
     }
 
     fn cleanup_and_reap(&mut self, id: u32) -> Option<ExitDispatch> {
-        let (out_cb, out_chunks) = self.drain_pipe(id, true);
-        let (err_cb, err_chunks) = self.drain_pipe(id, false);
+        let (out_cb, out_chunks) = self.drain_pipe(id, true, true);
+        let (err_cb, err_chunks) = self.drain_pipe(id, false, true);
 
         let mut child = self.children.remove(&id)?;
         {
@@ -362,23 +396,21 @@ impl ProcessInner {
         child.stderr_fd = None;
 
         let mut status: libc::c_int = 0;
-        let mut exited_ok = false;
-        for _ in 0..8 {
+        let exited_ok = loop {
             // SAFETY: pid is a live/zombie child owned by this process.
             let rc = unsafe { libc::waitpid(child.pid, &mut status, 0) };
             if rc >= 0 {
-                exited_ok = true;
-                break;
+                break true;
             }
             if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                break;
+                break false;
             }
-        }
+        };
 
         Some(ExitDispatch {
-            out_cb,
+            out_cb: out_cb.or(child.on_stdout),
             out_chunks,
-            err_cb,
+            err_cb: err_cb.or(child.on_stderr),
             err_chunks,
             on_exit: child.on_exit,
             exec_mode: child.exec_mode,
@@ -387,6 +419,32 @@ impl ProcessInner {
             exited_ok,
             status,
         })
+    }
+
+    fn shutdown(&mut self) {
+        let children: Vec<ChildEntry> = self.children.drain().map(|(_, c)| c).collect();
+        self.tokens.clear();
+        let mut reactor = self.reactor.borrow_mut();
+        for child in children {
+            for tok in [
+                child.pid_token,
+                child.stdin_token,
+                child.stdout_token,
+                child.stderr_token,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                reactor.remove_fd(tok);
+            }
+            reap_kill(child.pid);
+        }
+    }
+}
+
+impl Drop for ProcessInner {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -403,6 +461,7 @@ struct ExitDispatch {
     status: libc::c_int,
 }
 
+#[derive(Clone)]
 pub struct ProcessService {
     inner: Rc<RefCell<ProcessInner>>,
 }
@@ -419,8 +478,8 @@ impl ProcessService {
         }
     }
 
-    pub fn create_module(this: Rc<RefCell<Self>>, lua: &Lua) -> LuaResult<Table> {
-        let inner = Rc::clone(&this.borrow().inner);
+    pub fn create_module(&self, lua: &Lua) -> LuaResult<Table> {
+        let inner = Rc::clone(&self.inner);
         let table = lua.create_table()?;
 
         {
@@ -440,7 +499,7 @@ impl ProcessService {
                         if let Err(msg) = spawn_detached(argv, opts_tbl.as_ref()) {
                             return vm::nil_err(lua, msg);
                         }
-                        return Ok(MultiValue::from_vec(vec![Value::Boolean(true)]));
+                        return args::ok_bool(true);
                     }
                     let id = match inner_c.borrow_mut().spawn_internal(lua, argv, opts_tbl, None) {
                         Ok(id) => id,
@@ -466,7 +525,7 @@ impl ProcessService {
                     {
                         return vm::nil_err(lua, msg);
                     }
-                    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+                    args::ok_bool(true)
                 })?,
             )?;
         }
@@ -474,7 +533,7 @@ impl ProcessService {
         Ok(table)
     }
 
-    pub fn handle_event(&mut self, lua: &Lua, event: ReactorEvent) -> bool {
+    pub fn handle_event(&self, lua: &Lua, event: ReactorEvent) -> bool {
         let ReactorEvent::Fd { token, .. } = event else {
             return false;
         };
@@ -492,19 +551,33 @@ impl ProcessService {
                 self.inner.borrow_mut().flush_stdin(id);
             }
             WatchKind::Stdout => {
-                let (cb, chunks) = self.inner.borrow_mut().drain_pipe(id, true);
+                let (cb, chunks) = self.inner.borrow_mut().drain_pipe(id, true, false);
                 deliver_pipe_chunks(lua, cb.as_deref(), &chunks);
+                if let Some(cb) = cb {
+                    remove_rc_key(lua, cb);
+                }
             }
             WatchKind::Stderr => {
-                let (cb, chunks) = self.inner.borrow_mut().drain_pipe(id, false);
+                let (cb, chunks) = self.inner.borrow_mut().drain_pipe(id, false, false);
                 deliver_pipe_chunks(lua, cb.as_deref(), &chunks);
+                if let Some(cb) = cb {
+                    remove_rc_key(lua, cb);
+                }
             }
             WatchKind::Pidfd => {
                 // Release the borrow before callbacks can spawn the next process.
                 let dispatch = self.inner.borrow_mut().cleanup_and_reap(id);
-                if let Some(dispatch) = dispatch {
-                    deliver_pipe_chunks(lua, dispatch.out_cb.as_deref(), &dispatch.out_chunks);
-                    deliver_pipe_chunks(lua, dispatch.err_cb.as_deref(), &dispatch.err_chunks);
+                if let Some(mut dispatch) = dispatch {
+                    let out_cb = dispatch.out_cb.take();
+                    let err_cb = dispatch.err_cb.take();
+                    deliver_pipe_chunks(lua, out_cb.as_deref(), &dispatch.out_chunks);
+                    deliver_pipe_chunks(lua, err_cb.as_deref(), &dispatch.err_chunks);
+                    if let Some(cb) = out_cb {
+                        remove_rc_key(lua, cb);
+                    }
+                    if let Some(cb) = err_cb {
+                        remove_rc_key(lua, cb);
+                    }
                     deliver_exit(lua, dispatch);
                 }
             }
@@ -512,25 +585,8 @@ impl ProcessService {
         true
     }
 
-    pub fn shutdown(&mut self) {
-        let mut inner = self.inner.borrow_mut();
-        let children: Vec<ChildEntry> = inner.children.drain().map(|(_, c)| c).collect();
-        inner.tokens.clear();
-        let mut reactor = inner.reactor.borrow_mut();
-        for child in children {
-            for tok in [
-                child.pid_token,
-                child.stdin_token,
-                child.stdout_token,
-                child.stderr_token,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                reactor.remove_fd(tok);
-            }
-            reap_kill(child.pid);
-        }
+    pub fn shutdown(&self) {
+        self.inner.borrow_mut().shutdown();
     }
 }
 
@@ -569,14 +625,16 @@ fn create_child_handle(
         let inner_c = Rc::clone(inner);
         handle.set(
             "kill",
-            lua.create_function(move |_, (_self, sig): (Value, Value)| {
+            lua.create_function(move |lua, (_self, sig): (Value, Value)| {
                 let sig = match sig {
-                    Value::Integer(i) if (1..=63).contains(&i) => i,
-                    Value::Number(f) if f.is_finite() && (1.0..=63.0).contains(&f) => f as i32,
-                    _ => libc::SIGTERM,
+                    Value::Nil => libc::SIGTERM,
+                    other => match lua_to_i64(&other) {
+                        Some(n) if (1..=63).contains(&n) => n as i32,
+                        _ => return vm::nil_err(lua, "invalid signal number"),
+                    },
                 };
                 inner_c.borrow().kill_child(id, sig);
-                Ok(())
+                args::ok_bool(true)
             })?,
         )?;
     }
@@ -594,37 +652,35 @@ fn deliver_pipe_chunks(lua: &Lua, cb: Option<&RegistryKey>, chunks: &[Vec<u8>]) 
 }
 
 fn deliver_exit(lua: &Lua, dispatch: ExitDispatch) {
-    if !dispatch.exited_ok {
-        return;
-    }
     let Some(on_exit) = dispatch.on_exit else {
         return;
     };
-
-    if dispatch.exec_mode {
-        let ok = libc::WIFEXITED(dispatch.status) && libc::WEXITSTATUS(dispatch.status) == 0;
-        let Ok(tbl) = lua.create_table_with_capacity(0, 4) else {
-            return;
-        };
-        if libc::WIFEXITED(dispatch.status) {
-            let _ = tbl.set("code", libc::WEXITSTATUS(dispatch.status));
+    if dispatch.exited_ok {
+        if dispatch.exec_mode {
+            let ok = libc::WIFEXITED(dispatch.status) && libc::WEXITSTATUS(dispatch.status) == 0;
+            if let Ok(tbl) = lua.create_table_with_capacity(0, 4) {
+                if libc::WIFEXITED(dispatch.status) {
+                    let _ = tbl.set("code", libc::WEXITSTATUS(dispatch.status));
+                } else {
+                    let _ = tbl.set("signal", libc::WTERMSIG(dispatch.status));
+                }
+                if let Ok(s) = lua.create_string(&dispatch.exec_stdout) {
+                    let _ = tbl.set("stdout", s);
+                }
+                if let Ok(s) = lua.create_string(&dispatch.exec_stderr) {
+                    let _ = tbl.set("stderr", s);
+                }
+                vm::call_registry(lua, &on_exit, (ok, tbl), "process.exec");
+            }
+        } else if libc::WIFEXITED(dispatch.status) {
+            let code = libc::WEXITSTATUS(dispatch.status);
+            vm::call_registry(lua, &on_exit, (code, Value::Nil), "process.exit");
         } else {
-            let _ = tbl.set("signal", libc::WTERMSIG(dispatch.status));
+            let sig = libc::WTERMSIG(dispatch.status);
+            vm::call_registry(lua, &on_exit, (Value::Nil, sig), "process.exit");
         }
-        if let Ok(s) = lua.create_string(&dispatch.exec_stdout) {
-            let _ = tbl.set("stdout", s);
-        }
-        if let Ok(s) = lua.create_string(&dispatch.exec_stderr) {
-            let _ = tbl.set("stderr", s);
-        }
-        vm::call_registry(lua, &on_exit, (ok, tbl), "process.exec");
-    } else if libc::WIFEXITED(dispatch.status) {
-        let code = libc::WEXITSTATUS(dispatch.status);
-        vm::call_registry(lua, &on_exit, (code, Value::Nil), "process.exit");
-    } else {
-        let sig = libc::WTERMSIG(dispatch.status);
-        vm::call_registry(lua, &on_exit, (Value::Nil, sig), "process.exit");
     }
+    remove_rc_key(lua, on_exit);
 }
 
 fn parse_argv(argv_val: Value) -> Result<Vec<String>, String> {
@@ -686,14 +742,6 @@ fn spawn_detached(argv_val: Value, opts_val: Option<&Table>) -> Result<(), Strin
     Ok(())
 }
 
-fn read_hook(lua: &Lua, opts: Option<&Table>, name: &str) -> Option<Rc<RegistryKey>> {
-    let tbl = opts?;
-    let Ok(Value::Function(func)) = tbl.get::<Value>(name) else {
-        return None;
-    };
-    lua.create_registry_value(func).ok().map(Rc::new)
-}
-
 fn set_nonblocking(fd: RawFd) {
     // SAFETY: fd is a valid open descriptor owned by us.
     unsafe {
@@ -709,7 +757,7 @@ fn reap_kill(pid: libc::pid_t) {
     unsafe {
         libc::kill(pid, libc::SIGKILL);
         let mut status: libc::c_int = 0;
-        for _ in 0..8 {
+        loop {
             if libc::waitpid(pid, &mut status, 0) >= 0 {
                 break;
             }

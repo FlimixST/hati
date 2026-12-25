@@ -10,7 +10,10 @@ export type Info = {
 }
 
 export type Battery = {
-    info: state.ReadonlySignal<Info?>,
+    state: state.ReadonlySignal<Info?>,
+    available: state.ReadonlySignal<boolean>,
+    refresh: () -> (),
+    stop: () -> (),
 }
 
-return (nil :: any) :: Battery
+return {} :: Battery

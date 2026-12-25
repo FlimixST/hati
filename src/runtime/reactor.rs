@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,20 +37,11 @@ pub struct ReactorOptions {
     pub handle_signals: bool,
 }
 
-impl Default for ReactorOptions {
-    fn default() -> Self {
-        Self {
-            handle_signals: true,
-        }
-    }
-}
-
 /// Event emitted by the reactor for a registered file descriptor or timer.
 #[derive(Debug, Clone, Copy)]
 pub enum ReactorEvent {
     Fd {
         token: FdToken,
-        fd: RawFd,
         flags: EventFlags,
     },
     Timer {
@@ -95,6 +86,7 @@ impl PartialOrd for HeapItem {
 const SPECIAL_WAKE: u64 = u64::MAX;
 const SPECIAL_TIMER: u64 = u64::MAX - 1;
 const SPECIAL_SIGNAL: u64 = u64::MAX - 2;
+const MAX_TIMER_DELAY: Duration = Duration::from_secs(100 * 365 * 86_400);
 
 /// Single-threaded epoll reactor with one multiplexed timerfd and a thread-safe eventfd waker.
 pub struct Reactor {
@@ -102,6 +94,7 @@ pub struct Reactor {
     wake_fd: Arc<OwnedFd>,
     timer_fd: OwnedFd,
     signal_fd: Option<OwnedFd>,
+    prev_sigmask: Option<libc::sigset_t>,
     fds: SlotMap<FdToken, FdEntry>,
     timers: SlotMap<TimerToken, TimerEntry>,
     timer_heap: BinaryHeap<Reverse<HeapItem>>,
@@ -138,8 +131,8 @@ impl Reactor {
         )
         .map_err(io::Error::from)?;
 
-        let signal_fd = if options.handle_signals {
-            let sfd = create_signal_fd()?;
+        let (signal_fd, prev_sigmask) = if options.handle_signals {
+            let (sfd, prev_mask) = create_signal_fd()?;
             epoll::add(
                 &epoll_fd,
                 &sfd,
@@ -147,9 +140,9 @@ impl Reactor {
                 EventFlags::IN,
             )
             .map_err(io::Error::from)?;
-            Some(sfd)
+            (Some(sfd), Some(prev_mask))
         } else {
-            None
+            (None, None)
         };
 
         Ok(Self {
@@ -157,6 +150,7 @@ impl Reactor {
             wake_fd,
             timer_fd,
             signal_fd,
+            prev_sigmask,
             fds: SlotMap::with_key(),
             timers: SlotMap::with_key(),
             timer_heap: BinaryHeap::new(),
@@ -170,16 +164,6 @@ impl Reactor {
         Waker {
             fd: Arc::clone(&self.wake_fd),
         }
-    }
-
-    pub fn wake(&self) {
-        let value = 1u64.to_ne_bytes();
-        let _ = rustix::io::write(&*self.wake_fd, &value);
-    }
-
-    pub fn stop(&mut self) {
-        self.running = false;
-        self.wake();
     }
 
     pub fn is_running(&self) -> bool {
@@ -228,7 +212,9 @@ impl Reactor {
 
     pub fn add_timer(&mut self, delay: Duration, interval: Option<Duration>) -> TimerToken {
         let now = Instant::now();
-        let deadline = now + delay;
+        let deadline = now
+            .checked_add(delay)
+            .unwrap_or_else(|| now + MAX_TIMER_DELAY);
         let generation = self.next_timer_gen;
         self.next_timer_gen = self.next_timer_gen.wrapping_add(1);
         let token = self.timers.insert(TimerEntry {
@@ -248,12 +234,20 @@ impl Reactor {
     pub fn cancel_timer(&mut self, token: TimerToken) -> bool {
         if self.timers.remove(token).is_some() {
             self.timer_dirty = true;
+            if self.timer_heap.len() > self.timers.len().saturating_mul(2) + 64 {
+                self.timer_heap.retain(|Reverse(item)| {
+                    self.timers
+                        .get(item.token)
+                        .is_some_and(|entry| entry.generation == item.generation)
+                });
+            }
             true
         } else {
             false
         }
     }
 
+    #[cfg(test)]
     pub fn timer_count(&self) -> usize {
         self.timers.len()
     }
@@ -270,16 +264,13 @@ impl Reactor {
             self.timer_dirty = false;
         }
 
-        let wait_ms = match timeout {
-            None => None,
-            Some(d) => Some(Timespec {
-                tv_sec: d.as_secs() as i64,
-                tv_nsec: d.subsec_nanos() as i64,
-            }),
-        };
+        let timeout = timeout.map(|d| Timespec {
+            tv_sec: d.as_secs() as i64,
+            tv_nsec: d.subsec_nanos() as i64,
+        });
 
         let mut buf = [std::mem::MaybeUninit::<epoll::Event>::uninit(); 64];
-        let ready = match epoll::wait(&self.epoll_fd, &mut buf, wait_ms.as_ref()) {
+        let ready = match epoll::wait(&self.epoll_fd, &mut buf, timeout.as_ref()) {
             Ok((init, _)) => init,
             Err(Errno::INTR) => return Ok(()),
             Err(err) => return Err(io::Error::from(err)),
@@ -290,26 +281,25 @@ impl Reactor {
             let tag = ev.data.u64();
             match tag {
                 SPECIAL_WAKE => {
-                    drain_u64(self.wake_fd.as_raw_fd());
+                    drain_u64(&*self.wake_fd);
                     out.push(ReactorEvent::Wake);
                 }
                 SPECIAL_TIMER => {
-                    drain_u64(self.timer_fd.as_raw_fd());
+                    drain_u64(&self.timer_fd);
                     timer_fired = true;
                 }
                 SPECIAL_SIGNAL => {
                     if let Some(sfd) = &self.signal_fd {
-                        drain_signals(sfd.as_raw_fd());
+                        drain_signals(sfd);
                     }
                     self.running = false;
                     out.push(ReactorEvent::Signal);
                 }
                 raw => {
                     let token = FdToken::from(KeyData::from_ffi(raw));
-                    if let Some(entry) = self.fds.get(token) {
+                    if self.fds.contains_key(token) {
                         out.push(ReactorEvent::Fd {
                             token,
-                            fd: entry.fd,
                             flags: ev.flags,
                         });
                     }
@@ -345,9 +335,14 @@ impl Reactor {
             if let Some(interval) = entry.interval {
                 let next_gen = self.next_timer_gen;
                 self.next_timer_gen = self.next_timer_gen.wrapping_add(1);
-                let mut next_deadline = top.deadline + interval;
+                let mut next_deadline = top
+                    .deadline
+                    .checked_add(interval)
+                    .unwrap_or_else(|| now + MAX_TIMER_DELAY);
                 if next_deadline <= now {
-                    next_deadline = now + interval;
+                    next_deadline = now
+                        .checked_add(interval)
+                        .unwrap_or_else(|| now + MAX_TIMER_DELAY);
                 }
                 if let Some(entry_mut) = self.timers.get_mut(top.token) {
                     entry_mut.deadline = next_deadline;
@@ -415,11 +410,21 @@ impl Reactor {
     }
 }
 
-fn drain_u64(fd: RawFd) -> u64 {
+impl Drop for Reactor {
+    fn drop(&mut self) {
+        if let Some(prev_mask) = self.prev_sigmask.take() {
+            // SAFETY: prev_mask was initialized by sigprocmask when this reactor blocked signals.
+            unsafe {
+                libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+fn drain_u64(fd: impl AsFd) -> u64 {
     let mut total = 0u64;
     let mut buf = [0u8; 8];
-    // SAFETY: fd is an owned eventfd/timerfd managed by Reactor.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let borrowed = fd.as_fd();
     loop {
         match rustix::io::read(borrowed, &mut buf) {
             Ok(8) => total = total.saturating_add(u64::from_ne_bytes(buf)),
@@ -430,29 +435,32 @@ fn drain_u64(fd: RawFd) -> u64 {
     total
 }
 
-fn create_signal_fd() -> io::Result<OwnedFd> {
+fn create_signal_fd() -> io::Result<(OwnedFd, libc::sigset_t)> {
     use std::os::fd::FromRawFd;
 
+    // SAFETY: mask and prev_mask are valid POD sigset_t structs; signalfd returns a fresh fd.
     unsafe {
         let mut mask: libc::sigset_t = std::mem::zeroed();
+        let mut prev_mask: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut mask);
         libc::sigaddset(&mut mask, libc::SIGINT);
         libc::sigaddset(&mut mask, libc::SIGTERM);
-        if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
+        if libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut prev_mask) != 0 {
             return Err(io::Error::last_os_error());
         }
         let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
         if fd < 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
+            return Err(err);
         }
-        Ok(OwnedFd::from_raw_fd(fd))
+        Ok((OwnedFd::from_raw_fd(fd), prev_mask))
     }
 }
 
-fn drain_signals(fd: RawFd) {
+fn drain_signals(fd: impl AsFd) {
     let mut buf = [0u8; std::mem::size_of::<libc::signalfd_siginfo>()];
-    // SAFETY: fd is an owned signalfd managed by Reactor.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let borrowed = fd.as_fd();
     for _ in 0..16 {
         match rustix::io::read(borrowed, &mut buf) {
             Ok(n) if n == buf.len() => continue,

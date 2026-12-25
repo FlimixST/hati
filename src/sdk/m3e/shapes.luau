@@ -3,12 +3,9 @@
 -- Pure Luau port of androidx.graphics.shapes (RoundedPolygon + Cubic + Morph)
 -- and all 35 official Material 3 Expressive shapes from MaterialShapes.kt.
 
-local _, req = ...
-local paths = req("@hati/ui/paths")
+local paths = require("@hati/ui/paths")
 local shapes = {}
 
-export type Point = { x: number, y: number }
-export type Rounding = { radius: number, smoothing: number }
 export type Vertex = { x: number, y: number, r: number, s: number }
 export type Cubic = { number } -- { ax, ay, c1x, c1y, c2x, c2y, bx, by }
 export type Polygon = { cubics: { Cubic } }

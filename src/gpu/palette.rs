@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use thiserror::Error;
 
@@ -37,12 +37,7 @@ pub fn extract_seed_from_file(base_dir: &str, raw_path: &str) -> Result<[u8; 3],
     if raw_path.is_empty() {
         return Err(PaletteError::InvalidImage);
     }
-    let path = Path::new(raw_path);
-    let resolved: PathBuf = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        Path::new(base_dir).join(path)
-    };
+    let resolved = Path::new(base_dir).join(raw_path);
 
     // Content-sniff format so extensionless files (e.g. MPRIS coverart cache) decode.
     let img = image::ImageReader::open(resolved)?
@@ -50,17 +45,25 @@ pub fn extract_seed_from_file(base_dir: &str, raw_path: &str) -> Result<[u8; 3],
         .decode()?
         .to_rgba8();
     let (width, height) = img.dimensions();
-    if width == 0 || height == 0 {
-        return Err(PaletteError::InvalidImage);
-    }
-    Ok(extract_seed_from_rgba(img.as_raw(), width, height))
+    extract_seed_from_rgba(img.as_raw(), width, height)
 }
 
 /// Extracts a Material You seed color from an RGBA8 pixel buffer.
-pub fn extract_seed_from_rgba(pixels: &[u8], width: u32, height: u32) -> [u8; 3] {
-    assert!(width > 0);
-    assert!(height > 0);
-    assert!(pixels.len() >= (width as usize) * (height as usize) * 4);
+pub fn extract_seed_from_rgba(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<[u8; 3], PaletteError> {
+    if width == 0 || height == 0 {
+        return Err(PaletteError::InvalidImage);
+    }
+    let min_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(PaletteError::InvalidImage)?;
+    if pixels.len() < min_bytes {
+        return Err(PaletteError::InvalidImage);
+    }
 
     let mut buckets = [HueBucket::default(); 360];
     let mut total_chroma_pixels: u64 = 0;
@@ -99,7 +102,7 @@ pub fn extract_seed_from_rgba(pixels: &[u8], width: u32, height: u32) -> [u8; 3]
     }
 
     if total_chroma_pixels == 0 {
-        return DEFAULT_SEED;
+        return Ok(DEFAULT_SEED);
     }
 
     // Score each hue bucket by excited proportion within a +/-15 degree window (Google Score spec).
@@ -124,7 +127,7 @@ pub fn extract_seed_from_rgba(pixels: &[u8], width: u32, height: u32) -> [u8; 3]
         }
     }
 
-    best_rgb
+    Ok(best_rgb)
 }
 
 fn rgb_to_hsv(r_u8: u8, g_u8: u8, b_u8: u8) -> (f64, f64, f64) {
@@ -160,12 +163,24 @@ mod tests {
     fn extract_seed_picks_dominant_vibrant_accent() {
         let mut img = [32, 34, 38, 255].repeat(160);
         img.extend([64, 140, 240, 255].repeat(96));
-        assert_eq!(extract_seed_from_rgba(&img, 16, 16), [64, 140, 240]);
+        assert_eq!(extract_seed_from_rgba(&img, 16, 16).unwrap(), [64, 140, 240]);
     }
 
     #[test]
     fn extract_seed_falls_back_to_default_for_grayscale() {
         let img = [100, 100, 100, 255].repeat(16);
-        assert_eq!(extract_seed_from_rgba(&img, 4, 4), DEFAULT_SEED);
+        assert_eq!(extract_seed_from_rgba(&img, 4, 4).unwrap(), DEFAULT_SEED);
+    }
+
+    #[test]
+    fn extract_seed_rejects_invalid_buffer() {
+        assert!(matches!(
+            extract_seed_from_rgba(&[], 0, 4),
+            Err(PaletteError::InvalidImage)
+        ));
+        assert!(matches!(
+            extract_seed_from_rgba(&[0u8; 4], 2, 2),
+            Err(PaletteError::InvalidImage)
+        ));
     }
 }

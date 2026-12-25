@@ -1,8 +1,7 @@
 --!strict
 
-local _, req = ...
-local fs = req("@hati/fs")
-local process = req("@hati/process")
+local fs = require("@hati/fs")
+local process = require("@hati/process")
 
 export type AppEntry = {
     id: string,
@@ -16,31 +15,36 @@ export type AppEntry = {
     keywords: string,
     terminal: boolean,
     path: string,
-    _name_lower: string,
-    _generic_lower: string,
-    _comment_lower: string,
-    _id_lower: string,
+}
+
+type IndexedApp = {
+    entry: AppEntry,
+    name_lower: string,
+    generic_lower: string,
+    comment_lower: string,
+    id_lower: string,
 }
 
 local apps = {}
 
+local cached_indexed: { IndexedApp }? = nil
 local cached_list: { AppEntry }? = nil
 
-function apps.fuzzy_score(needle: string, haystack_lower: string): number
+local function score_lower(needle: string, haystack: string): number
     local n_len = #needle
-    local h_len = #haystack_lower
+    local h_len = #haystack
     if n_len == 0 or h_len == 0 then
         return -1
     end
-    if haystack_lower == needle then
+    if haystack == needle then
         return 1000
     end
-    local pos = haystack_lower:find(needle, 1, true)
+    local pos = haystack:find(needle, 1, true)
     if pos ~= nil then
         if pos == 1 then
             return 900 - (h_len - n_len)
         end
-        local before = haystack_lower:byte(pos - 1)
+        local before = haystack:byte(pos - 1)
         if before == 32 or before == 45 or before == 95 or before == 46 then
             return 700 - pos
         end
@@ -54,7 +58,7 @@ function apps.fuzzy_score(needle: string, haystack_lower: string): number
     local last = 0
     local target = needle:byte(1)
     for i = 1, h_len do
-        if haystack_lower:byte(i) == target then
+        if haystack:byte(i) == target then
             if last > 0 and i ~= last + 1 then
                 gaps += 1
             end
@@ -72,6 +76,10 @@ function apps.fuzzy_score(needle: string, haystack_lower: string): number
     return 300 - gaps * 10 - (h_len - n_len)
 end
 
+function apps.fuzzy_score(needle: string, haystack: string): number
+    return score_lower(needle:lower(), haystack:lower())
+end
+
 local function search_dirs(): { string }
     local dirs: { string } = {}
     local home = fs.env("HOME")
@@ -85,7 +93,7 @@ local function search_dirs(): { string }
     return dirs
 end
 
-local function parse_desktop_file(id: string, full_path: string): AppEntry?
+local function parse_desktop_file(id: string, full_path: string): IndexedApp?
     local raw = fs.read(full_path)
     if not raw then return nil end
 
@@ -130,27 +138,29 @@ local function parse_desktop_file(id: string, full_path: string): AppEntry?
     local generic_name = fields.GenericName or ""
     local comment = fields.Comment or ""
     return {
-        id = id,
-        name = name,
-        generic_name = generic_name,
-        comment = comment,
-        exec = exec,
-        icon = fields.Icon or "",
-        wm_class = fields.StartupWMClass or "",
-        categories = cats,
-        keywords = (fields.Keywords or ""):lower(),
-        terminal = fields.Terminal == "true",
-        path = full_path,
-        _name_lower = name:lower(),
-        _generic_lower = generic_name:lower(),
-        _comment_lower = comment:lower(),
-        _id_lower = id:lower(),
+        entry = {
+            id = id,
+            name = name,
+            generic_name = generic_name,
+            comment = comment,
+            exec = exec,
+            icon = fields.Icon or "",
+            wm_class = fields.StartupWMClass or "",
+            categories = cats,
+            keywords = (fields.Keywords or ""):lower(),
+            terminal = fields.Terminal == "true",
+            path = full_path,
+        },
+        name_lower = name:lower(),
+        generic_lower = generic_name:lower(),
+        comment_lower = comment:lower(),
+        id_lower = id:lower(),
     }
 end
 
-local function scan(): { AppEntry }
+local function scan(): ({ IndexedApp }, { AppEntry })
     local seen: { [string]: boolean } = {}
-    local out: { AppEntry } = {}
+    local indexed: { IndexedApp } = {}
 
     for _, dir in ipairs(search_dirs()) do
         local entries = fs.list(dir)
@@ -160,74 +170,89 @@ local function scan(): { AppEntry }
                     seen[file] = true
                     local parsed = parse_desktop_file(file:sub(1, -9), dir .. "/" .. file)
                     if parsed then
-                        out[#out + 1] = parsed
+                        indexed[#indexed + 1] = parsed
                     end
                 end
             end
         end
     end
 
-    table.sort(out, function(a, b)
-        return a._name_lower < b._name_lower
+    table.sort(indexed, function(a: IndexedApp, b: IndexedApp)
+        return a.name_lower < b.name_lower
     end)
-    return out
+
+    local list: { AppEntry } = {}
+    for i, item in ipairs(indexed) do
+        list[i] = item.entry
+    end
+    return indexed, list
+end
+
+local function ensure_indexed(): { IndexedApp }
+    if cached_indexed == nil then
+        cached_indexed, cached_list = scan()
+    end
+    return cached_indexed :: { IndexedApp }
+end
+
+function apps.refresh(): { AppEntry }
+    local indexed, list = scan()
+    cached_indexed = indexed
+    cached_list = list
+    return list
 end
 
 function apps.list(): { AppEntry }
     if cached_list == nil then
-        cached_list = scan()
+        ensure_indexed()
     end
-    return cached_list :: { AppEntry }
-end
-
-function apps.refresh(): { AppEntry }
-    cached_list = scan()
     return cached_list :: { AppEntry }
 end
 
 function apps.search(query: string, limit: number?): { AppEntry }
-    local all = apps.list()
+    local indexed = ensure_indexed()
     local max_n = limit or 24
     local q = query:lower():gsub("^%s+", ""):gsub("%s+$", "")
     if #q == 0 then
         local slice: { AppEntry } = {}
-        for i = 1, math.min(#all, max_n) do
-            slice[i] = all[i]
+        for i = 1, math.min(#indexed, max_n) do
+            slice[i] = indexed[i].entry
         end
         return slice
     end
 
-    local scored: { { app: AppEntry, score: number } } = {}
-    for _, entry in ipairs(all) do
-        local best = apps.fuzzy_score(q, entry._name_lower)
-        local g = apps.fuzzy_score(q, entry._generic_lower)
+    type Match = { item: IndexedApp, score: number }
+    local scored: { Match } = {}
+    for _, item in ipairs(indexed) do
+        local best = score_lower(q, item.name_lower)
+        local g = score_lower(q, item.generic_lower)
         if g > 0 then
             best = math.max(best, g * 0.8)
         end
-        local kw = apps.fuzzy_score(q, entry.keywords)
+        local kw = score_lower(q, item.entry.keywords)
         if kw > 0 then
             best = math.max(best, kw * 0.7)
         end
-        local id_s = apps.fuzzy_score(q, entry._id_lower)
+        local id_s = score_lower(q, item.id_lower)
         if id_s > 0 then
             best = math.max(best, id_s * 0.6)
         end
-        if best <= 0 and entry._comment_lower:find(q, 1, true) ~= nil then
+        if best <= 0 and item.comment_lower:find(q, 1, true) ~= nil then
             best = 120
         end
         if best > 0 then
-            scored[#scored + 1] = { app = entry, score = best }
+            scored[#scored + 1] = { item = item, score = best }
         end
     end
 
-    table.sort(scored, function(a, b)
+    table.sort(scored, function(a: Match, b: Match)
         if a.score ~= b.score then return a.score > b.score end
-        return a.app._name_lower < b.app._name_lower
+        return a.item.name_lower < b.item.name_lower
     end)
 
     local out: { AppEntry } = {}
     for i = 1, math.min(#scored, max_n) do
-        out[i] = scored[i].app
+        out[i] = scored[i].item.entry
     end
     return out
 end

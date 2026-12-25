@@ -15,11 +15,11 @@ use crate::runtime::Waker;
 const IMAGE_BUDGET_BYTES_MAX: usize = 96 * 1024 * 1024;
 const IMAGE_ENTRIES_MAX: usize = 256;
 const FAILED_IMAGES_MAX: usize = 2048;
+const FONT_PATHS_MAX: usize = 256;
 const UPLOAD_BATCH_MAX: usize = 2;
 const PIXMAPS_MAX: usize = 128;
 const PIXMAP_DIM_PX_MAX: u32 = 8192;
 const SVG_RECYCLE_THRESHOLD: usize = 512;
-const PIXMAP_KEY_HASH_SEED: u64 = 0x5049_584d_4150_5f31;
 
 pub const PIXMAP_URI_PREFIX: &str = "pixmap://";
 
@@ -45,11 +45,16 @@ pub enum AssetError {
     InvalidPixmap,
 }
 
+struct PixmapTexture {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 struct MemoryPixmap {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
-    revision: u64,
+    gpu: Option<PixmapTexture>,
 }
 
 pub enum AcquireImageResult {
@@ -74,8 +79,7 @@ pub struct UiAssets {
     image_loader: Option<AsyncImageLoader>,
     images_dirty: Arc<AtomicBool>,
     failed_images: HashSet<u64>,
-    pixmaps: HashMap<u64, MemoryPixmap>,
-    pixmap_revision: u64,
+    pixmaps: HashMap<String, MemoryPixmap>,
 }
 
 impl UiAssets {
@@ -95,7 +99,6 @@ impl UiAssets {
             images_dirty: Arc::new(AtomicBool::new(false)),
             failed_images: HashSet::new(),
             pixmaps: HashMap::new(),
-            pixmap_revision: 0,
         }
     }
 
@@ -106,40 +109,35 @@ impl UiAssets {
     pub fn set_base_dir(&mut self, dir: &str) {
         self.base_dir.clear();
         self.base_dir.push_str(dir);
-    }
-
-    pub fn base_dir(&self) -> &str {
-        &self.base_dir
+        self.font_paths.clear();
     }
 
     /// Releases GPU-owned textures before destroying the WebGPU device.
     pub fn release_gpu(&mut self) {
         self.tex_cache.clear();
+        for pixmap in self.pixmaps.values_mut() {
+            pixmap.gpu = None;
+        }
     }
 
     pub fn ensure_fonts(&mut self) -> &mut FontAtlas {
-        if self.fonts.is_none() {
+        let default_font = &mut self.default_font;
+        self.fonts.get_or_insert_with(|| {
             let mut atlas = FontAtlas::new_with_system_fonts(2048);
-            fontconfig::load_fallback_chain(&mut atlas, &mut self.default_font);
-            if self.default_font.is_none() {
-                self.default_font = Some(0);
-            }
-            self.fonts = Some(atlas);
-        }
-        self.fonts.as_mut().unwrap()
+            fontconfig::load_fallback_chain(&mut atlas, default_font);
+            atlas
+        })
     }
 
     pub fn load_font_file(&mut self, raw_path: &str) -> Result<FontId, mani::ui::font::FontError> {
         let resolved = self.resolve_path(raw_path);
-        let fonts = self.ensure_fonts();
-        let id = fonts.load_font_file(&resolved)?;
-        if self.default_font.is_none() {
-            self.default_font = Some(id);
-        }
+        let id = self.ensure_fonts().load_font_file(&resolved)?;
+        self.default_font.get_or_insert(id);
         Ok(id)
     }
 
     pub fn resolve_font(&mut self, opt_path: Option<&str>) -> Option<FontId> {
+        let _ = self.ensure_fonts();
         if let Some(path) = opt_path
             && !path.is_empty()
         {
@@ -147,6 +145,9 @@ impl UiAssets {
                 return cached.or(self.default_font);
             }
             let loaded = self.load_font_spec(path);
+            if self.font_paths.len() >= FONT_PATHS_MAX {
+                self.font_paths.clear();
+            }
             self.font_paths.insert(path.to_string(), loaded);
             if loaded.is_some() {
                 return loaded;
@@ -170,17 +171,14 @@ impl UiAssets {
         } else {
             fontconfig::resolve_font_family(raw_file)?
         };
-        let fonts = self.fonts.as_mut()?;
-        fonts
+        self.fonts
+            .as_mut()?
             .load_font_file_with_variations(&file_path, &variations)
             .ok()
     }
 
     pub fn ensure_svgs(&mut self) -> &mut SvgCache {
-        if self.svgs.is_none() {
-            self.svgs = Some(SvgCache::new(2048));
-        }
-        self.svgs.as_mut().unwrap()
+        self.svgs.get_or_insert_with(|| SvgCache::new(2048))
     }
 
     pub fn clear_svgs(&mut self) {
@@ -218,8 +216,7 @@ impl UiAssets {
 
     /// Looks up a GPU-cached image or queues an async background decode without blocking.
     pub fn acquire_image_gpu(&mut self, raw_path: &str, max_dim_px: u32) -> AcquireImageResult {
-        assert!(max_dim_px > 0);
-        if raw_path.is_empty() {
+        if max_dim_px == 0 || raw_path.is_empty() {
             return AcquireImageResult::Failed;
         }
 
@@ -245,6 +242,10 @@ impl UiAssets {
             return AcquireImageResult::Loading;
         }
         AcquireImageResult::Failed
+    }
+
+    pub fn images_dirty(&self) -> bool {
+        self.image_loader.is_some() && self.images_dirty.load(Ordering::Acquire)
     }
 
     /// Uploads a bounded batch of decoded images to GPU VRAM. Returns true if any finished.
@@ -279,10 +280,10 @@ impl UiAssets {
                     img.height,
                     &img.pixels,
                 );
-                changed = true;
             } else {
                 self.record_failed_image(item.key_hash);
             }
+            changed = true;
         }
         changed
     }
@@ -313,8 +314,7 @@ impl UiAssets {
             return Err(AssetError::InvalidPixmapData);
         }
 
-        let key_hash = pixmap_key_hash(key);
-        if !self.pixmaps.contains_key(&key_hash) && self.pixmaps.len() >= PIXMAPS_MAX {
+        if !self.pixmaps.contains_key(key) && self.pixmaps.len() >= PIXMAPS_MAX {
             return Err(AssetError::PixmapLimitReached);
         }
 
@@ -323,14 +323,14 @@ impl UiAssets {
             PixmapFormat::Argb => convert_argb_to_rgba(&raw_bytes[..byte_count]),
         };
 
-        self.pixmap_revision += 1;
+        // Replacing an existing entry drops its previous GPU texture immediately.
         self.pixmaps.insert(
-            key_hash,
+            key.to_string(),
             MemoryPixmap {
                 width,
                 height,
                 pixels,
-                revision: self.pixmap_revision,
+                gpu: None,
             },
         );
         Ok(())
@@ -340,36 +340,23 @@ impl UiAssets {
         if key.is_empty() {
             return;
         }
-        self.pixmaps.remove(&pixmap_key_hash(key));
+        self.pixmaps.remove(key);
     }
 
     pub fn acquire_pixmap_gpu(&mut self, device: &Device, raw_path: &str) -> AcquireImageResult {
         if raw_path.is_empty() {
             return AcquireImageResult::Failed;
         }
-        let key_hash = pixmap_key_hash(raw_path);
-        let Some(entry) = self.pixmaps.get(&key_hash) else {
+        let Some(entry) = self.pixmaps.get_mut(raw_path) else {
             return AcquireImageResult::Failed;
         };
-        let tex_key = pixmap_texture_hash(key_hash, entry.revision);
-        if let Some(cached) = self.tex_cache.get(tex_key) {
-            return AcquireImageResult::Ready {
-                view: cached.view.clone(),
-                width: cached.width,
-                height: cached.height,
-            };
-        }
-        let uploaded = self.tex_cache.put_rgba(
-            device,
-            tex_key,
-            entry.width,
-            entry.height,
-            &entry.pixels,
-        );
+        let gpu = entry
+            .gpu
+            .get_or_insert_with(|| upload_pixmap_texture(device, entry.width, entry.height, &entry.pixels));
         AcquireImageResult::Ready {
-            view: uploaded.view.clone(),
-            width: uploaded.width,
-            height: uploaded.height,
+            view: gpu.view.clone(),
+            width: entry.width,
+            height: entry.height,
         }
     }
 
@@ -389,12 +376,18 @@ impl UiAssets {
         crop_h: u32,
         block_px: u32,
     ) -> Result<(), AssetError> {
+        if dst_uri.is_empty() {
+            return Err(AssetError::InvalidPixmapKey);
+        }
+        if !self.pixmaps.contains_key(dst_uri) && self.pixmaps.len() >= PIXMAPS_MAX {
+            return Err(AssetError::PixmapLimitReached);
+        }
         if crop_w == 0 || crop_h == 0 {
             return Err(AssetError::InvalidPixmap);
         }
         let src = self
             .pixmaps
-            .get(&pixmap_key_hash(src_uri))
+            .get(src_uri)
             .ok_or(AssetError::PixmapNotFound)?;
         if crop_x >= src.width || crop_y >= src.height {
             return Err(AssetError::InvalidPixmap);
@@ -456,30 +449,63 @@ impl UiAssets {
     }
 
     fn resolve_path(&self, raw_path: &str) -> PathBuf {
-        let p = Path::new(raw_path);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            Path::new(&self.base_dir).join(p)
-        }
+        Path::new(&self.base_dir).join(raw_path)
     }
 }
 
-fn fnv1a_64(seed: u64, bytes: &[u8]) -> u64 {
+fn upload_pixmap_texture(
+    device: &Device,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> PixmapTexture {
+    let texture = device.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hati-pixmap"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    device.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    PixmapTexture {
+        _texture: texture,
+        view,
+    }
+}
+
+pub(crate) fn fnv1a_64(seed: u64, bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ seed;
     for &b in bytes {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
-}
-
-fn pixmap_key_hash(key: &str) -> u64 {
-    fnv1a_64(PIXMAP_KEY_HASH_SEED, key.as_bytes())
-}
-
-fn pixmap_texture_hash(key_hash: u64, revision: u64) -> u64 {
-    fnv1a_64(revision, &key_hash.to_le_bytes())
 }
 
 fn convert_argb_to_rgba(source: &[u8]) -> Vec<u8> {
@@ -556,25 +582,23 @@ mod tests {
             .register_pixmap("pixmap://tray/test", 2, 1, &argb, PixmapFormat::Argb)
             .expect("register");
 
-        let key_hash = pixmap_key_hash("pixmap://tray/test");
-        let first = &assets.pixmaps[&key_hash];
+        let first = &assets.pixmaps["pixmap://tray/test"];
         assert_eq!(first.width, 2);
         assert_eq!(first.height, 1);
         assert_eq!(
             first.pixels,
             vec![0x11, 0x22, 0x33, 0x80, 0xaa, 0xbb, 0xcc, 0xff]
         );
-        let rev1 = first.revision;
 
         let rgba = [0x01, 0x02, 0x03, 0x04];
         assets
             .register_pixmap("pixmap://tray/test", 1, 1, &rgba, PixmapFormat::Rgba)
             .expect("replace");
-        let second = &assets.pixmaps[&key_hash];
-        assert!(second.revision > rev1);
+        let second = &assets.pixmaps["pixmap://tray/test"];
+        assert_eq!(second.width, 1);
         assert_eq!(second.pixels, rgba);
 
         assets.unregister_pixmap("pixmap://tray/test");
-        assert!(!assets.pixmaps.contains_key(&key_hash));
+        assert!(!assets.pixmaps.contains_key("pixmap://tray/test"));
     }
 }

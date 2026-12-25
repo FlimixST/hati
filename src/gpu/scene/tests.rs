@@ -14,7 +14,7 @@ fn luau_scene_api_configures_world_lights_viewport_and_window_backdrop() {
         local light = assert(s:light({ kind = "point" }))
         assert(light:remove())
 
-        local missing, merr = s:add("nonexistent.glb")
+        local missing, merr = s:model("nonexistent.glb")
         assert(missing == nil and type(merr) == "string")
 
         local g, gerr = s:group({ pos = { 1, 2, 3 }, rot = { 10, 20, 30 }, scale = { 2, 3, 4 } })
@@ -113,7 +113,7 @@ fn async_load_reports_missing_model_through_pump() {
             r#"
         local s = require("@hati/scene").new()
         local result = {}
-        assert(s:add_async("nonexistent_async_model.glb", function(node, err)
+        assert(s:model_async("nonexistent_async_model.glb", function(node, err)
             result.failed = node == nil and type(err) == "string"
         end))
         return result
@@ -213,4 +213,77 @@ fn cache_retains_pinned_models_and_rejects_stale_keys() {
     assert!(gpu.cached_model(&released).is_none());
     assert!(gpu.cached_model(&pins[0].key).is_some());
     assert_eq!(gpu.static_models.len(), MAX_STATIC_MODELS);
+}
+
+#[test]
+fn rgb_color_parsing_treats_low_byte_values_as_0_to_255() {
+    let rt = test_runtime();
+    let tbl = rt.lua.create_table().unwrap();
+    let c = rt.lua.create_table().unwrap();
+    c.raw_set(1, 1).unwrap();
+    c.raw_set(2, 1).unwrap();
+    c.raw_set(3, 1).unwrap();
+    tbl.raw_set("color", c).unwrap();
+
+    let rgba = lua_args::tbl_rgba(&tbl, "color").unwrap();
+    assert!((rgba[0] - 1.0 / 255.0).abs() < 1e-6);
+    assert!((rgba[1] - 1.0 / 255.0).abs() < 1e-6);
+    assert!((rgba[2] - 1.0 / 255.0).abs() < 1e-6);
+    assert_eq!(rgba[3], 1.0);
+}
+
+#[test]
+fn tint_emissive_strength_does_not_accumulate_and_child_look_at_uses_world_pose() {
+    let mut rt = test_runtime();
+    rt.load_and_run_buffer(
+        r##"
+        local scene = require("@hati/scene")
+        local s = scene.new()
+
+        local parent = assert(s:group({ pos = { 10, 0, 0 }, rot = { 0, 90, 0 } }))
+        local child = assert(s:group({ pos = { 0, 0, 2 }, parent = parent }))
+        child:look_at(12, 0, 10)
+        local pitch, yaw, roll = child:get_rot()
+        assert(math.abs(pitch) < 0.01)
+        assert(math.abs(yaw + 90) < 0.01)
+        assert(roll == 0)
+
+        child:tint({ emissive = "#ff0000", emissive_strength = 2.0 })
+        child:tint({ emissive_strength = 0.0 })
+        child:tint({ emissive_strength = 3.0 })
+
+        local ok, err = s:msaa(2)
+        assert(ok == nil or ok == s)
+
+        local native = require("@hati/_scene")
+        local mok, merr = native.set_msaa(s._id, 2)
+        assert(mok == nil and type(merr) == "string")
+        local pok, perr = native.set_physics(s._id)
+        assert(pok == nil and type(perr) == "string")
+        assert(s:raycast({ 0, 0, 0 }, { 0, 0, 0 }, 10) == nil)
+        "##,
+        "@test_scene_regressions",
+    )
+    .expect("regression script");
+
+    let mgr = rt.scenes.borrow();
+    let scene = mgr.scenes.values().next().unwrap();
+    let child_node = scene
+        .nodes
+        .values()
+        .find(|n| n.inst_emissive_strength == 3.0)
+        .unwrap();
+    let wn = scene.world.get_node(child_node.world_node).unwrap();
+    assert!((wn.emissive_add[0] - 3.0).abs() < 1e-5);
+    assert_eq!(wn.emissive_add[1], 0.0);
+    assert_eq!(wn.emissive_add[2], 0.0);
+}
+
+#[test]
+fn unused_mesh_shader_does_not_keep_scene_rendering() {
+    let mut scene = SceneInstance::new();
+    scene.last_render_frame = 1;
+    scene.backdrop_last_rev = scene.revision;
+    scene.mesh_shaders.push(42);
+    assert!(!scene.needs_frame());
 }

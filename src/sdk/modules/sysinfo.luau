@@ -1,9 +1,8 @@
 --!strict
 
-local _, req = ...
-local fs = req("@hati/fs")
-local state = req("@hati/state")
-local time = req("@hati/time")
+local fs = require("@hati/fs")
+local state = require("@hati/state")
+local time = require("@hati/time")
 
 export type RamInfo = {
     total_mb: number,
@@ -14,7 +13,7 @@ export type RamInfo = {
 export type SysSnapshot = {
     cpu: number,
     cores: { number },
-    temp_c: number,
+    temp_c: number?,
     ram: number,
     ram_used_gb: number,
     ram_free_gb: number,
@@ -33,11 +32,13 @@ export type SysSnapshot = {
     uptime_s: number,
 }
 
-local function empty_snapshot(): SysSnapshot
+export type SysState = SysSnapshot
+
+local function empty_state(): SysSnapshot
     return {
         cpu = 0,
         cores = {},
-        temp_c = -1,
+        temp_c = nil,
         ram = 0,
         ram_used_gb = 0,
         ram_free_gb = 0,
@@ -60,10 +61,10 @@ end
 local sysinfo = {}
 
 local cpu_sig = state.signal(0)
-local ram_sig = state.signal({ total_mb = 0, used_mb = 0, percent = 0 } :: RamInfo)
+local ram_sig: state.Signal<RamInfo> = state.signal({ total_mb = 0, used_mb = 0, percent = 0 })
 local temp_sig = state.signal(nil :: number?)
 local uptime_sig = state.signal(0)
-local snapshot_sig = state.signal(empty_snapshot())
+local state_sig = state.signal(empty_state())
 
 local prev_total = 0
 local prev_idle = 0
@@ -75,7 +76,7 @@ local prev_net_t = 0
 local thermal_path: string? = nil
 local thermal_probed = false
 local disk_tick = 0
-local disk_ratio = 0
+local disk_pct = 0
 local disk_used_gb = 0
 local disk_free_gb = 0
 local disk_total_gb = 0
@@ -122,10 +123,10 @@ end
 local function sample_cpu_and_cores(): (number, { number })
     local raw = fs.read("/proc/stat")
     if raw == nil then
-        local cur = snapshot_sig:peek()
+        local cur = state_sig:peek()
         return cur.cpu, cur.cores
     end
-    local cpu_ratio = snapshot_sig:peek().cpu
+    local cpu_pct = state_sig:peek().cpu
     local cores: { number } = {}
     local core_idx = 0
 
@@ -147,8 +148,9 @@ local function sample_cpu_and_cores(): (number, { number })
                 end
                 if c4 == " " or c4 == "\t" then
                     if prev_total > 0 and total > prev_total then
-                        cpu_ratio = math.clamp(1.0 - (idle - prev_idle) / (total - prev_total), 0, 1)
-                        cpu_sig:set(math.clamp(math.floor(cpu_ratio * 100 + 0.5), 0, 100))
+                        local ratio = math.clamp(1.0 - (idle - prev_idle) / (total - prev_total), 0, 1)
+                        cpu_pct = math.clamp(math.floor(ratio * 100 + 0.5), 0, 100)
+                        cpu_sig:set(cpu_pct)
                     end
                     prev_total = total
                     prev_idle = idle
@@ -157,7 +159,7 @@ local function sample_cpu_and_cores(): (number, { number })
                     local pt = prev_core_total[core_idx] or 0
                     local pi = prev_core_idle[core_idx] or 0
                     local load = if pt > 0 and total > pt
-                        then math.clamp(1.0 - (idle - pi) / (total - pt), 0, 1)
+                        then math.clamp(math.floor((1.0 - (idle - pi) / (total - pt)) * 100 + 0.5), 0, 100)
                         else 0
                     prev_core_total[core_idx] = total
                     prev_core_idle[core_idx] = idle
@@ -169,7 +171,7 @@ local function sample_cpu_and_cores(): (number, { number })
         end
     end
 
-    return cpu_ratio, cores
+    return cpu_pct, cores
 end
 
 local function sample_mem(): (number, number, number, number, number, number, number)
@@ -179,51 +181,51 @@ local function sample_mem(): (number, number, number, number, number, number, nu
     end
     local total_kb = tonumber(raw:match("MemTotal:%s+(%d+)")) or 0
     local avail_kb = tonumber(raw:match("MemAvailable:%s+(%d+)"))
-    if avail_kb == nil then
-        local free_kb = tonumber(raw:match("MemFree:%s+(%d+)")) or 0
-        local buffers_kb = tonumber(raw:match("Buffers:%s+(%d+)")) or 0
-        local cached_kb = tonumber(raw:match("Cached:%s+(%d+)")) or 0
-        avail_kb = free_kb + buffers_kb + cached_kb
-    end
+        or (tonumber(raw:match("MemFree:%s+(%d+)")) or 0)
+            + (tonumber(raw:match("Buffers:%s+(%d+)")) or 0)
+            + (tonumber(raw:match("Cached:%s+(%d+)")) or 0)
     local swap_total = tonumber(raw:match("SwapTotal:%s+(%d+)")) or 0
     local swap_free = tonumber(raw:match("SwapFree:%s+(%d+)")) or 0
 
+    local ram_pct = 0
     if total_kb > 0 then
-        local used_kb = math.max(0, total_kb - (avail_kb :: number))
+        local used_kb = math.max(0, total_kb - avail_kb)
         local total_mb = math.floor(total_kb / 1024 + 0.5)
         local used_mb = math.floor(used_kb / 1024 + 0.5)
-        local pct = math.clamp(math.floor((used_kb / total_kb) * 100 + 0.5), 0, 100)
-        ram_sig:set({ total_mb = total_mb, used_mb = used_mb, percent = pct })
+        ram_pct = math.clamp(math.floor((used_kb / total_kb) * 100 + 0.5), 0, 100)
+        ram_sig:set({ total_mb = total_mb, used_mb = used_mb, percent = ram_pct })
     end
 
-    local ram_ratio = if total_kb > 0 then math.clamp(1.0 - (avail_kb :: number) / total_kb, 0, 1) else 0
     local ram_total_gb = total_kb / 1048576.0
-    local ram_free_gb = (avail_kb :: number) / 1048576.0
+    local ram_free_gb = avail_kb / 1048576.0
     local ram_used_gb = math.max(0, ram_total_gb - ram_free_gb)
-    local swap_ratio = if swap_total > 0 then math.clamp(1.0 - swap_free / swap_total, 0, 1) else 0
+    local swap_pct = if swap_total > 0 then math.clamp(math.floor((1.0 - swap_free / swap_total) * 100 + 0.5), 0, 100) else 0
     local swap_total_gb = swap_total / 1048576.0
     local swap_used_gb = math.max(0, (swap_total - swap_free) / 1048576.0)
-    return ram_ratio, ram_used_gb, ram_free_gb, ram_total_gb, swap_ratio, swap_used_gb, swap_total_gb
+    return ram_pct, ram_used_gb, ram_free_gb, ram_total_gb, swap_pct, swap_used_gb, swap_total_gb
 end
 
-local function sample_temp(): number
+local function sample_temp(): number?
     if not thermal_probed then
         thermal_probed = true
         thermal_path = find_temp_path()
     end
     if thermal_path == nil then
-        return -1
+        temp_sig:set(nil)
+        return nil
     end
     local raw = fs.read(thermal_path)
     if raw == nil then
-        return -1
+        temp_sig:set(nil)
+        return nil
     end
     local milli = tonumber(raw:match("%-?%d+"))
     if milli == nil then
-        return -1
+        temp_sig:set(nil)
+        return nil
     end
-    local deg = milli / 1000.0
-    temp_sig:set(math.floor(deg + 0.5))
+    local deg = math.floor(milli / 1000.0 + 0.5)
+    temp_sig:set(deg)
     return deg
 end
 
@@ -283,8 +285,8 @@ local function sample_uptime(): number
     if raw == nil then
         return 0
     end
-    local secs = tonumber(raw:match("^[%d%.]+")) or 0
-    uptime_sig:set(math.floor(secs))
+    local secs = math.floor(tonumber(raw:match("^[%d%.]+")) or 0)
+    uptime_sig:set(secs)
     return secs
 end
 
@@ -297,7 +299,8 @@ local function refresh_disk()
     local used_b = vfs.used
     local avail_b = vfs.avail
     local denom = used_b + avail_b
-    disk_ratio = if denom > 0 then math.clamp(used_b / denom, 0, 1) else math.clamp(used_b / total_b, 0, 1)
+    local ratio = if denom > 0 then math.clamp(used_b / denom, 0, 1) else math.clamp(used_b / total_b, 0, 1)
+    disk_pct = math.clamp(math.floor(ratio * 100 + 0.5), 0, 100)
     disk_total_gb = total_b / 1073741824.0
     disk_used_gb = used_b / 1073741824.0
     disk_free_gb = avail_b / 1073741824.0
@@ -316,7 +319,7 @@ local function sample_all()
         refresh_disk()
     end
 
-    snapshot_sig:set({
+    state_sig:set({
         cpu = cpu,
         cores = cores,
         temp_c = temp_c,
@@ -327,7 +330,7 @@ local function sample_all()
         swap = swap,
         swap_used_gb = swap_used,
         swap_total_gb = swap_total,
-        disk = disk_ratio,
+        disk = disk_pct,
         disk_used_gb = disk_used_gb,
         disk_free_gb = disk_free_gb,
         disk_total_gb = disk_total_gb,
@@ -349,7 +352,7 @@ sysinfo.cpu = state.lazy(cpu_sig, ensure_running)
 sysinfo.ram = state.lazy(ram_sig, ensure_running)
 sysinfo.temp = state.lazy(temp_sig, ensure_running)
 sysinfo.uptime = state.lazy(uptime_sig, ensure_running)
-sysinfo.snapshot = state.lazy(snapshot_sig, ensure_running)
+sysinfo.state = state.lazy(state_sig, ensure_running)
 
 function sysinfo.set_interval(ms: number)
     interval_ms = math.max(250, math.floor(ms))
@@ -361,6 +364,10 @@ end
 
 function sysinfo.refresh()
     sample_all()
+end
+
+function sysinfo.start()
+    ensure_running()
 end
 
 function sysinfo.stop()

@@ -21,8 +21,8 @@ export type Player = {
 
 export type Mpris = {
     player: state.ReadonlySignal<Player?>,
-    data: state.ReadonlySignal<Player>,
     players: state.ReadonlySignal<{ Player }>,
+    available: state.ReadonlySignal<boolean>,
     play_pause: (player_name: string?) -> boolean,
     next: (player_name: string?) -> boolean,
     previous: (player_name: string?) -> boolean,
@@ -33,4 +33,4 @@ export type Mpris = {
     stop: () -> (),
 }
 
-return (nil :: any) :: Mpris
+return {} :: Mpris

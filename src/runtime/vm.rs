@@ -1,7 +1,7 @@
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, RegistryKey, Result as LuaResult, Value};
 
 /// Strips UTF-8 BOM and a leading shebang line before compiling Luau source.
-pub fn strip_header(source: &str) -> &str {
+pub(crate) fn strip_header(source: &str) -> &str {
     let s = source.strip_prefix('\u{feff}').unwrap_or(source);
     if s.starts_with("#!") {
         match s.find('\n') {
@@ -21,8 +21,12 @@ pub fn nil_err(lua: &Lua, msg: impl AsRef<str>) -> LuaResult<MultiValue> {
 
 /// Invokes a stored registry callback, logging errors instead of unwinding into the event loop.
 pub fn call_registry(lua: &Lua, key: &RegistryKey, args: impl IntoLuaMulti, label: &str) -> bool {
-    let Ok(func) = lua.registry_value::<Function>(key) else {
-        return false;
+    let func = match lua.registry_value::<Function>(key) {
+        Ok(f) => f,
+        Err(err) => {
+            log::error!("{label}: registry lookup failed: {err}");
+            return false;
+        }
     };
     if let Err(err) = func.call::<()>(args) {
         log::error!("{label}: {err}");

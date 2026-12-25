@@ -3,7 +3,7 @@
 export type ChildProcess = {
     write: (self: ChildProcess, data: string) -> boolean,
     close_stdin: (self: ChildProcess) -> (),
-    kill: (self: ChildProcess, signal: number?) -> (),
+    kill: (self: ChildProcess, signal: number?) -> (boolean?, string?),
 }
 
 export type ExecResult = {
@@ -27,4 +27,4 @@ export type Process = {
     exec: (argv: { string }, callback: (ok: boolean, result: ExecResult) -> ()) -> (boolean?, string?),
 }
 
-return (nil :: any) :: Process
+return {} :: Process

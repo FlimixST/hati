@@ -10,7 +10,7 @@ export type NotificationAction = {
 export type Notification = {
     id: number,
     app_name: string,
-    app_icon: string,
+    icon: string,
     summary: string,
     body: string,
     urgency: number,
@@ -23,7 +23,8 @@ export type Notifications = {
     list: state.ReadonlySignal<{ Notification }>,
     history: state.ReadonlySignal<{ Notification }>,
     dnd: state.ReadonlySignal<boolean>,
-    start: () -> boolean,
+    available: state.ReadonlySignal<boolean>,
+    start: () -> (boolean, string?),
     dismiss: (id: number) -> (),
     dismiss_all: () -> (),
     invoke: (id: number, action_key: string) -> (),
@@ -31,4 +32,4 @@ export type Notifications = {
     clear_history: () -> (),
 }
 
-return (nil :: any) :: Notifications
+return {} :: Notifications

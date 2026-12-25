@@ -21,15 +21,6 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_m
 
 use crate::platform::types::{OutputInfo, WmSnapshot, WmWindow, WmWorkspace};
 
-#[derive(Debug, Clone, Copy)]
-pub struct WorkspaceGroupData(pub usize);
-
-#[derive(Debug, Clone, Copy)]
-pub struct WorkspaceHandleData(pub usize);
-
-#[derive(Debug, Clone, Copy)]
-pub struct ForeignToplevelData(pub u32);
-
 struct WorkspaceGroupEntry {
     handle: ExtWorkspaceGroupHandleV1,
     outputs: Vec<WlOutput>,
@@ -43,7 +34,6 @@ struct WorkspaceEntry {
     active: bool,
     urgent: bool,
     hidden: bool,
-    coords: Vec<u32>,
 }
 
 impl WorkspaceEntry {
@@ -64,8 +54,6 @@ struct ToplevelEntry {
     output: Option<WlOutput>,
     activated: bool,
     fullscreen: bool,
-    minimized: bool,
-    maximized: bool,
 }
 
 /// Wayland compositor state tracker backed by `ext-workspace-v1` and
@@ -100,14 +88,31 @@ impl WmTracker {
     }
 
     pub fn bind_workspace_manager(&mut self, mgr: ExtWorkspaceManagerV1) {
+        self.clear_workspaces();
         if let Some(old) = self.workspace_mgr.replace(mgr) {
             old.stop();
         }
     }
 
     pub fn bind_toplevel_manager(&mut self, mgr: ZwlrForeignToplevelManagerV1) {
+        self.clear_toplevels();
         if let Some(old) = self.toplevel_mgr.replace(mgr) {
             old.stop();
+        }
+    }
+
+    fn clear_workspaces(&mut self) {
+        for group in self.groups.drain(..).flatten() {
+            group.handle.destroy();
+        }
+        for ws in self.workspaces.drain(..).flatten() {
+            ws.handle.destroy();
+        }
+    }
+
+    fn clear_toplevels(&mut self) {
+        for tl in self.toplevels.drain(..) {
+            tl.handle.destroy();
         }
     }
 
@@ -121,31 +126,13 @@ impl WmTracker {
         d
     }
 
-    pub fn deinit(&mut self) {
-        for group in self.groups.drain(..).flatten() {
-            group.handle.destroy();
-        }
-        for ws in self.workspaces.drain(..).flatten() {
-            ws.handle.destroy();
-        }
-        for tl in self.toplevels.drain(..) {
-            tl.handle.destroy();
-        }
-        if let Some(mgr) = self.workspace_mgr.take() {
-            mgr.stop();
-        }
-        if let Some(mgr) = self.toplevel_mgr.take() {
-            mgr.stop();
-        }
-        self.dirty = false;
-    }
-
     pub fn activate_workspace(&self, target: &str) -> bool {
         let Some(mgr) = &self.workspace_mgr else {
             return false;
         };
         let target_num = target.parse::<usize>().ok();
         let mut visible_idx: usize = 0;
+        let mut idx_fallback = None;
 
         for ws in self.workspaces.iter().flatten() {
             if ws.hidden {
@@ -154,12 +141,19 @@ impl WmTracker {
             visible_idx += 1;
             let by_name = ws.label() == target;
             let by_id = !ws.id.is_empty() && ws.id == target;
-            let by_idx = target_num == Some(visible_idx);
-            if by_name || by_id || by_idx {
+            if by_name || by_id {
                 ws.handle.activate();
                 mgr.commit();
                 return true;
             }
+            if target_num == Some(visible_idx) && idx_fallback.is_none() {
+                idx_fallback = Some(&ws.handle);
+            }
+        }
+        if let Some(handle) = idx_fallback {
+            handle.activate();
+            mgr.commit();
+            return true;
         }
         false
     }
@@ -177,13 +171,6 @@ impl WmTracker {
         false
     }
 
-    pub fn activate_window_id(&self, id: &str, seat: Option<&WlSeat>) -> bool {
-        let Ok(num) = id.parse::<u32>() else {
-            return false;
-        };
-        self.activate_toplevel(num, seat)
-    }
-
     pub fn close_toplevel(&self, id: u32) -> bool {
         for tl in &self.toplevels {
             if tl.id == id {
@@ -194,24 +181,17 @@ impl WmTracker {
         false
     }
 
-    pub fn close_window_id(&self, id: &str) -> bool {
-        let Ok(num) = id.parse::<u32>() else {
-            return false;
-        };
-        self.close_toplevel(num)
-    }
-
     pub fn snapshot(
         &self,
         outputs: &[OutputInfo],
-        output_names_by_id: &HashMap<wayland_client::backend::ObjectId, String>,
+        output_names_by_id: &HashMap<u32, String>,
     ) -> WmSnapshot {
         let mut ws_output: HashMap<usize, String> = HashMap::new();
         for group in self.groups.iter().flatten() {
             let out_name = group
                 .outputs
                 .first()
-                .and_then(|o| output_names_by_id.get(&o.id()))
+                .and_then(|o| output_names_by_id.get(&o.id().protocol_id()))
                 .cloned()
                 .unwrap_or_default();
             if !out_name.is_empty() {
@@ -235,7 +215,6 @@ impl WmTracker {
                 active: ws.active,
                 urgent: ws.urgent,
                 hidden: ws.hidden,
-                coords: ws.coords.clone(),
             });
         }
 
@@ -244,7 +223,7 @@ impl WmTracker {
             let out_name = tl
                 .output
                 .as_ref()
-                .and_then(|o| output_names_by_id.get(&o.id()))
+                .and_then(|o| output_names_by_id.get(&o.id().protocol_id()))
                 .cloned()
                 .unwrap_or_default();
             windows.push(WmWindow {
@@ -253,8 +232,6 @@ impl WmTracker {
                 title: tl.title.clone(),
                 output: out_name,
                 activated: tl.activated,
-                maximized: tl.maximized,
-                minimized: tl.minimized,
                 fullscreen: tl.fullscreen,
             });
         }
@@ -323,7 +300,6 @@ impl WmTracker {
                     active: false,
                     urgent: false,
                     hidden: false,
-                    coords: Vec::new(),
                 });
                 return idx;
             }
@@ -336,7 +312,6 @@ impl WmTracker {
             active: false,
             urgent: false,
             hidden: false,
-            coords: Vec::new(),
         }));
         idx
     }
@@ -355,8 +330,6 @@ impl WmTracker {
             output: None,
             activated: false,
             fullscreen: false,
-            minimized: false,
-            maximized: false,
         });
         id
     }
@@ -380,10 +353,10 @@ impl WmTracker {
     ) {
         match event {
             ext_workspace_group_handle_v1::Event::OutputEnter { output } => {
-                if let Some(Some(group)) = self.groups.get_mut(group_idx) {
-                    if !group.outputs.iter().any(|o| o.id() == output.id()) {
-                        group.outputs.push(output);
-                    }
+                if let Some(Some(group)) = self.groups.get_mut(group_idx)
+                    && !group.outputs.iter().any(|o| o.id() == output.id())
+                {
+                    group.outputs.push(output);
                 }
             }
             ext_workspace_group_handle_v1::Event::OutputLeave { output } => {
@@ -392,26 +365,25 @@ impl WmTracker {
                 }
             }
             ext_workspace_group_handle_v1::Event::WorkspaceEnter { workspace } => {
-                if let Some(ws_idx) = self.find_workspace_index(&workspace) {
-                    if let Some(Some(group)) = self.groups.get_mut(group_idx) {
-                        if !group.workspaces.contains(&ws_idx) {
-                            group.workspaces.push(ws_idx);
-                        }
-                    }
+                if let Some(ws_idx) = self.find_workspace_index(&workspace)
+                    && let Some(Some(group)) = self.groups.get_mut(group_idx)
+                    && !group.workspaces.contains(&ws_idx)
+                {
+                    group.workspaces.push(ws_idx);
                 }
             }
             ext_workspace_group_handle_v1::Event::WorkspaceLeave { workspace } => {
-                if let Some(ws_idx) = self.find_workspace_index(&workspace) {
-                    if let Some(Some(group)) = self.groups.get_mut(group_idx) {
-                        group.workspaces.retain(|&idx| idx != ws_idx);
-                    }
+                if let Some(ws_idx) = self.find_workspace_index(&workspace)
+                    && let Some(Some(group)) = self.groups.get_mut(group_idx)
+                {
+                    group.workspaces.retain(|&idx| idx != ws_idx);
                 }
             }
             ext_workspace_group_handle_v1::Event::Removed => {
-                if let Some(slot) = self.groups.get_mut(group_idx) {
-                    if let Some(group) = slot.take() {
-                        group.handle.destroy();
-                    }
+                if let Some(slot) = self.groups.get_mut(group_idx)
+                    && let Some(group) = slot.take()
+                {
+                    group.handle.destroy();
                 }
                 self.dirty = true;
             }
@@ -435,31 +407,23 @@ impl WmTracker {
                     ws.name = name;
                 }
             }
-            ext_workspace_handle_v1::Event::Coordinates { coordinates } => {
-                if let Some(Some(ws)) = self.workspaces.get_mut(ws_idx) {
-                    ws.coords = coordinates
-                        .chunks_exact(4)
-                        .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect();
-                }
-            }
             ext_workspace_handle_v1::Event::State { state } => {
-                if let Some(Some(ws)) = self.workspaces.get_mut(ws_idx) {
-                    if let WEnum::Value(bits) = state {
-                        ws.active = bits.contains(ext_workspace_handle_v1::State::Active);
-                        ws.urgent = bits.contains(ext_workspace_handle_v1::State::Urgent);
-                        ws.hidden = bits.contains(ext_workspace_handle_v1::State::Hidden);
-                    }
+                if let Some(Some(ws)) = self.workspaces.get_mut(ws_idx)
+                    && let WEnum::Value(bits) = state
+                {
+                    ws.active = bits.contains(ext_workspace_handle_v1::State::Active);
+                    ws.urgent = bits.contains(ext_workspace_handle_v1::State::Urgent);
+                    ws.hidden = bits.contains(ext_workspace_handle_v1::State::Hidden);
                 }
             }
             ext_workspace_handle_v1::Event::Removed => {
                 for group in self.groups.iter_mut().flatten() {
                     group.workspaces.retain(|&idx| idx != ws_idx);
                 }
-                if let Some(slot) = self.workspaces.get_mut(ws_idx) {
-                    if let Some(ws) = slot.take() {
-                        ws.handle.destroy();
-                    }
+                if let Some(slot) = self.workspaces.get_mut(ws_idx)
+                    && let Some(ws) = slot.take()
+                {
+                    ws.handle.destroy();
                 }
                 self.dirty = true;
             }
@@ -498,28 +462,22 @@ impl WmTracker {
                 }
             }
             zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { output } => {
-                if let Some(tl) = self.toplevels.iter_mut().find(|t| t.id == id) {
-                    if tl.output.as_ref().is_some_and(|o| o.id() == output.id()) {
-                        tl.output = None;
-                    }
+                if let Some(tl) = self.toplevels.iter_mut().find(|t| t.id == id)
+                    && tl.output.as_ref().is_some_and(|o| o.id() == output.id())
+                {
+                    tl.output = None;
                 }
             }
             zwlr_foreign_toplevel_handle_v1::Event::State { state } => {
                 if let Some(tl) = self.toplevels.iter_mut().find(|t| t.id == id) {
                     tl.activated = false;
                     tl.fullscreen = false;
-                    tl.minimized = false;
-                    tl.maximized = false;
-                    for chunk in state.chunks_exact(4) {
-                        let raw = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    for chunk in state.as_chunks::<4>().0 {
+                        let raw = u32::from_ne_bytes(*chunk);
                         if raw == zwlr_foreign_toplevel_handle_v1::State::Activated as u32 {
                             tl.activated = true;
                         } else if raw == zwlr_foreign_toplevel_handle_v1::State::Fullscreen as u32 {
                             tl.fullscreen = true;
-                        } else if raw == zwlr_foreign_toplevel_handle_v1::State::Minimized as u32 {
-                            tl.minimized = true;
-                        } else if raw == zwlr_foreign_toplevel_handle_v1::State::Maximized as u32 {
-                            tl.maximized = true;
                         }
                     }
                 }
@@ -543,5 +501,19 @@ impl WmTracker {
         self.workspaces
             .iter()
             .position(|slot| slot.as_ref().is_some_and(|ws| ws.handle.id() == target_id))
+    }
+}
+
+impl Drop for WmTracker {
+    fn drop(&mut self) {
+        self.clear_workspaces();
+        self.clear_toplevels();
+        if let Some(mgr) = self.workspace_mgr.take() {
+            mgr.stop();
+        }
+        if let Some(mgr) = self.toplevel_mgr.take() {
+            mgr.stop();
+        }
+        self.dirty = false;
     }
 }

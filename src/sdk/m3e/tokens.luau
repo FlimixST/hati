@@ -2,9 +2,12 @@
 
 -- Official Material 3 Expressive design tokens (AndroidX compose.material3 v41.1.19).
 
+local color = require("@hati/m3e/color")
+local motion = require("@hati/m3e/motion")
+
 local tokens = {}
 
-tokens.shape = {
+local shape: { [string]: number } = {
     none = 0,
     extra_small = 4,
     small = 8,
@@ -16,15 +19,18 @@ tokens.shape = {
     extra_extra_large = 48,
     full = 9999,
 }
+tokens.shape = shape
 
-tokens.elevation = {
-    level0 = { dp = 0, blur = 0, offset_y = 0, alpha = 0 },
-    level1 = { dp = 1, blur = 4, offset_y = 1, alpha = 42 },
-    level2 = { dp = 3, blur = 8, offset_y = 2, alpha = 56 },
-    level3 = { dp = 6, blur = 14, offset_y = 4, alpha = 68 },
-    level4 = { dp = 8, blur = 18, offset_y = 6, alpha = 76 },
-    level5 = { dp = 12, blur = 24, offset_y = 8, alpha = 88 },
+type Elevation = { blur: number, offset_y: number, alpha: number }
+local elevation: { [string]: Elevation } = {
+    level0 = { blur = 0, offset_y = 0, alpha = 0 },
+    level1 = { blur = 4, offset_y = 1, alpha = 42 },
+    level2 = { blur = 8, offset_y = 2, alpha = 56 },
+    level3 = { blur = 14, offset_y = 4, alpha = 68 },
+    level4 = { blur = 18, offset_y = 6, alpha = 76 },
+    level5 = { blur = 24, offset_y = 8, alpha = 88 },
 }
+tokens.elevation = elevation
 
 tokens.state = {
     hover = 0.08,
@@ -35,7 +41,7 @@ tokens.state = {
     disabled_content = 0.38,
 }
 
-tokens.typography = {
+local typography: { [string]: { size: number, line_height: number, weight: number } } = {
     display_large = { size = 57, line_height = 64, weight = 400 },
     display_medium = { size = 45, line_height = 52, weight = 400 },
     display_small = { size = 36, line_height = 44, weight = 400 },
@@ -68,6 +74,7 @@ tokens.typography = {
     label_medium_emphasized = { size = 12, line_height = 16, weight = 600 },
     label_small_emphasized = { size = 11, line_height = 16, weight = 600 },
 }
+tokens.typography = typography
 
 -- Component measurements from AndroidX compose.material3 tokens.
 tokens.button = {
@@ -121,7 +128,6 @@ tokens.button = {
         outline_width = 3,
         text = "headline_large",
     },
-    outline_width = 1,
 }
 
 tokens.button_group = {
@@ -200,11 +206,6 @@ tokens.split_button = {
 }
 
 tokens.icon_button = {
-    size = 40,
-    icon_size = 24,
-    pressed_radius = 8,
-    selected_radius = 12,
-    outline_width = 1,
     xs = {
         height = 32,
         icon_size = 20,
@@ -262,11 +263,12 @@ tokens.icon_button = {
     },
 }
 
-tokens.fab = {
-    small = { size = 40, icon_size = 24, radius = 12, padding_x = 12 },
-    medium = { size = 56, icon_size = 24, radius = 16, padding_x = 16 },
-    large = { size = 96, icon_size = 36, radius = 28, padding_x = 28 },
+local fab: { [string]: { size: number, icon_size: number, radius: number, padding_x: number } } = {
+    s = { size = 40, icon_size = 24, radius = 12, padding_x = 12 },
+    m = { size = 56, icon_size = 24, radius = 16, padding_x = 16 },
+    l = { size = 96, icon_size = 36, radius = 28, padding_x = 28 },
 }
+tokens.fab = fab
 
 tokens.switch = {
     track_width = 52,
@@ -339,7 +341,6 @@ tokens.progress = {
 tokens.circular_progress = {
     size = 40,
     large_size = 48,
-    compact_size = 40,
     thickness = 4,
     wave_amplitude = 1.6,
     wave_wavelength = 15,
@@ -493,5 +494,37 @@ tokens.list_item = {
     selected_radius = 16,
     group_gap = 2,
 }
+
+export type Theme = {
+    mode: string,
+    variant: string,
+    spec: string,
+    contrast: number,
+    seed: string | color.RGBA,
+    colors: { [string]: color.RGBA },
+    motion: motion.MotionScheme,
+    shape: typeof(tokens.shape),
+    typography: typeof(tokens.typography),
+    elevation: typeof(tokens.elevation),
+    state: typeof(tokens.state),
+    font: string?,
+    font_emphasized: string?,
+}
+
+export type Shadow = {
+    offset_x: number?,
+    offset_y: number?,
+    blur: number?,
+    spread: number?,
+    radius: (number | { number })?,
+    color: (string | color.RGBA)?,
+}
+
+function tokens.shadow(theme: Theme, level: number?): Shadow?
+    if not level or level <= 0 then return nil end
+    local e = theme.elevation["level" .. tostring(math.clamp(math.floor(level), 1, 5))]
+    if not e then return nil end
+    return { blur = e.blur, offset_y = e.offset_y, color = { 0, 0, 0, e.alpha } }
+end
 
 return tokens

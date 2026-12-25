@@ -1,11 +1,12 @@
 --!strict
 
 local _, req = ...
-local dbus = req("@hati/dbus")
-local fs = req("@hati/fs")
-local net = req("@hati/net")
-local state = req("@hati/state")
-local time = req("@hati/time")
+local dbus = require("@hati/dbus")
+local dbus_util = req("@hati/modules/dbus_util")
+local fs = require("@hati/fs")
+local net = require("@hati/net")
+local state = require("@hati/state")
+local time = require("@hati/time")
 
 export type Player = {
     active: boolean,
@@ -27,7 +28,7 @@ export type Player = {
 local PREFIX = "org.mpris.MediaPlayer2."
 local PLAYER_PATH = "/org/mpris/MediaPlayer2"
 local PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
-local PROPS_IFACE = "org.freedesktop.DBus.Properties"
+local PROPS_IFACE = dbus_util.PROPS_IFACE
 local MAX_CACHED_COVERS = 48
 
 local function clean_music_title(raw: string): string
@@ -39,6 +40,11 @@ local function clean_music_title(raw: string): string
     return if s ~= "" then s else raw
 end
 
+local function norm_title(raw: string): string
+    local s = raw:lower():gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
+    return s
+end
+
 local function hash_url(url: string): string
     local h1 = 5381
     local h2 = 2166136261
@@ -48,25 +54,6 @@ local function hash_url(url: string): string
         h2 = (bit32.bxor(h2, b) * 16777619) % 4294967296
     end
     return string.format("%08x%08x", h1, h2)
-end
-
-local function empty_state(): Player
-    return {
-        active = false,
-        name = "",
-        status = "Stopped",
-        playing = false,
-        title = "",
-        clean_title = "",
-        artist = "",
-        art_url = "",
-        art_path = "",
-        position_s = 0,
-        position_ts = 0,
-        length_s = 0,
-        volume = 1,
-        track_id = "",
-    }
 end
 
 local function ensure_dir(path: string)
@@ -94,33 +81,11 @@ local function format_time(seconds: number): string
 end
 
 local player_sig = state.signal(nil :: Player?)
-local data_sig = state.signal(empty_state())
 local players_sig = state.signal({} :: { Player })
+local available_sig = state.signal(false)
 
-local ok_bus, bus_obj = pcall(dbus.session)
-if not ok_bus or not bus_obj then
-    local noop = function() end
-    return {
-        player = state.lazy(player_sig, noop),
-        data = state.lazy(data_sig, noop),
-        players = state.lazy(players_sig, noop),
-        watch = function(callback: (any) -> ())
-            callback(nil)
-            return noop
-        end,
-        play_pause = function() return false end,
-        next = function() return false end,
-        previous = function() return false end,
-        current = function() return nil end,
-        set_volume = noop,
-        seek_ratio = noop,
-        format_time = format_time,
-        start = noop,
-        stop = noop,
-    }
-end
-
-local bus: any = bus_obj
+local get_bus = dbus_util.lazy_bus("session")
+local bus_ref: dbus.DbusBus? = nil
 local running = false
 local poll_timer: number? = nil
 local refresh_timer: number? = nil
@@ -132,24 +97,18 @@ local vol_guard_until: { [string]: number } = {}
 
 local function sync_primary(primary: Player?)
     if primary ~= nil and primary.active then
-        data_sig:set(primary)
         player_sig:set(table.clone(primary))
-    else
-        if data_sig:peek().active then
-            data_sig:set(empty_state())
-        end
-        if player_sig:peek() ~= nil then
-            player_sig:set(nil)
-        end
+    elseif player_sig:peek() ~= nil then
+        player_sig:set(nil)
     end
 end
 
-local function update_player_state(name: string, fn: (Player) -> ())
+local function update_players(match: (Player) -> boolean, fn: (Player) -> ())
     local list: { Player } = players_sig:peek()
     local next_list: { Player } = {}
     local changed = false
     for _, p in ipairs(list) do
-        if p.name == name then
+        if match(p) then
             local copy = table.clone(p)
             fn(copy)
             next_list[#next_list + 1] = copy
@@ -161,12 +120,18 @@ local function update_player_state(name: string, fn: (Player) -> ())
     if changed then
         players_sig:set(next_list)
     end
-    local cur = data_sig:peek()
-    if cur.active and cur.name == name then
+    local cur = player_sig:peek()
+    if cur ~= nil and match(cur) then
         local copy = table.clone(cur)
         fn(copy)
         sync_primary(copy)
     end
+end
+
+local function update_player_state(name: string, fn: (Player) -> ())
+    update_players(function(p: Player): boolean
+        return p.name == name
+    end, fn)
 end
 
 local function art_cache_dir(): string
@@ -224,7 +189,7 @@ local function resolve_art_path(url: string): string
         if not downloading[url] then
             ensure_dir(cache_dir)
             downloading[url] = true
-            local queued = net.get(url, function(ok: boolean, res: any)
+            local queued = net.get(url, function(ok: boolean, res: net.HttpResponse | string)
                 downloading[url] = nil
                 if
                     ok
@@ -236,28 +201,11 @@ local function resolve_art_path(url: string): string
                     and fs.write(target, res.body)
                 then
                     prune_art_cache(cache_dir, target)
-                    local list: { Player } = players_sig:peek()
-                    local next_list: { Player } = {}
-                    local changed = false
-                    for _, p in ipairs(list) do
-                        if p.art_url == url and p.art_path ~= target then
-                            local copy = table.clone(p)
-                            copy.art_path = target
-                            next_list[#next_list + 1] = copy
-                            changed = true
-                        else
-                            next_list[#next_list + 1] = p
-                        end
-                    end
-                    if changed then
-                        players_sig:set(next_list)
-                    end
-                    local cur = data_sig:peek()
-                    if cur.art_url == url and cur.art_path ~= target then
-                        local updated = table.clone(cur)
-                        updated.art_path = target
-                        sync_primary(updated)
-                    end
+                    update_players(function(p: Player): boolean
+                        return p.art_url == url and p.art_path ~= target
+                    end, function(st: Player)
+                        st.art_path = target
+                    end)
                 end
             end)
             if not queued then
@@ -269,15 +217,16 @@ local function resolve_art_path(url: string): string
 end
 
 local function poll_positions()
+    local bus = bus_ref
+    if not bus then
+        return
+    end
     local list: { Player } = players_sig:peek()
     for _, p in ipairs(list) do
         if p.active and p.playing and p.name ~= "" then
             local target_name = p.name
-            bus:call(target_name, PLAYER_PATH, PROPS_IFACE, "Get", { PLAYER_IFACE, "Position" }, function(ok: boolean, res: any)
-                if not ok or type(res) ~= "table" then
-                    return
-                end
-                local pos_us = tonumber(res[1])
+            bus:call(target_name, PLAYER_PATH, PROPS_IFACE, "Get", { PLAYER_IFACE, "Position" }, function(ok: boolean, res: unknown)
+                local pos_us = tonumber(dbus_util.first_reply(ok, res))
                 if pos_us == nil then
                     return
                 end
@@ -285,7 +234,7 @@ local function poll_positions()
                     return
                 end
                 local next_pos = math.max(0, pos_us / 1000000)
-                update_player_state(target_name, function(st)
+                update_player_state(target_name, function(st: Player)
                     if math.abs(next_pos - st.position_s) > 0.05 or st.position_ts == 0 then
                         st.position_s = next_pos
                         st.position_ts = os.clock()
@@ -301,14 +250,11 @@ local function filter_duplicates(list: { Player }): { Player }
     local used: { [number]: boolean } = {}
     for i = 1, #list do
         if not used[i] then
-            local p1 = list[i]
+            local n1 = norm_title(list[i].title)
             local group = { i }
-            for j = i + 1, #list do
-                if not used[j] then
-                    local p2 = list[j]
-                    local same_title = p1.title ~= "" and p2.title ~= ""
-                        and (p1.title:find(p2.title, 1, true) ~= nil or p2.title:find(p1.title, 1, true) ~= nil)
-                    if same_title then
+            if n1 ~= "" then
+                for j = i + 1, #list do
+                    if not used[j] and norm_title(list[j].title) == n1 then
                         group[#group + 1] = j
                     end
                 end
@@ -327,12 +273,17 @@ local function filter_duplicates(list: { Player }): { Player }
 end
 
 local function refresh_players_from_dbus()
-    bus:call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", {}, function(ok: boolean, res: any)
-        if not ok or type(res) ~= "table" or type(res[1]) ~= "table" then
+    local bus = bus_ref
+    if not bus then
+        return
+    end
+    bus:call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", {}, function(ok: boolean, res: unknown)
+        local names_raw = dbus_util.first_reply(ok, res)
+        if type(names_raw) ~= "table" then
             return
         end
         local found: { string } = {}
-        for _, name in ipairs(res[1]) do
+        for _, name in ipairs(names_raw :: { unknown }) do
             if type(name) == "string" and name:sub(1, #PREFIX) == PREFIX and name ~= "org.mpris.MediaPlayer2.playerctld" then
                 found[#found + 1] = name
             end
@@ -354,18 +305,30 @@ local function refresh_players_from_dbus()
         local pending = #found
         local by_name: { [string]: Player } = {}
         for _, name in ipairs(found) do
-            bus:call(name, PLAYER_PATH, PROPS_IFACE, "GetAll", { PLAYER_IFACE }, function(gok: boolean, gres: any)
-                if gok and type(gres) == "table" and type(gres[1]) == "table" then
-                    local props = gres[1]
-                    local meta = if type(props.Metadata) == "table" then props.Metadata else {}
+            bus:call(name, PLAYER_PATH, PROPS_IFACE, "GetAll", { PLAYER_IFACE }, function(gok: boolean, gres: unknown)
+                local props_raw = dbus_util.first_reply(gok, gres)
+                if type(props_raw) == "table" then
+                    local props = props_raw :: { [string]: unknown }
+                    local meta: { [string]: unknown } = if type(props.Metadata) == "table" then props.Metadata :: { [string]: unknown } else {}
                     local artist_raw = meta["xesam:artist"]
-                    local artist = if type(artist_raw) == "string"
-                        then artist_raw
-                        elseif type(artist_raw) == "table" then table.concat(artist_raw, ", ")
-                        else ""
-                    local title = if type(meta["xesam:title"]) == "string" then meta["xesam:title"] else ""
-                    local status = if type(props.PlaybackStatus) == "string" then props.PlaybackStatus else "Stopped"
-                    local art_url = if type(meta["mpris:artUrl"]) == "string" then meta["mpris:artUrl"] else ""
+                    local artist = ""
+                    if type(artist_raw) == "string" then
+                        artist = artist_raw
+                    elseif type(artist_raw) == "table" then
+                        local parts: { string } = {}
+                        for _, entry in ipairs(artist_raw :: { unknown }) do
+                            if type(entry) == "string" then
+                                parts[#parts + 1] = entry
+                            end
+                        end
+                        artist = table.concat(parts, ", ")
+                    end
+                    local title_raw = meta["xesam:title"]
+                    local title = if type(title_raw) == "string" then title_raw else ""
+                    local status_raw = props.PlaybackStatus
+                    local status = if type(status_raw) == "string" then status_raw else "Stopped"
+                    local art_url_raw = meta["mpris:artUrl"]
+                    local art_url = if type(art_url_raw) == "string" then art_url_raw else ""
                     local track_id = meta["mpris:trackid"]
                     local tid = if type(track_id) == "string" and track_id:sub(1, 1) == "/" then track_id else ""
                     local pos_us = tonumber(props.Position)
@@ -393,9 +356,9 @@ local function refresh_players_from_dbus()
                         else 0
                     local vol = if keep_vol and prev ~= nil
                         then prev.volume
-                        elseif vol_raw ~= nil then math.clamp(vol_raw, 0, 1)
+                        elseif vol_raw ~= nil then math.clamp(math.floor(vol_raw * 100 + 0.5), 0, 100)
                         elseif prev ~= nil then prev.volume
-                        else 1
+                        else 100
 
                     by_name[name] = {
                         active = true,
@@ -436,7 +399,8 @@ local function refresh_players_from_dbus()
 
                     players_sig:set(meaningful)
 
-                    local cur_name = data_sig:peek().name
+                    local cur = player_sig:peek()
+                    local cur_name = if cur ~= nil then cur.name else ""
                     local primary: Player? = nil
                     for _, p in ipairs(meaningful) do
                         if p.name == cur_name and p.playing then
@@ -484,14 +448,21 @@ local function start_watcher()
     if running then
         return
     end
+    local bus = get_bus()
+    if not bus then
+        return
+    end
+    bus_ref = bus
     running = true
-    stop_props_watch = bus:on(nil, PLAYER_PATH, PROPS_IFACE, "PropertiesChanged", function(args: any)
-        if type(args) == "table" and args[1] == PLAYER_IFACE then
+    available_sig:set(true)
+    stop_props_watch = bus:on(nil, PLAYER_PATH, PROPS_IFACE, "PropertiesChanged", function(args: { unknown })
+        if args[1] == PLAYER_IFACE then
             schedule_refresh(60)
         end
     end)
-    stop_owner_watch = bus:on("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", function(args: any)
-        if type(args) == "table" and type(args[1]) == "string" and args[1]:sub(1, #PREFIX) == PREFIX then
+    stop_owner_watch = bus:on("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", function(args: { unknown })
+        local name = args[1]
+        if type(name) == "string" and name:sub(1, #PREFIX) == PREFIX then
             schedule_refresh(80)
         end
     end)
@@ -514,8 +485,7 @@ end
 local function find_player(player_name: string?): Player?
     local target = player_name
     if target == nil or target == "" then
-        local cur = data_sig:peek()
-        return if cur.active then cur else nil
+        return player_sig:peek()
     end
     for _, p in ipairs(players_sig:peek() :: { Player }) do
         if p.name == target then
@@ -527,8 +497,9 @@ end
 
 local function send_cmd(member: string, player_name: string?): boolean
     start_watcher()
+    local bus = bus_ref
     local target = find_player(player_name)
-    if target == nil or target.name == "" then
+    if not bus or target == nil or target.name == "" then
         return false
     end
     bus:call(target.name, PLAYER_PATH, PLAYER_IFACE, member, {}, function()
@@ -540,8 +511,8 @@ end
 local mpris = {}
 
 mpris.player = state.lazy(player_sig, start_watcher)
-mpris.data = state.lazy(data_sig, start_watcher)
 mpris.players = state.lazy(players_sig, start_watcher)
+mpris.available = state.lazy(available_sig, start_watcher)
 mpris.format_time = format_time
 
 function mpris.play_pause(player_name: string?): boolean
@@ -558,34 +529,35 @@ end
 
 function mpris.set_volume(vol: number, player_name: string?)
     start_watcher()
+    local bus = bus_ref
     local target = find_player(player_name)
-    if target == nil or target.name == "" then
+    if not bus or target == nil or target.name == "" then
         return
     end
-    local clamped = math.clamp(vol, 0, 1)
-    if math.abs(clamped - target.volume) < 0.005 then
+    local clamped = math.clamp(math.floor(vol + 0.5), 0, 100)
+    if clamped == target.volume then
         return
     end
     local tname = target.name
     vol_guard_until[tname] = os.clock() + 0.35
-    update_player_state(tname, function(st)
+    update_player_state(tname, function(st: Player)
         st.volume = clamped
     end)
-    bus:call_typed(
+    dbus_util.set_property(
+        bus,
         tname,
         PLAYER_PATH,
-        PROPS_IFACE,
-        "Set",
-        "ssv",
-        { PLAYER_IFACE, "Volume", { signature = "d", value = clamped } },
-        function() end
+        PLAYER_IFACE,
+        "Volume",
+        { signature = "d", value = clamped / 100 }
     )
 end
 
 function mpris.seek_ratio(ratio: number, player_name: string?)
     start_watcher()
+    local bus = bus_ref
     local target = find_player(player_name)
-    if target == nil or target.name == "" or target.length_s <= 0 then
+    if not bus or target == nil or target.name == "" or target.length_s <= 0 then
         return
     end
     local clamped = math.clamp(ratio, 0, 1)
@@ -621,7 +593,7 @@ function mpris.seek_ratio(ratio: number, player_name: string?)
         send_relative_seek()
     end
 
-    update_player_state(tname, function(st)
+    update_player_state(tname, function(st: Player)
         st.position_s = target_s
         st.position_ts = os.clock()
     end)

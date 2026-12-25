@@ -2,7 +2,7 @@
 
 local state = require("./state")
 
-export type AudioSnapshot = {
+export type AudioState = {
     available: boolean,
     volume: number,
     muted: boolean,
@@ -23,7 +23,7 @@ export type AudioDevice = {
 export type AudioApp = {
     id: number,
     name: string,
-    icon_name: string,
+    icon: string,
     media: string,
     vol: number,
     muted: boolean,
@@ -38,7 +38,7 @@ export type AudioMixerState = {
 }
 
 export type AudioMixer = {
-    data: state.ReadonlySignal<AudioMixerState>,
+    state: state.ReadonlySignal<AudioMixerState>,
     refresh: () -> (),
     set_default_sink: (name: string) -> (),
     set_default_source: (name: string) -> (),
@@ -78,11 +78,12 @@ export type AudioMonitor = {
 }
 
 export type Audio = {
-    snapshot: state.ReadonlySignal<AudioSnapshot>,
+    state: state.ReadonlySignal<AudioState>,
+    available: state.ReadonlySignal<boolean>,
     toggle_mute: () -> boolean,
-    adjust_volume: (delta: number, limit: number?) -> boolean,
+    adjust_volume: (delta: number, limit: number?) -> (boolean?, string?),
     mixer: AudioMixer,
     monitor: AudioMonitor,
 }
 
-return (nil :: any) :: Audio
+return {} :: Audio

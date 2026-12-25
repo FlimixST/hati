@@ -1,202 +1,245 @@
 --!strict
 
-local _, req = ...
-local ui = req("@hati/ui")
-local search = req("@hati/m3e/search")
+local ui = require("@hati/ui")
+local tokens = require("@hati/m3e/tokens")
+local common = require("@hati/m3e/common")
+
+type ItemId = common.ItemId
+
+export type DrawerItem = {
+    id: ItemId?,
+    key: string?,
+    section: string?,
+    divider: boolean?,
+    selected: boolean?,
+    label: string?,
+    icon: string?,
+    badge: (number | string)?,
+    on_click: (() -> ())?,
+}
+
+export type DrawerProps = {
+    theme: tokens.Theme?,
+    key: string?,
+    items: { DrawerItem }?,
+    header: ui.Node?,
+    selected: ItemId?,
+    on_select: ((ItemId) -> ())?,
+    width: number?,
+    height: (string | number)?,
+    modal: boolean?,
+    open: boolean?,
+    on_dismiss: (() -> ())?,
+}
+
+export type CarouselItem = {
+    id: ItemId?,
+    key: string?,
+    background: ui.Color?,
+    color: ui.Color?,
+    title: string?,
+    subtitle: string?,
+    width: number?,
+    on_click: (() -> ())?,
+}
+
+export type CarouselProps = {
+    theme: tokens.Theme?,
+    key: string?,
+    items: { CarouselItem }?,
+    item_width: number?,
+    height: number?,
+    width: (number | string)?,
+    gap: number?,
+    on_select: ((ItemId) -> ())?,
+}
+
+export type DatePickerProps = {
+    theme: tokens.Theme?,
+    key: string?,
+    year: number?,
+    month: number?,
+    day: number?,
+    width: (number | string)?,
+    on_change: ((number, number, number) -> ())?,
+}
+
+export type TimePickerProps = {
+    theme: tokens.Theme?,
+    key: string?,
+    hour: number?,
+    minute: number?,
+    title: string?,
+    on_change: ((number, number) -> ())?,
+}
+
+export type SideSheetProps = {
+    theme: tokens.Theme?,
+    key: string?,
+    open: boolean?,
+    title: string?,
+    width: (number | string)?,
+    gap: number?,
+    on_dismiss: (() -> ())?,
+}
 
 local extras = {}
 
-local CLOSE_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 6L18 18M18 6L6 18" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/></svg>'
-
-function extras.search_bar(theme: any, props: any): any
-    return search.search_bar(theme, props)
-end
-
-function extras.navigation_drawer(theme: any, props: any): any
-    local p = props or {}
+function extras.navigation_drawer(theme: tokens.Theme, props: DrawerProps?): ui.Node?
+    local p: DrawerProps = props or {}
     local key = p.key or ui.next_key("m3_nd")
-    local items = p.items or {}
-    local lspec = theme.typography.label_large
-    local hspec = theme.typography.title_small
 
-    local rows = {}
-    if p.header then
-        rows[#rows + 1] = ui.box({ padding_x = 16, padding_y = 12 }, p.header)
-    end
+    local function build_drawer(alpha: number?): ui.Node
+        local items = p.items or {}
+        local lspec = theme.typography.label_large
+        local hspec = theme.typography.title_small
 
-    for i, item in ipairs(items) do
-        if item.section then
-            rows[#rows + 1] = ui.text(item.section, {
-                size = hspec.size,
-                line_height = hspec.line_height,
-                color = theme.colors.on_surface_variant,
-                padding_x = 16,
-                padding_y = 10,
-                font = theme.font_emphasized or theme.font,
-            })
-        elseif item.divider then
-            rows[#rows + 1] = ui.box({
-                width = "100%",
-                height = 1,
-                margin_y = 6,
-                bg = theme.colors.outline_variant,
-            })
-        else
-            local ikey = item.key or (key .. ":i:" .. tostring(i))
-            local selected = item.selected == true or (p.selected ~= nil and p.selected == item.id)
-            local inter = ui.interaction(ikey)
-            local bg = if selected
-                then theme.colors.secondary_container
-                elseif inter.hovered then ui.with_alpha(theme.colors.on_surface, theme.state.hover)
-                else { 0, 0, 0, 0 }
-            local fg = if selected then theme.colors.on_secondary_container else theme.colors.on_surface_variant
+        local rows: { ui.Node } = {}
+        if p.header then
+            rows[#rows + 1] = ui.box({ padding_x = 16, padding_y = 12 }, p.header)
+        end
 
-            rows[#rows + 1] = ui.row({
-                key = ikey,
-                width = "100%",
-                height = 56,
-                padding_x = 16,
-                gap = 12,
-                align = "center",
-                bg = bg,
-                radius = 28,
-                ripple_color = fg,
-                focusable = true,
-                interactive = true,
-                on_click = function()
-                    if item.on_click then
-                        item.on_click()
-                    elseif p.on_select then
-                        p.on_select(item.id or i)
-                    end
-                end,
-            }, (function()
-                local row_kids = {}
+        for i, item in ipairs(items) do
+            if item.section then
+                rows[#rows + 1] = ui.text(item.section, {
+                    font_size = hspec.size,
+                    line_height = hspec.line_height,
+                    color = theme.colors.on_surface_variant,
+                    padding_x = 16,
+                    padding_y = 10,
+                    font = theme.font_emphasized or theme.font,
+                })
+            elseif item.divider then
+                rows[#rows + 1] = ui.box({
+                    width = "100%",
+                    height = 1,
+                    margin_y = 6,
+                    background = theme.colors.outline_variant,
+                })
+            else
+                local ikey = item.key or (key .. ":i:" .. tostring(i))
+                local selected = item.selected == true or (p.selected ~= nil and p.selected == item.id)
+                local inter = ui.interaction(ikey)
+                local sa = common.state_alpha(theme, inter, false)
+                local bg: ui.Color = if selected
+                    then theme.colors.secondary_container
+                    elseif sa > 0 then ui.with_alpha(theme.colors.on_surface, sa)
+                    else { 0, 0, 0, 0 }
+                local fg = if selected then theme.colors.on_secondary_container else theme.colors.on_surface_variant
+
+                local row_kids: { ui.Node } = {}
                 if item.icon then
-                    row_kids[#row_kids + 1] = ui.icon(item.icon, { size = 22, tint = fg })
+                    row_kids[#row_kids + 1] = ui.icon(item.icon, { size = 22, color = fg })
                 end
                 row_kids[#row_kids + 1] = ui.text(item.label or "", {
                     flex_grow = 1,
-                    size = lspec.size,
+                    font_size = lspec.size,
                     line_height = lspec.line_height,
                     color = fg,
                     font = if selected then (theme.font_emphasized or theme.font) else theme.font,
                 })
                 if item.badge then
                     row_kids[#row_kids + 1] = ui.text(tostring(item.badge), {
-                        size = theme.typography.label_medium.size,
+                        font_size = theme.typography.label_medium.size,
                         color = fg,
                         font = theme.font,
                     })
                 end
-                return row_kids
-            end)())
-        end
-    end
 
-    local drawer = ui.column({
-        key = key,
-        width = p.width or 300,
-        height = p.height or "100%",
-        padding = 12,
-        gap = 2,
-        bg = theme.colors.surface_container_low,
-        radii = { 0, 16, 16, 0 },
-        interactive = true,
-    }, rows)
-
-    if p.modal then
-        local open = p.open == true
-        local progress = ui.spring(key .. ":open", if open then 1 else 0, theme.motion.default_spatial)
-        if not open and progress <= 0.01 then
-            return nil
-        end
-        local alpha = math.clamp(progress, 0, 1)
-        drawer.style = drawer.style or {}
-        drawer.style.margin_left = -(1 - alpha) * 48
-        drawer.opacity = alpha
-        ui.overlay(ui.box({
-            key = key .. ":scrim",
-            width = "100%",
-            height = "100%",
-            bg = ui.with_alpha(theme.colors.scrim, 0.4 * alpha),
-            interactive = open,
-            on_click = p.on_dismiss,
-        }, drawer))
-        return nil
-    end
-    return drawer
-end
-
-function extras.side_sheet(theme: any, props: any, children: any?): any
-    local p = props or {}
-    local key = p.key or ui.next_key("m3_ss")
-    local open = p.open == true
-    local progress = ui.spring(key .. ":open", if open then 1 else 0, theme.motion.default_spatial)
-    if not open and progress <= 0.01 then
-        return nil
-    end
-    local alpha = math.clamp(progress, 0, 1)
-    local tspec = theme.typography.title_large
-    local kids = {
-        ui.row({ width = "100%", justify = "space_between", align = "center", padding_bottom = 12 }, {
-            ui.text(p.title or "", {
-                size = tspec.size,
-                line_height = tspec.line_height,
-                color = theme.colors.on_surface_variant,
-                font = theme.font,
-            }),
-            if p.on_dismiss then ui.box({
-                key = key .. ":close",
-                width = 40,
-                height = 40,
-                align = "center",
-                justify = "center",
-                radius = 20,
-                cursor = "pointer",
-                interactive = true,
-                on_click = p.on_dismiss,
-            }, ui.icon(CLOSE_SVG, { size = 20, tint = theme.colors.on_surface_variant })) else nil,
-        }),
-    }
-    if children then
-        if type(children) == "table" and children.kind ~= nil then
-            kids[#kids + 1] = children
-        elseif type(children) == "table" then
-            for _, ch in ipairs(children) do
-                kids[#kids + 1] = ch
+                rows[#rows + 1] = ui.row({
+                    key = ikey,
+                    width = "100%",
+                    height = 56,
+                    padding_x = 16,
+                    gap = 12,
+                    align = "center",
+                    background = bg,
+                    radius = 28,
+                    ripple_color = fg,
+                    focusable = true,
+                    interactive = true,
+                    on_click = function()
+                        if item.on_click then
+                            item.on_click()
+                        elseif p.on_select then
+                            p.on_select(if item.id ~= nil then item.id else i)
+                        end
+                    end,
+                }, row_kids)
             end
         end
+
+        return ui.column({
+            key = key,
+            width = p.width or 300,
+            height = p.height or "100%",
+            padding = 12,
+            gap = 2,
+            margin_left = if alpha ~= nil then -(1 - alpha) * 48 else nil,
+            opacity = alpha,
+            background = theme.colors.surface_container_low,
+            radius = { 0, 16, 16, 0 },
+            interactive = true,
+        }, rows)
     end
 
-    local sheet = ui.column({
-        key = key .. ":sheet",
-        width = p.width or 320,
-        height = "100%",
-        padding = 20,
-        gap = p.gap or 12,
-        margin_right = -(1 - alpha) * 48,
-        opacity = alpha,
-        bg = theme.colors.surface_container_low,
-        radii = { 28, 0, 0, 28 },
-        shadow = { blur = 20, offset_x = -4, offset_y = 0, color = { 0, 0, 0, math.floor(80 * alpha) } },
-        interactive = true,
-    }, kids)
-
-    ui.overlay(ui.box({
-        key = key .. ":scrim",
-        width = "100%",
-        height = "100%",
-        align = "end",
-        bg = ui.with_alpha(theme.colors.scrim, 0.4 * alpha),
-        interactive = open,
-        on_click = p.on_dismiss,
-    }, sheet))
-    return nil
+    if p.modal then
+        return common.modal_overlay(theme, key, p.open == true, p.on_dismiss, "start", "start", function(alpha)
+            return build_drawer(alpha)
+        end)
+    end
+    return build_drawer(nil)
 end
 
-function extras.carousel(theme: any, props: any): any
-    local p = props or {}
+function extras.side_sheet(theme: tokens.Theme, props: SideSheetProps?, children: ui.Children?): ui.Node?
+    local p: SideSheetProps = props or {}
+    local key = p.key or ui.next_key("m3_ss")
+
+    return common.modal_overlay(theme, key, p.open == true, p.on_dismiss, "end", "start", function(alpha)
+        local tspec = theme.typography.title_large
+        local kids: { ui.Node } = {
+            ui.row({ width = "100%", justify = "space_between", align = "center", padding_bottom = 12 }, {
+                ui.text(p.title or "", {
+                    font_size = tspec.size,
+                    line_height = tspec.line_height,
+                    color = theme.colors.on_surface_variant,
+                    font = theme.font,
+                }),
+                if p.on_dismiss then ui.box({
+                    key = key .. ":close",
+                    width = 40,
+                    height = 40,
+                    align = "center",
+                    justify = "center",
+                    radius = 20,
+                    cursor = "pointer",
+                    interactive = true,
+                    on_click = p.on_dismiss,
+                }, ui.icon(common.CLOSE_SVG, { size = 20, color = theme.colors.on_surface_variant })) else nil,
+            }),
+        }
+        for _, ch in ipairs(common.normalize_children(children)) do
+            kids[#kids + 1] = ch
+        end
+
+        return ui.column({
+            key = key .. ":sheet",
+            width = p.width or 320,
+            height = "100%",
+            padding = 20,
+            gap = p.gap or 12,
+            margin_right = -(1 - alpha) * 48,
+            opacity = alpha,
+            background = theme.colors.surface_container_low,
+            radius = { 28, 0, 0, 28 },
+            shadow = { blur = 20, offset_x = -4, offset_y = 0, color = { 0, 0, 0, math.floor(80 * alpha) } },
+            interactive = true,
+        }, kids)
+    end)
+end
+
+function extras.carousel(theme: tokens.Theme, props: CarouselProps?): ui.Node
+    local p: CarouselProps = props or {}
     local items = p.items or {}
     local item_w = p.item_width or 180
     local item_h = p.height or 140
@@ -204,16 +247,16 @@ function extras.carousel(theme: any, props: any): any
     local tspec = theme.typography.title_medium
     local sspec = theme.typography.body_small
 
-    local cards = {}
+    local cards: { ui.Node } = {}
     for i, item in ipairs(items) do
         local ikey = item.key or (key .. ":c:" .. tostring(i))
-        local bg = if item.color then ui.color(item.color) else theme.colors.primary_container
-        local fg = if item.on_color then ui.color(item.on_color) else theme.colors.on_primary_container
+        local bg = if item.background then ui.color(item.background) else theme.colors.primary_container
+        local fg = if item.color then ui.color(item.color) else theme.colors.on_primary_container
         local clickable = item.on_click ~= nil or p.on_select ~= nil
-        local card_kids = {}
+        local card_kids: { ui.Node } = {}
         if item.title then
             card_kids[#card_kids + 1] = ui.text(item.title, {
-                size = tspec.size,
+                font_size = tspec.size,
                 line_height = tspec.line_height,
                 color = fg,
                 font = theme.font_emphasized or theme.font,
@@ -221,7 +264,7 @@ function extras.carousel(theme: any, props: any): any
         end
         if item.subtitle then
             card_kids[#card_kids + 1] = ui.text(item.subtitle, {
-                size = sspec.size,
+                font_size = sspec.size,
                 line_height = sspec.line_height,
                 color = fg,
                 font = theme.font,
@@ -234,7 +277,7 @@ function extras.carousel(theme: any, props: any): any
             padding = 16,
             justify = "end",
             gap = 4,
-            bg = bg,
+            background = bg,
             radius = theme.shape.extra_large,
             ripple_color = if clickable then fg else nil,
             interactive = clickable,
@@ -242,16 +285,17 @@ function extras.carousel(theme: any, props: any): any
                 if item.on_click then
                     item.on_click()
                 elseif p.on_select then
-                    p.on_select(item.id or i)
+                    p.on_select(if item.id ~= nil then item.id else i)
                 end
             end else nil,
         }, card_kids)
     end
 
+    local w: number | string = p.width or "100%"
     return ui.scroll({
         key = key,
         horizontal = true,
-        width = p.width or "100%",
+        width = w,
         height = item_h,
         gap = p.gap or 8,
     }, cards)
@@ -279,8 +323,8 @@ local function first_weekday(year: number, month: number): number
     return if sun0 == 0 then 7 else sun0
 end
 
-function extras.date_picker(theme: any, props: any): any
-    local p = props or {}
+function extras.date_picker(theme: tokens.Theme, props: DatePickerProps?): ui.Node
+    local p: DatePickerProps = props or {}
     local key = p.key or ui.next_key("m3_dp")
     local now = os.date("*t")
     local init_y = p.year or (if type(now) == "table" and now.year then now.year else 2026)
@@ -318,9 +362,9 @@ function extras.date_picker(theme: any, props: any): any
                     st.month -= 1
                 end
             end,
-        }, ui.text("<", { size = 16, color = theme.colors.on_surface_variant, font = theme.font })),
+        }, ui.text("<", { font_size = 16, color = theme.colors.on_surface_variant, font = theme.font })),
         ui.text(MONTH_NAMES[view_m] .. " " .. tostring(view_y), {
-            size = lspec.size,
+            font_size = lspec.size,
             line_height = lspec.line_height,
             color = theme.colors.on_surface,
             font = theme.font_emphasized or theme.font,
@@ -341,25 +385,25 @@ function extras.date_picker(theme: any, props: any): any
                     st.month += 1
                 end
             end,
-        }, ui.text(">", { size = 16, color = theme.colors.on_surface_variant, font = theme.font })),
+        }, ui.text(">", { font_size = 16, color = theme.colors.on_surface_variant, font = theme.font })),
     })
 
-    local wd_cells = {}
+    local wd_cells: { ui.Node } = {}
     for i = 1, 7 do
         wd_cells[i] = ui.box({ flex_grow = 1, height = 28, align = "center", justify = "center" }, ui.text(WEEKDAYS[i], {
-            size = bspec.size,
+            font_size = bspec.size,
             color = theme.colors.on_surface_variant,
             font = theme.font,
         }))
     end
 
-    local grid_rows = { header, ui.row({ width = "100%" }, wd_cells) }
+    local grid_rows: { ui.Node } = { header, ui.row({ width = "100%" }, wd_cells) }
     local day = 1 - offset
     for _ = 1, 6 do
         if day > total_days then
             break
         end
-        local cells = {}
+        local cells: { ui.Node } = {}
         for col = 1, 7 do
             local d = day
             day += 1
@@ -376,8 +420,8 @@ function extras.date_picker(theme: any, props: any): any
                     justify = "center",
                     interactive = true,
                     on_click = function()
-                        if p.on_select then
-                            p.on_select(view_y, view_m, d)
+                        if p.on_change then
+                            p.on_change(view_y, view_m, d)
                         end
                     end,
                 }, ui.box({
@@ -385,10 +429,10 @@ function extras.date_picker(theme: any, props: any): any
                     height = 34,
                     align = "center",
                     justify = "center",
-                    bg = if is_sel then theme.colors.primary else { 0, 0, 0, 0 },
+                    background = if is_sel then theme.colors.primary else { 0, 0, 0, 0 },
                     radius = 17,
                 }, ui.text(tostring(d), {
-                    size = bspec.size,
+                    font_size = bspec.size,
                     color = if is_sel then theme.colors.on_primary else theme.colors.on_surface,
                     font = theme.font,
                 })))
@@ -402,13 +446,13 @@ function extras.date_picker(theme: any, props: any): any
         width = p.width or 296,
         padding = 16,
         gap = 4,
-        bg = theme.colors.surface_container_high,
+        background = theme.colors.surface_container_high,
         radius = theme.shape.extra_large,
     }, grid_rows)
 end
 
-function extras.time_picker(theme: any, props: any): any
-    local p = props or {}
+function extras.time_picker(theme: tokens.Theme, props: TimePickerProps?): ui.Node
+    local p: TimePickerProps = props or {}
     local key = p.key or ui.next_key("m3_tp")
     local hour = math.clamp(p.hour or 12, 0, 23)
     local minute = math.clamp(p.minute or 0, 0, 59)
@@ -428,20 +472,20 @@ function extras.time_picker(theme: any, props: any): any
                 height = 28,
                 align = "center",
                 justify = "center",
-                bg = theme.colors.surface_container_highest,
+                background = theme.colors.surface_container_highest,
                 radius = 14,
                 interactive = true,
                 on_click = on_inc,
-            }, ui.text("+", { size = 16, color = theme.colors.on_surface, font = theme.font })),
+            }, ui.text("+", { font_size = 16, color = theme.colors.on_surface, font = theme.font })),
             ui.box({
                 width = 76,
                 height = 64,
                 align = "center",
                 justify = "center",
-                bg = theme.colors.primary_container,
+                background = theme.colors.primary_container,
                 radius = theme.shape.small,
             }, ui.text(string.format("%02d", val), {
-                size = dspec.size,
+                font_size = dspec.size,
                 line_height = dspec.line_height,
                 color = theme.colors.on_primary_container,
                 font = theme.font_emphasized or theme.font,
@@ -452,11 +496,11 @@ function extras.time_picker(theme: any, props: any): any
                 height = 28,
                 align = "center",
                 justify = "center",
-                bg = theme.colors.surface_container_highest,
+                background = theme.colors.surface_container_highest,
                 radius = 14,
                 interactive = true,
                 on_click = on_dec,
-            }, ui.text("-", { size = 16, color = theme.colors.on_surface, font = theme.font })),
+            }, ui.text("-", { font_size = 16, color = theme.colors.on_surface, font = theme.font })),
         })
     end
 
@@ -465,17 +509,17 @@ function extras.time_picker(theme: any, props: any): any
         padding = 20,
         gap = 12,
         align = "center",
-        bg = theme.colors.surface_container_high,
+        background = theme.colors.surface_container_high,
         radius = theme.shape.extra_large,
     }, {
         ui.text(p.title or "Select time", {
-            size = theme.typography.label_medium.size,
+            font_size = theme.typography.label_medium.size,
             color = theme.colors.on_surface_variant,
             font = theme.font,
         }),
         ui.row({ gap = 10, align = "center", justify = "center" }, {
             stepper("h", hour, function() emit((hour + 1) % 24, minute) end, function() emit((hour + 23) % 24, minute) end),
-            ui.text(":", { size = dspec.size, color = theme.colors.on_surface, font = theme.font }),
+            ui.text(":", { font_size = dspec.size, color = theme.colors.on_surface, font = theme.font }),
             stepper("m", minute, function() emit(hour, (minute + 1) % 60) end, function() emit(hour, (minute + 59) % 60) end),
         }),
     })

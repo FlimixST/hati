@@ -30,7 +30,6 @@ pub struct Surface {
     fscale: Option<WpFractionalScaleV1>,
     frame_cb: Option<WlCallback>,
     pub scale_num: u32,
-    pub dirty: bool,
 }
 
 impl Surface {
@@ -62,7 +61,6 @@ impl Surface {
             } else {
                 initial_scale_num
             },
-            dirty: false,
         }
     }
 
@@ -83,10 +81,11 @@ impl Surface {
     }
 
     pub fn set_viewport_destination(&self, width: i32, height: i32) {
-        if let Some(vp) = &self.viewport {
-            if width > 0 && height > 0 {
-                vp.set_destination(width, height);
-            }
+        if let Some(vp) = &self.viewport
+            && width > 0
+            && height > 0
+        {
+            vp.set_destination(width, height);
         }
     }
 

@@ -11,7 +11,7 @@ export type RamInfo = {
 export type SysSnapshot = {
     cpu: number,
     cores: { number },
-    temp_c: number,
+    temp_c: number?,
     ram: number,
     ram_used_gb: number,
     ram_free_gb: number,
@@ -30,15 +30,18 @@ export type SysSnapshot = {
     uptime_s: number,
 }
 
+export type SysState = SysSnapshot
+
 export type SysInfo = {
     cpu: state.ReadonlySignal<number>,
     ram: state.ReadonlySignal<RamInfo>,
     temp: state.ReadonlySignal<number?>,
     uptime: state.ReadonlySignal<number>,
-    snapshot: state.ReadonlySignal<SysSnapshot>,
+    state: state.ReadonlySignal<SysSnapshot>,
     set_interval: (ms: number) -> (),
     refresh: () -> (),
+    start: () -> (),
     stop: () -> (),
 }
 
-return (nil :: any) :: SysInfo
+return {} :: SysInfo

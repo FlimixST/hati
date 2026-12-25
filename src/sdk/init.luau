@@ -2,9 +2,17 @@
 
 local loader = ...
 
-local loaded_modules: { [string]: any } = {}
+local loaded_modules: { [string]: unknown } = {}
 local loading_modules: { [string]: boolean } = {}
 local module_dirs: { string } = {}
+local ui_native_cache: unknown = nil
+
+local function get_ui_native(): unknown
+    if ui_native_cache == nil then
+        ui_native_cache = loader.ui_native()
+    end
+    return ui_native_cache
+end
 
 local function normalize(path: string): string
     local absolute = path:sub(1, 1) == "/"
@@ -42,17 +50,45 @@ local function with_extension(path: string): string
     return if path:sub(-5) == ".luau" then path else path .. ".luau"
 end
 
-local function require_module(name: string): any
+local function check_cache(cache_key: string, name: string): unknown
+    local cached = loaded_modules[cache_key]
+    if cached ~= nil then
+        return cached
+    end
+    if loading_modules[cache_key] then
+        error("circular require: " .. name, 2)
+    end
+    return nil
+end
+
+local function run_chunk(cache_key: string, dir: string?, chunk: (...any) -> any, ...: any): unknown
+    loading_modules[cache_key] = true
+    if dir ~= nil then
+        module_dirs[#module_dirs + 1] = dir
+    end
+    local ok, value = pcall(chunk, ...)
+    if dir ~= nil then
+        module_dirs[#module_dirs] = nil
+    end
+    loading_modules[cache_key] = nil
+    if not ok then
+        error(value, 0)
+    end
+    if value == nil then
+        value = true
+    end
+    loaded_modules[cache_key] = value
+    return value
+end
+
+local function require_module(name: string): unknown
     assert(type(name) == "string", "expected a module name")
     local builtin = name:match("^@hati/([%w_%-/]+)$")
     if builtin then
         local cache_key = "@hati/" .. builtin
-        local cached = loaded_modules[cache_key]
+        local cached = check_cache(cache_key, name)
         if cached ~= nil then
             return cached
-        end
-        if loading_modules[cache_key] then
-            error("circular require: " .. name, 2)
         end
 
         local native_mod = loader.load_native(builtin)
@@ -65,32 +101,19 @@ local function require_module(name: string): any
         if chunk == nil then
             error(err, 2)
         end
-        loading_modules[cache_key] = true
-        local ok, value = pcall(chunk, loader.ui_native(), require_module)
-        loading_modules[cache_key] = nil
-        if not ok then
-            error(value, 0)
-        end
-        if value == nil then
-            value = true
-        end
-        loaded_modules[cache_key] = value
-        return value
+        return run_chunk(cache_key, nil, chunk, get_ui_native(), require_module)
     end
 
     local path = with_extension(module_path(name))
-    local cached = loaded_modules[path]
+    local cached = check_cache(path, name)
     if cached ~= nil then
         return cached
-    end
-    if loading_modules[path] then
-        error("circular require: " .. name, 2)
     end
 
     local chunk, err = loader.load_module(path)
     if chunk == nil and err == "missing" then
         path = path:gsub("%.luau$", "/init.luau")
-        cached = loaded_modules[path]
+        cached = check_cache(path, name)
         if cached ~= nil then
             return cached
         end
@@ -103,19 +126,8 @@ local function require_module(name: string): any
         error(err, 0)
     end
 
-    loading_modules[path] = true
-    module_dirs[#module_dirs + 1] = path:match("^(.*)/[^/]*$") or "."
-    local ok, value = pcall(chunk)
-    module_dirs[#module_dirs] = nil
-    loading_modules[path] = nil
-    if not ok then
-        error(value, 0)
-    end
-    if value == nil then
-        value = true
-    end
-    loaded_modules[path] = value
-    return value
+    local dir = path:match("^(.*)/[^/]*$") or "."
+    return run_chunk(path, dir, chunk)
 end
 
 return require_module

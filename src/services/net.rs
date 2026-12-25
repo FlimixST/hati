@@ -6,23 +6,28 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use mlua::{Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
+use mlua::{Lua, RegistryKey, Result as LuaResult, Table, Value};
 use ureq::Agent;
 
-use crate::runtime::{Waker, vm};
+use crate::runtime::{Waker, args, vm};
+use crate::services::{lua_to_f64, next_id_u64};
 
 const WORKER_COUNT: usize = 4;
 const MAX_IN_FLIGHT: usize = 16;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
-struct RequestJob {
-    id: u64,
+struct RequestSpec {
     method: HttpMethod,
     url: String,
     body: Option<Vec<u8>>,
     headers: Vec<(String, String)>,
     timeout: Option<Duration>,
+}
+
+struct RequestJob {
+    id: u64,
+    spec: RequestSpec,
 }
 
 #[derive(Clone, Copy)]
@@ -36,19 +41,21 @@ enum HttpMethod {
 }
 
 impl HttpMethod {
-    fn parse(name: &str) -> Self {
-        if name.eq_ignore_ascii_case("POST") {
-            Self::Post
+    fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("GET") {
+            Some(Self::Get)
+        } else if name.eq_ignore_ascii_case("POST") {
+            Some(Self::Post)
         } else if name.eq_ignore_ascii_case("PUT") {
-            Self::Put
+            Some(Self::Put)
         } else if name.eq_ignore_ascii_case("PATCH") {
-            Self::Patch
+            Some(Self::Patch)
         } else if name.eq_ignore_ascii_case("DELETE") {
-            Self::Delete
+            Some(Self::Delete)
         } else if name.eq_ignore_ascii_case("HEAD") {
-            Self::Head
+            Some(Self::Head)
         } else {
-            Self::Get
+            None
         }
     }
 }
@@ -61,60 +68,24 @@ struct Completed {
 }
 
 struct NetInner {
+    waker: Waker,
+    closed: bool,
     job_tx: Option<Sender<RequestJob>>,
-    done_rx: Receiver<Completed>,
+    done_rx: Option<Receiver<Completed>>,
     workers: Vec<JoinHandle<()>>,
     callbacks: HashMap<u64, RegistryKey>,
     next_id: u64,
 }
 
 impl NetInner {
-    fn start_request(
-        &mut self,
-        lua: &Lua,
-        method: HttpMethod,
-        url: String,
-        body: Option<Vec<u8>>,
-        headers: Vec<(String, String)>,
-        timeout: Option<Duration>,
-        cb: mlua::Function,
-    ) -> Result<(), &'static str> {
-        let Some(tx) = &self.job_tx else {
+    fn ensure_started(&mut self) -> Result<(), &'static str> {
+        if self.closed {
             return Err("NetClosed");
-        };
-        if self.callbacks.len() >= MAX_IN_FLIGHT {
-            return Err("TooManyRequests");
+        }
+        if self.job_tx.is_some() {
+            return Ok(());
         }
 
-        let key = lua.create_registry_value(cb).map_err(|_| "OutOfMemory")?;
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-
-        let job = RequestJob {
-            id,
-            method,
-            url,
-            body,
-            headers,
-            timeout,
-        };
-        match tx.try_send(job) {
-            Ok(()) => {
-                self.callbacks.insert(id, key);
-                Ok(())
-            }
-            Err(TrySendError::Full(_)) => Err("TooManyRequests"),
-            Err(TrySendError::Disconnected(_)) => Err("NetClosed"),
-        }
-    }
-}
-
-pub struct NetService {
-    inner: Rc<RefCell<NetInner>>,
-}
-
-impl NetService {
-    pub fn new(waker: Waker) -> Self {
         let (job_tx, job_rx) = crossbeam_channel::bounded::<RequestJob>(MAX_IN_FLIGHT);
         let (done_tx, done_rx) = crossbeam_channel::unbounded::<Completed>();
 
@@ -128,28 +99,104 @@ impl NetService {
         for idx in 0..WORKER_COUNT {
             let rx = job_rx.clone();
             let tx = done_tx.clone();
-            let waker_c = waker.clone();
+            let waker_c = self.waker.clone();
             let agent_c = agent.clone();
-            let handle = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("hati-net-{idx}"))
                 .spawn(move || worker_loop(agent_c, rx, tx, waker_c))
-                .expect("spawn net worker");
-            workers.push(handle);
+            {
+                Ok(handle) => workers.push(handle),
+                Err(err) => {
+                    log::error!("net worker spawn: {err}");
+                    break;
+                }
+            }
+        }
+        if workers.is_empty() {
+            return Err("NetSpawnFailed");
         }
 
+        self.job_tx = Some(job_tx);
+        self.done_rx = Some(done_rx);
+        self.workers = workers;
+        Ok(())
+    }
+
+    fn start_request(
+        &mut self,
+        lua: &Lua,
+        spec: RequestSpec,
+        cb: mlua::Function,
+    ) -> Result<(), &'static str> {
+        self.ensure_started()?;
+        let Some(tx) = &self.job_tx else {
+            return Err("NetClosed");
+        };
+        if self.callbacks.len() >= MAX_IN_FLIGHT {
+            return Err("TooManyRequests");
+        }
+
+        let key = lua.create_registry_value(cb).map_err(|_| "OutOfMemory")?;
+        let id = next_id_u64(&mut self.next_id);
+
+        let job = RequestJob { id, spec };
+        match tx.try_send(job) {
+            Ok(()) => {
+                self.callbacks.insert(id, key);
+                Ok(())
+            }
+            Err(TrySendError::Full(_)) => {
+                let _ = lua.remove_registry_value(key);
+                Err("TooManyRequests")
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                let _ = lua.remove_registry_value(key);
+                Err("NetClosed")
+            }
+        }
+    }
+
+    fn take_workers_and_close(&mut self) -> Vec<JoinHandle<()>> {
+        self.closed = true;
+        self.job_tx.take();
+        self.callbacks.clear();
+        if let Some(done_rx) = self.done_rx.take() {
+            while done_rx.try_recv().is_ok() {}
+        }
+        std::mem::take(&mut self.workers)
+    }
+}
+
+impl Drop for NetInner {
+    fn drop(&mut self) {
+        for handle in self.take_workers_and_close() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct NetService {
+    inner: Rc<RefCell<NetInner>>,
+}
+
+impl NetService {
+    pub fn new(waker: Waker) -> Self {
         Self {
             inner: Rc::new(RefCell::new(NetInner {
-                job_tx: Some(job_tx),
-                done_rx,
-                workers,
+                waker,
+                closed: false,
+                job_tx: None,
+                done_rx: None,
+                workers: Vec::new(),
                 callbacks: HashMap::new(),
                 next_id: 1,
             })),
         }
     }
 
-    pub fn create_module(this: Rc<RefCell<Self>>, lua: &Lua) -> LuaResult<Table> {
-        let inner = Rc::clone(&this.borrow().inner);
+    pub fn create_module(&self, lua: &Lua) -> LuaResult<Table> {
+        let inner = Rc::clone(&self.inner);
         let table = lua.create_table()?;
 
         {
@@ -166,18 +213,17 @@ impl NetService {
                     let Ok(url_str) = url.to_str() else {
                         return vm::nil_err(lua, "InvalidUrl");
                     };
-                    if let Err(msg) = inner_c.borrow_mut().start_request(
-                        lua,
-                        HttpMethod::Get,
-                        url_str.to_string(),
-                        None,
-                        Vec::new(),
-                        None,
-                        func,
-                    ) {
+                    let spec = RequestSpec {
+                        method: HttpMethod::Get,
+                        url: url_str.to_string(),
+                        body: None,
+                        headers: Vec::new(),
+                        timeout: None,
+                    };
+                    if let Err(msg) = inner_c.borrow_mut().start_request(lua, spec, func) {
                         return vm::nil_err(lua, msg);
                     }
-                    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+                    args::ok_bool(true)
                 })?,
             )?;
         }
@@ -201,11 +247,15 @@ impl NetService {
                     };
 
                     let method = match opts_tbl.get::<Value>("method") {
-                        Ok(Value::String(m)) => m
-                            .to_str()
-                            .map(|s| HttpMethod::parse(&s))
-                            .unwrap_or(HttpMethod::Get),
-                        _ => HttpMethod::Get,
+                        Ok(Value::Nil) => HttpMethod::Get,
+                        Ok(Value::String(m)) => {
+                            let Some(parsed) = m.to_str().ok().and_then(|s| HttpMethod::parse(&s))
+                            else {
+                                return vm::nil_err(lua, "InvalidMethod");
+                            };
+                            parsed
+                        }
+                        _ => return vm::nil_err(lua, "InvalidMethod"),
                     };
 
                     let body = match opts_tbl.get::<Value>("body") {
@@ -216,18 +266,17 @@ impl NetService {
                     let headers = read_headers(&opts_tbl);
                     let timeout = read_timeout(&opts_tbl);
 
-                    if let Err(msg) = inner_c.borrow_mut().start_request(
-                        lua,
+                    let spec = RequestSpec {
                         method,
-                        url_str.to_string(),
+                        url: url_str.to_string(),
                         body,
                         headers,
                         timeout,
-                        func,
-                    ) {
+                    };
+                    if let Err(msg) = inner_c.borrow_mut().start_request(lua, spec, func) {
                         return vm::nil_err(lua, msg);
                     }
-                    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+                    args::ok_bool(true)
                 })?,
             )?;
         }
@@ -235,11 +284,14 @@ impl NetService {
         Ok(table)
     }
 
-    pub fn pump(&mut self, lua: &Lua) {
+    pub fn pump(&self, lua: &Lua) {
         let ready: Vec<(RegistryKey, Completed)> = {
             let mut inner = self.inner.borrow_mut();
+            let Some(done_rx) = inner.done_rx.clone() else {
+                return;
+            };
             let mut batch = Vec::new();
-            while let Ok(item) = inner.done_rx.try_recv() {
+            while let Ok(item) = done_rx.try_recv() {
                 if let Some(key) = inner.callbacks.remove(&item.id) {
                     batch.push((key, item));
                 }
@@ -250,27 +302,19 @@ impl NetService {
         for (key, item) in ready {
             if let Some(err_msg) = item.err_msg {
                 vm::call_registry(lua, &key, (false, err_msg), "net.request");
-            } else {
-                let Ok(tbl) = lua.create_table_with_capacity(0, 2) else {
-                    continue;
-                };
+            } else if let Ok(tbl) = lua.create_table_with_capacity(0, 2) {
                 let _ = tbl.set("status", item.status as i32);
                 if let Ok(body_str) = lua.create_string(&item.body) {
                     let _ = tbl.set("body", body_str);
                 }
                 vm::call_registry(lua, &key, (true, tbl), "net.request");
             }
+            let _ = lua.remove_registry_value(key);
         }
     }
 
-    pub fn shutdown(&mut self) {
-        let workers = {
-            let mut inner = self.inner.borrow_mut();
-            inner.job_tx.take();
-            inner.callbacks.clear();
-            while inner.done_rx.try_recv().is_ok() {}
-            std::mem::take(&mut inner.workers)
-        };
+    pub fn shutdown(&self) {
+        let workers = self.inner.borrow_mut().take_workers_and_close();
         for handle in workers {
             let _ = handle.join();
         }
@@ -291,7 +335,7 @@ fn worker_loop(
     }
 }
 
-impl RequestJob {
+impl RequestSpec {
     fn configure<B>(&self, mut req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
         if let Some(timeout) = self.timeout {
             req = req.config().timeout_global(Some(timeout)).build();
@@ -304,26 +348,27 @@ impl RequestJob {
 }
 
 fn execute_job(agent: &Agent, job: RequestJob) -> Completed {
+    let spec = &job.spec;
     let send = |req: ureq::RequestBuilder<ureq::typestate::WithBody>| {
-        let req = job.configure(req);
-        match &job.body {
+        let req = spec.configure(req);
+        match &spec.body {
             Some(body) => req.send(body.as_slice()),
             None => req.send_empty(),
         }
     };
-    let response = match job.method {
-        HttpMethod::Get => job.configure(agent.get(&job.url)).call(),
-        HttpMethod::Head => job.configure(agent.head(&job.url)).call(),
+    let response = match spec.method {
+        HttpMethod::Get => spec.configure(agent.get(&spec.url)).call(),
+        HttpMethod::Head => spec.configure(agent.head(&spec.url)).call(),
         HttpMethod::Delete => {
-            let req = job.configure(agent.delete(&job.url));
-            match job.body {
-                Some(body) => req.force_send_body().send(body),
+            let req = spec.configure(agent.delete(&spec.url));
+            match &spec.body {
+                Some(body) => req.force_send_body().send(body.as_slice()),
                 None => req.call(),
             }
         }
-        HttpMethod::Post => send(agent.post(&job.url)),
-        HttpMethod::Put => send(agent.put(&job.url)),
-        HttpMethod::Patch => send(agent.patch(&job.url)),
+        HttpMethod::Post => send(agent.post(&spec.url)),
+        HttpMethod::Put => send(agent.put(&spec.url)),
+        HttpMethod::Patch => send(agent.patch(&spec.url)),
     };
 
     let mut resp = match response {
@@ -383,10 +428,10 @@ fn read_headers(opts: &Table) -> Vec<(String, String)> {
 }
 
 fn read_timeout(opts: &Table) -> Option<Duration> {
-    let ms = match opts.get::<Value>("timeout").ok()? {
-        Value::Integer(i) if i > 0 => i as f64,
-        Value::Number(f) if f.is_finite() && f > 0.0 => f,
-        _ => return None,
-    };
+    let val = opts.get::<Value>("timeout").ok()?;
+    let ms = lua_to_f64(&val)?;
+    if !ms.is_finite() || ms <= 0.0 {
+        return None;
+    }
     Some(Duration::from_millis(ms as u64))
 }

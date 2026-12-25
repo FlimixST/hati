@@ -16,4 +16,4 @@ export type Ipc = {
     listen: (path: string, on_connect: (conn: IpcConn) -> ()) -> (IpcServer?, string?),
 }
 
-return (nil :: any) :: Ipc
+return {} :: Ipc

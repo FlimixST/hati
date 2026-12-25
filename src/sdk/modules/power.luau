@@ -1,14 +1,15 @@
 --!strict
 
 local _, req = ...
-local dbus = req("@hati/dbus")
-local state = req("@hati/state")
-local process = req("@hati/process")
+local dbus = require("@hati/dbus")
+local dbus_util = req("@hati/modules/dbus_util")
+local state = require("@hati/state")
+local process = require("@hati/process")
 
-local LOGIN1_DEST = "org.freedesktop.login1"
+local LOGIN1_DEST = dbus_util.LOGIN1_DEST
 local LOGIN1_PATH = "/org/freedesktop/login1"
 local LOGIN1_IFACE = "org.freedesktop.login1.Manager"
-local PROPS = "org.freedesktop.DBus.Properties"
+local PROPS = dbus_util.PROPS_IFACE
 
 local PPD_CANDIDATES = {
     { dest = "org.freedesktop.UPower.PowerProfiles", path = "/org/freedesktop/UPower/PowerProfiles", iface = "org.freedesktop.UPower.PowerProfiles" },
@@ -17,23 +18,29 @@ local PPD_CANDIDATES = {
 
 local power = {}
 
-local profile_sig = state.signal("unknown")
+local available_sig = state.signal(false)
+local profile_sig = state.signal(nil :: string?)
 local profiles_sig = state.signal({} :: { string })
 
-local sys_bus: any = nil
+local get_bus = dbus_util.lazy_bus("system")
+local sys_bus: dbus.DbusBus? = nil
 local ppd: { dest: string, path: string, iface: string }? = nil
 local initialized = false
 
-local function apply_ppd_props(props: any)
-    if type(props) ~= "table" then return end
+local function apply_ppd_props(props_raw: unknown)
+    if type(props_raw) ~= "table" then return end
+    local props = props_raw :: { [string]: unknown }
     if type(props.ActiveProfile) == "string" then
         profile_sig:set(props.ActiveProfile)
     end
     if type(props.Profiles) == "table" then
         local names: { string } = {}
-        for _, entry in ipairs(props.Profiles) do
-            if type(entry) == "table" and type(entry.Profile) == "string" then
-                names[#names + 1] = entry.Profile
+        for _, entry in ipairs(props.Profiles :: { unknown }) do
+            if type(entry) == "table" then
+                local prof = (entry :: { [string]: unknown }).Profile
+                if type(prof) == "string" then
+                    names[#names + 1] = prof
+                end
             end
         end
         if #names > 0 then
@@ -43,13 +50,15 @@ local function apply_ppd_props(props: any)
 end
 
 local function probe_ppd(index: number)
-    if not sys_bus or index > #PPD_CANDIDATES then return end
+    local bus = sys_bus
+    if not bus or index > #PPD_CANDIDATES then return end
     local cand = PPD_CANDIDATES[index]
-    sys_bus:call(cand.dest, cand.path, PROPS, "GetAll", { cand.iface }, function(ok: boolean, res: any)
-        if ok and type(res) == "table" and type(res[1]) == "table" then
+    bus:call(cand.dest, cand.path, PROPS, "GetAll", { cand.iface }, function(ok: boolean, res: unknown)
+        local first = dbus_util.first_reply(ok, res)
+        if type(first) == "table" then
             ppd = cand
-            apply_ppd_props(res[1])
-            sys_bus:on(cand.dest, cand.path, PROPS, "PropertiesChanged", function(args: any)
+            apply_ppd_props(first)
+            bus:on(cand.dest, cand.path, PROPS, "PropertiesChanged", function(args: { unknown })
                 if args[1] == cand.iface then
                     apply_ppd_props(args[2])
                 end
@@ -63,26 +72,28 @@ end
 local function ensure_init()
     if initialized then return end
     initialized = true
-    local ok, bus = pcall(dbus.system)
-    if not ok or not bus then return end
+    local bus = get_bus()
+    if not bus then return end
     sys_bus = bus
+    available_sig:set(true)
     probe_ppd(1)
 end
 
+power.available = state.lazy(available_sig, ensure_init)
 power.profile = state.lazy(profile_sig, ensure_init)
 power.profiles = state.lazy(profiles_sig, ensure_init)
 
 function power.set_profile(name: string): boolean
     ensure_init()
-    if not sys_bus or not ppd then return false end
     local target = ppd
-    sys_bus:call_typed(
+    if not sys_bus or not target then return false end
+    dbus_util.set_property(
+        sys_bus,
         target.dest,
         target.path,
-        PROPS,
-        "Set",
-        "ssv",
-        { target.iface, "ActiveProfile", { signature = "s", value = name } },
+        target.iface,
+        "ActiveProfile",
+        { signature = "s", value = name },
         function(ok: boolean)
             if ok then profile_sig:set(name) end
         end

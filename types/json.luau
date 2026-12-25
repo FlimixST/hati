@@ -1,8 +1,8 @@
 --!strict
 
 export type Json = {
-    encode: (value: any) -> (string?, string?),
-    decode: (input: string) -> (any, string?),
+    encode: (value: unknown) -> (string?, string?),
+    decode: (input: string) -> (unknown, string?),
 }
 
-return (nil :: any) :: Json
+return {} :: Json

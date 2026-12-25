@@ -9,7 +9,7 @@ local hex_cache: { [string]: Color } = {}
 local hex_cache_count = 0
 local HEX_CACHE_MAX = 512
 
-function color.parse(value: any, fallback: Color?): Color
+function color.parse(value: (Color | string)?, fallback: Color?): Color
     if value == nil then
         return fallback or TRANSPARENT
     end
@@ -23,10 +23,11 @@ function color.parse(value: any, fallback: Color?): Color
     end
     local hex = if value:byte(1) == 35 then value:sub(2) else value
     assert(#hex == 6 or #hex == 8, "expected #rrggbb or #rrggbbaa")
-    local r = tonumber(hex:sub(1, 2), 16) :: number
-    local g = tonumber(hex:sub(3, 4), 16) :: number
-    local b = tonumber(hex:sub(5, 6), 16) :: number
-    local a = if #hex == 8 then (tonumber(hex:sub(7, 8), 16) :: number) else 255
+    local r = tonumber(hex:sub(1, 2), 16)
+    local g = tonumber(hex:sub(3, 4), 16)
+    local b = tonumber(hex:sub(5, 6), 16)
+    local a = if #hex == 8 then tonumber(hex:sub(7, 8), 16) else 255
+    assert(r and g and b and a, "expected hexadecimal color components")
     local parsed: Color = { r, g, b, a }
     if hex_cache_count >= HEX_CACHE_MAX then
         table.clear(hex_cache)
@@ -37,13 +38,13 @@ function color.parse(value: any, fallback: Color?): Color
     return parsed
 end
 
-function color.with_alpha(value: any, alpha: number): Color
+function color.with_alpha(value: (Color | string)?, alpha: number): Color
     local c = color.parse(value)
     local clamped = math.clamp(alpha, 0, 1)
     return { c[1], c[2], c[3], math.floor(clamped * 255 + 0.5) }
 end
 
-function color.blend(base: any, overlay: any, alpha: number): Color
+function color.blend(base: Color | string, overlay: Color | string, alpha: number): Color
     local b = color.parse(base)
     local o = color.parse(overlay)
     local t = math.clamp(alpha, 0, 1)

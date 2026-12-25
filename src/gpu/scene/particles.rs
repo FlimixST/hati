@@ -66,8 +66,7 @@ impl ParticleStore {
         rate: f32,
         emitter: EmitterConfig,
     ) -> u32 {
-        let handle = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let handle = next_u32_id(&mut self.next_id);
         let seed = seed.unwrap_or(u64::from(handle) * 2654435761);
         let id = self.pool.create(capacity, seed, additive);
         if let Some(sys) = self.pool.get_mut(id) {
@@ -160,6 +159,11 @@ fn apply_emitter_opts(cfg: &mut EmitterConfig, opts: &Table) {
     if let Some(v) = tbl_vec3(opts, "vel_max") {
         cfg.velocity_max = v;
     }
+    for i in 0..3 {
+        if cfg.velocity_max[i] < cfg.velocity_min[i] {
+            cfg.velocity_max[i] = cfg.velocity_min[i];
+        }
+    }
     if let Some(g) = tbl_vec3(opts, "gravity") {
         cfg.gravity = g;
     }
@@ -182,7 +186,10 @@ fn apply_emitter_opts(cfg: &mut EmitterConfig, opts: &Table) {
         cfg.life_min = v.max(0.01);
     }
     if let Some(v) = tbl_f32(opts, "life_max") {
-        cfg.life_max = v.max(cfg.life_min);
+        cfg.life_max = v.max(0.01);
+    }
+    if cfg.life_max < cfg.life_min {
+        cfg.life_max = cfg.life_min;
     }
     if let Some(shape) = tbl_str(opts, "shape") {
         cfg.shape = match shape.as_str() {
@@ -199,11 +206,17 @@ fn apply_emitter_opts(cfg: &mut EmitterConfig, opts: &Table) {
     if let Some(v) = tbl_f32(opts, "rot_max") {
         cfg.rotation_max = v.to_radians();
     }
+    if cfg.rotation_max < cfg.rotation_min {
+        cfg.rotation_max = cfg.rotation_min;
+    }
     if let Some(v) = tbl_f32(opts, "spin_min") {
         cfg.spin_min = v.to_radians();
     }
     if let Some(v) = tbl_f32(opts, "spin_max") {
         cfg.spin_max = v.to_radians();
+    }
+    if cfg.spin_max < cfg.spin_min {
+        cfg.spin_max = cfg.spin_min;
     }
 }
 
@@ -233,7 +246,10 @@ pub(super) fn lua_add_particles(
     let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
         return vm::nil_err(lua, "invalid scene");
     };
-    let seed = opts.and_then(|t| tbl_f32(t, "seed")).map(|v| v as u64);
+    let seed = opts
+        .and_then(|t| tbl_num(t, "seed"))
+        .filter(|&v| v >= 0.0)
+        .map(|v| v as u64);
     let handle = scene
         .particles
         .create(capacity, seed, additive, visible, rate, emitter);

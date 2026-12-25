@@ -1,9 +1,10 @@
 --!strict
 
 local _, req = ...
-local dbus = req("@hati/dbus")
-local state = req("@hati/state")
-local time = req("@hati/time")
+local dbus = require("@hati/dbus")
+local dbus_util = req("@hati/modules/dbus_util")
+local state = require("@hati/state")
+local time = require("@hati/time")
 
 export type NotificationAction = {
     key: string,
@@ -13,7 +14,7 @@ export type NotificationAction = {
 export type Notification = {
     id: number,
     app_name: string,
-    app_icon: string,
+    icon: string,
     summary: string,
     body: string,
     urgency: number,
@@ -33,12 +34,15 @@ local notifications = {}
 local list_sig = state.signal({} :: { Notification })
 local history_sig = state.signal({} :: { Notification })
 local dnd_sig = state.signal(false)
+local available_sig = state.signal(false)
 
 local active_items: { Notification } = {}
 local history_items: { Notification } = {}
 local timers: { [number]: number } = {}
 local next_id = 1
-local bus_ref: any = nil
+local get_bus = dbus_util.lazy_bus("session")
+local bus_ref: dbus.DbusBus? = nil
+local start_err: string? = nil
 local started = false
 
 local function cancel_timer(id: number)
@@ -73,25 +77,31 @@ local function remove_active(id: number, reason: number): boolean
     return false
 end
 
-local function parse_actions(raw: any): { NotificationAction }
+local function parse_actions(raw: unknown): { NotificationAction }
     local out: { NotificationAction } = {}
     if type(raw) ~= "table" then return out end
+    local list = raw :: { unknown }
     local i = 1
-    while i + 1 <= #raw do
+    while i + 1 <= #list do
         out[#out + 1] = {
-            key = tostring(raw[i]),
-            label = tostring(raw[i + 1]),
+            key = tostring(list[i]),
+            label = tostring(list[i + 1]),
         }
         i += 2
     end
     return out
 end
 
-local function start_daemon(): boolean
-    if started then return bus_ref ~= nil end
+local function start_daemon(): (boolean, string?)
+    if started then
+        return bus_ref ~= nil, start_err
+    end
     started = true
-    local ok, bus = pcall(dbus.session)
-    if not ok or not bus then return false end
+    local bus, err = get_bus()
+    if not bus then
+        start_err = err or "dbus session unavailable"
+        return false, start_err
+    end
     bus_ref = bus
 
     bus:export(OBJ_PATH, IFACE, {
@@ -112,7 +122,7 @@ local function start_daemon(): boolean
         CloseNotification = {
             input = "u",
             output = "",
-            call = function(args: { any })
+            call = function(args: { unknown }): { unknown }
                 local id = tonumber(args[1])
                 if id then remove_active(id, 3) end
                 return {}
@@ -121,14 +131,14 @@ local function start_daemon(): boolean
         Notify = {
             input = "susssasa{sv}i",
             output = "u",
-            call = function(args: { any })
+            call = function(args: { unknown }): { unknown }
                 local app_name = tostring(args[1] or "")
                 local replaces_id = tonumber(args[2]) or 0
-                local app_icon = tostring(args[3] or "")
+                local icon = tostring(args[3] or "")
                 local summary = tostring(args[4] or "")
                 local body = tostring(args[5] or "")
                 local actions = parse_actions(args[6])
-                local hints = if type(args[7]) == "table" then args[7] else {}
+                local hints: { [string]: unknown } = if type(args[7]) == "table" then args[7] :: { [string]: unknown } else {}
                 local expire = tonumber(args[8]) or -1
 
                 local id = if replaces_id > 0 then replaces_id else next_id
@@ -144,7 +154,7 @@ local function start_daemon(): boolean
                 local entry: Notification = {
                     id = id,
                     app_name = app_name,
-                    app_icon = app_icon,
+                    icon = icon,
                     summary = summary,
                     body = body,
                     urgency = urgency,
@@ -186,17 +196,26 @@ local function start_daemon(): boolean
         },
     })
 
-    bus:own(BUS_NAME)
-    return true
+    local owned, own_err = bus:own(BUS_NAME)
+    if not owned then
+        start_err = own_err or ("failed to own " .. BUS_NAME)
+        bus_ref = nil
+        return false, start_err
+    end
+
+    available_sig:set(true)
+    return true, nil
 end
 
-notifications.list = state.lazy(list_sig, start_daemon)
-notifications.history = state.lazy(history_sig, start_daemon)
-notifications.dnd = dnd_sig
-
-function notifications.start(): boolean
-    return start_daemon()
+local function on_lazy()
+    start_daemon()
 end
+
+notifications.list = state.lazy(list_sig, on_lazy)
+notifications.history = state.lazy(history_sig, on_lazy)
+notifications.available = state.lazy(available_sig, on_lazy)
+notifications.dnd = state.lazy(dnd_sig, function() end)
+notifications.start = start_daemon
 
 function notifications.dismiss(id: number)
     remove_active(id, 2)

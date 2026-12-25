@@ -1,24 +1,29 @@
 --!strict
 
+export type DbusVariant = {
+    signature: string,
+    value: unknown,
+}
+
 export type DbusMethodSpec = {
     input: string?,
     output: string?,
-    call: (args: { any }) -> { any }?,
+    call: (args: { unknown }, sender: string?) -> { unknown }?,
 }
 
 export type DbusPropertySpec = {
     signature: string,
-    get: () -> any,
-    set: ((value: any) -> ())?,
+    get: () -> unknown,
+    set: ((value: unknown) -> ())?,
 }
 
 export type DbusBus = {
-    call: (self: DbusBus, dest: string, path: string, iface: string, member: string, args: { any }?, cb: (ok: boolean, result: any) -> ()) -> (),
-    call_typed: (self: DbusBus, dest: string, path: string, iface: string, member: string, signature: string, args: { any }, cb: (ok: boolean, result: any) -> ()) -> (),
-    on: (self: DbusBus, sender: string?, path: string?, iface: string?, member: string?, cb: (args: { any }) -> ()) -> () -> (),
+    call: (self: DbusBus, dest: string, path: string, iface: string, member: string, args: { unknown }?, cb: (ok: boolean, result: unknown) -> ()) -> (nil, string?),
+    call_typed: (self: DbusBus, dest: string, path: string, iface: string, member: string, signature: string, args: { unknown }?, cb: (ok: boolean, result: unknown) -> ()) -> (nil, string?),
+    on: (self: DbusBus, sender: string?, path: string?, iface: string?, member: string?, cb: (args: { unknown }) -> ()) -> ((() -> ())?, string?),
     own: (self: DbusBus, name: string) -> (boolean?, string?),
     export: (self: DbusBus, path: string, iface: string, methods: { [string]: DbusMethodSpec }, properties: { [string]: DbusPropertySpec }?) -> (boolean?, string?),
-    emit: (self: DbusBus, path: string, iface: string, member: string, signature: string, args: { any }) -> (boolean?, string?),
+    emit: (self: DbusBus, path: string, iface: string, member: string, signature: string?, args: { unknown }?) -> (boolean?, string?),
     emit_properties_changed: (self: DbusBus, path: string, iface: string, names: { string }) -> (boolean?, string?),
 }
 
@@ -27,4 +32,4 @@ export type Dbus = {
     system: () -> (DbusBus?, string?),
 }
 
-return (nil :: any) :: Dbus
+return {} :: Dbus

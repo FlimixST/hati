@@ -3,8 +3,8 @@ use std::fs;
 use std::rc::Rc;
 
 use mani::ui::{
-    AtlasRegion, ClipRect, GradientDesc, IconDesc, RectDesc, ShadowDesc, SvgCache, SvgError,
-    UiDrawList, UiLayer,
+    ClipRect, GradientDesc, IconDesc, RectDesc, ShadowDesc, SvgCache, SvgError, UiDrawList,
+    UiLayer,
 };
 use mlua::{Lua, MultiValue, Result as LuaResult, Table, Value};
 
@@ -12,7 +12,7 @@ use crate::gpu::{AcquireImageResult, PIXMAP_URI_PREFIX, PixmapFormat, png};
 use crate::runtime::args::{arg_i32, arg_num, arg_str, ok_bool};
 use crate::runtime::vm;
 use crate::ui::WindowId;
-use crate::ui::manager::WindowManager;
+use crate::ui::manager::{UiWindow, WindowManager};
 
 const OFFSCREEN_HANDLE: i32 = -1;
 
@@ -55,13 +55,6 @@ pub fn register_draw_bindings(
     bind!("ui_offscreen_cancel", lua_offscreen_cancel);
 
     Ok(())
-}
-
-fn arg_bytes(args: &MultiValue, idx: usize) -> Option<Vec<u8>> {
-    match args.get(idx)? {
-        Value::String(s) => Some(s.as_bytes().to_vec()),
-        _ => None,
-    }
 }
 
 fn arg_bool(args: &MultiValue, idx: usize) -> bool {
@@ -111,22 +104,38 @@ fn read_radii(args: &MultiValue, idx: usize, scale: f32) -> [f32; 4] {
     [r, r, r, r]
 }
 
-fn resolve_target<'a>(
-    mgr: &'a mut WindowManager,
+fn resolve_target_parts<'a>(
+    windows: &'a mut [UiWindow],
+    offscreen_dl: &'a mut Option<UiDrawList>,
+    offscreen_scale: f32,
     args: &MultiValue,
 ) -> Option<(&'a mut UiDrawList, f32, Option<usize>)> {
     let raw = arg_i32(args, 0, i32::MIN, i32::MAX)?;
     if raw == OFFSCREEN_HANDLE {
-        let scale = mgr.offscreen_scale;
-        let dl = mgr.offscreen_dl.as_mut()?;
-        return Some((dl, scale, None));
+        let dl = offscreen_dl.as_mut()?;
+        return Some((dl, offscreen_scale, None));
     }
     let id = WindowId::decode(raw)?;
     let idx = id.index as usize;
-    let win = mgr.resolve_mut(id)?;
+    let win = windows.get_mut(idx)?;
+    if !win.active || win.generation != id.generation {
+        return None;
+    }
     let scale = win.scale_factor();
     let dl = win.draw_list.as_mut()?;
     Some((dl, scale, Some(idx)))
+}
+
+fn resolve_target<'a>(
+    mgr: &'a mut WindowManager,
+    args: &MultiValue,
+) -> Option<(&'a mut UiDrawList, f32, Option<usize>)> {
+    resolve_target_parts(
+        &mut mgr.windows,
+        &mut mgr.offscreen_dl,
+        mgr.offscreen_scale,
+        args,
+    )
 }
 
 fn lua_window_rect(
@@ -266,11 +275,10 @@ fn lua_window_text(
 
     let assets_rc = Rc::clone(&mgr_rc.borrow().assets);
     let mut assets = assets_rc.borrow_mut();
-    let _ = assets.ensure_fonts();
-    let _ = assets.ensure_svgs();
     let Some(font_id) = assets.resolve_font(font_opt.as_deref()) else {
         return ok_bool(true);
     };
+    let _ = assets.ensure_svgs();
 
     let mut mgr = mgr_rc.borrow_mut();
     let Some((dl, s, _)) = resolve_target(&mut mgr, &args) else {
@@ -278,7 +286,9 @@ fn lua_window_text(
     };
     let px_size = ((size as f32) * s).round().clamp(4.0, 512.0) as u16;
     let assets_mut = &mut *assets;
-    let fonts = assets_mut.fonts.as_mut().unwrap();
+    let Some(fonts) = assets_mut.fonts.as_mut() else {
+        return ok_bool(true);
+    };
     let svgs = assets_mut.svgs.as_mut();
     dl.add_text_with_emoji(
         fonts,
@@ -412,24 +422,14 @@ fn lua_window_image(
     let [r, g, b, a] = read_tint(&args, 7);
     let fit_opt = arg_str(&args, 11);
 
-    let (assets_rc, comp_rc, has_wayland) = {
-        let mgr = mgr_rc.borrow();
-        (
-            Rc::clone(&mgr.assets),
-            Rc::clone(&mgr.compositor),
-            mgr.has_wayland_display(),
-        )
-    };
-    if !has_wayland {
+    let mut mgr = mgr_rc.borrow_mut();
+    if !mgr.has_wayland_display() {
         return ok_bool(false);
     }
-
-    let s = {
-        let mut mgr = mgr_rc.borrow_mut();
-        let Some((_, scale, _)) = resolve_target(&mut mgr, &args) else {
-            return vm::nil_err(lua, "invalid window");
-        };
-        scale
+    let assets_rc = Rc::clone(&mgr.assets);
+    let comp_rc = Rc::clone(&mgr.compositor);
+    let Some((dl, s, _)) = resolve_target(&mut mgr, &args) else {
+        return vm::nil_err(lua, "invalid window");
     };
 
     let req_max = ((w as f32) * s)
@@ -457,7 +457,7 @@ fn lua_window_image(
             height,
         } => {
             let mut uv = [0.0f32, 0.0, 1.0, 1.0];
-            apply_fit_uv(
+            apply_fit(
                 fit_opt.as_deref(),
                 width,
                 height,
@@ -468,10 +468,6 @@ fn lua_window_image(
                 &mut dh,
             );
             let radii = read_radii(&args, 6, s);
-            let mut mgr = mgr_rc.borrow_mut();
-            let Some((dl, _, _)) = resolve_target(&mut mgr, &args) else {
-                return vm::nil_err(lua, "invalid window");
-            };
             dl.add_external_texture(
                 view,
                 uv,
@@ -520,11 +516,21 @@ fn lua_window_preview(
     };
 
     let mut mgr = mgr_rc.borrow_mut();
-    let Some((_, s, win_idx)) = resolve_target(&mut mgr, &args) else {
+    let mgr_mut = &mut *mgr;
+    let Some((dl, s, win_idx)) = resolve_target_parts(
+        &mut mgr_mut.windows,
+        &mut mgr_mut.offscreen_dl,
+        mgr_mut.offscreen_scale,
+        &args,
+    ) else {
         return vm::nil_err(lua, "invalid window");
     };
-    let preview = mgr.bridge.as_mut().and_then(|bridge| {
-        bridge.capture_acquire_preview(&win_id, &app_id, &title, dev, win_idx)
+    let preview = mgr_mut.wayland.as_ref().and_then(|wayland| {
+        let mut conn = wayland.borrow_mut();
+        let slot = conn.capture_mut().find_slot(&win_id, &app_id, &title)?;
+        let gpu = slot.acquire_gpu_preview(&dev.device, &dev.queue)?;
+        slot.mark_drawn_by_window(win_idx);
+        Some(gpu)
     });
     let Some(preview) = preview else {
         return ok_bool(false);
@@ -535,7 +541,7 @@ fn lua_window_preview(
     let mut dw = (w as f32) * s;
     let mut dh = (h as f32) * s;
     let mut uv = [0.0f32, 0.0, 1.0, 1.0];
-    apply_fit_uv(
+    apply_fit(
         fit_opt.as_deref(),
         preview.width,
         preview.height,
@@ -546,9 +552,6 @@ fn lua_window_preview(
         &mut dh,
     );
     let radii = read_radii(&args, 8, s);
-    let Some((dl, _, _)) = resolve_target(&mut mgr, &args) else {
-        return vm::nil_err(lua, "invalid window");
-    };
     dl.add_external_texture(
         preview.view,
         uv,
@@ -579,20 +582,13 @@ fn lua_window_viewport(
     };
     let [r, g, b, a] = read_tint(&args, 7);
 
-    let (scenes_rc, has_wayland) = {
-        let mgr = mgr_rc.borrow();
-        (Rc::clone(&mgr.scenes), mgr.has_wayland_display())
-    };
-    if !has_wayland {
+    let mut mgr = mgr_rc.borrow_mut();
+    if !mgr.has_wayland_display() {
         return ok_bool(false);
     }
-
-    let s = {
-        let mut mgr = mgr_rc.borrow_mut();
-        let Some((_, scale, _)) = resolve_target(&mut mgr, &args) else {
-            return vm::nil_err(lua, "invalid window");
-        };
-        scale
+    let scenes_rc = Rc::clone(&mgr.scenes);
+    let Some((dl, s, _)) = resolve_target(&mut mgr, &args) else {
+        return vm::nil_err(lua, "invalid window");
     };
 
     let pw = ((w as f32) * s).round().clamp(1.0, 8192.0) as u32;
@@ -606,10 +602,6 @@ fn lua_window_viewport(
     };
 
     let radii = read_radii(&args, 6, s);
-    let mut mgr = mgr_rc.borrow_mut();
-    let Some((dl, _, _)) = resolve_target(&mut mgr, &args) else {
-        return vm::nil_err(lua, "invalid window");
-    };
     dl.add_external_texture(
         view,
         [0.0, 0.0, 1.0, 1.0],
@@ -627,7 +619,7 @@ fn lua_window_viewport(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_fit_uv(
+fn apply_fit(
     fit_opt: Option<&str>,
     img_w: u32,
     img_h: u32,
@@ -637,47 +629,25 @@ fn apply_fit_uv(
     dw: &mut f32,
     dh: &mut f32,
 ) {
-    let mut reg = AtlasRegion {
-        x: 0,
-        y: 0,
-        w: img_w.min(65535),
-        h: img_h.min(65535),
-        uv: *uv,
-    };
-    apply_fit(fit_opt, img_w, img_h, &mut reg, dx, dy, dw, dh);
-    *uv = reg.uv;
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_fit(
-    fit_opt: Option<&str>,
-    region_w: u32,
-    region_h: u32,
-    reg: &mut AtlasRegion,
-    dx: &mut f32,
-    dy: &mut f32,
-    dw: &mut f32,
-    dh: &mut f32,
-) {
     let Some(fit) = fit_opt else {
         return;
     };
-    if region_w == 0 || region_h == 0 || *dw <= 0.0 || *dh <= 0.0 {
+    if img_w == 0 || img_h == 0 || *dw <= 0.0 || *dh <= 0.0 {
         return;
     }
-    let img_aspect = (region_w as f32) / (region_h as f32);
+    let img_aspect = (img_w as f32) / (img_h as f32);
     let box_aspect = *dw / *dh;
     if fit == "cover" {
         if img_aspect > box_aspect {
             let k = box_aspect / img_aspect;
-            let trim = (reg.uv[2] - reg.uv[0]) * (1.0 - k) * 0.5;
-            reg.uv[0] += trim;
-            reg.uv[2] -= trim;
+            let trim = (uv[2] - uv[0]) * (1.0 - k) * 0.5;
+            uv[0] += trim;
+            uv[2] -= trim;
         } else {
             let k = img_aspect / box_aspect;
-            let trim = (reg.uv[3] - reg.uv[1]) * (1.0 - k) * 0.5;
-            reg.uv[1] += trim;
-            reg.uv[3] -= trim;
+            let trim = (uv[3] - uv[1]) * (1.0 - k) * 0.5;
+            uv[1] += trim;
+            uv[3] -= trim;
         }
     } else if fit == "contain" {
         if img_aspect > box_aspect {
@@ -763,12 +733,11 @@ fn lua_window_paint(
         return vm::nil_err(lua, "invalid window");
     };
     let mut mgr = mgr_rc.borrow_mut();
-    let reset = mgr.svg_atlas_reset;
-    mgr.svg_atlas_reset = false;
     let Some(win) = mgr.resolve_raw_mut(raw) else {
         return vm::nil_err(lua, "invalid window");
     };
     win.dirty = true;
+    let reset = std::mem::take(&mut mgr.svg_atlas_reset);
     mgr.wake();
     Ok(MultiValue::from_vec(vec![
         Value::Boolean(true),
@@ -787,7 +756,10 @@ fn lua_load_font(
     let assets_rc = Rc::clone(&mgr_rc.borrow().assets);
     let mut assets = assets_rc.borrow_mut();
     match assets.load_font_file(&path) {
-        Ok(id) => Ok(MultiValue::from_vec(vec![Value::Integer(i32::from(id))])),
+        Ok(id) => {
+            mgr_rc.borrow_mut().clear_layout_text_cache();
+            Ok(MultiValue::from_vec(vec![Value::Integer(i32::from(id))]))
+        }
         Err(err) => vm::nil_err(lua, err.to_string()),
     }
 }
@@ -805,7 +777,6 @@ fn lua_measure_text(
 
     let assets_rc = Rc::clone(&mgr_rc.borrow().assets);
     let mut assets = assets_rc.borrow_mut();
-    let _ = assets.ensure_fonts();
     let Some(font_id) = assets.resolve_font(font_opt.as_deref()) else {
         return Ok(MultiValue::from_vec(vec![
             Value::Number(0.0),
@@ -813,11 +784,7 @@ fn lua_measure_text(
         ]));
     };
     let px_size = size.round().clamp(4.0, 512.0) as u16;
-    let bounds = assets
-        .fonts
-        .as_mut()
-        .unwrap()
-        .measure_text(font_id, px_size, &value);
+    let bounds = assets.ensure_fonts().measure_text(font_id, px_size, &value);
     Ok(MultiValue::from_vec(vec![
         Value::Number(f64::from(bounds.width)),
         Value::Number(f64::from(bounds.height)),
@@ -856,7 +823,7 @@ fn lua_register_pixmap(
     let Some(height) = arg_i32(&args, 2, 1, 2048) else {
         return vm::nil_err(lua, "invalid height");
     };
-    let Some(raw_bytes) = arg_bytes(&args, 3) else {
+    let Some(Value::String(raw_bytes)) = args.get(3) else {
         return vm::nil_err(lua, "expected pixel bytes");
     };
     let fmt_str = arg_str(&args, 4).unwrap_or_else(|| "rgba".to_string());
@@ -867,10 +834,13 @@ fn lua_register_pixmap(
     };
 
     let assets_rc = Rc::clone(&mgr_rc.borrow().assets);
-    if let Err(err) = assets_rc
-        .borrow_mut()
-        .register_pixmap(&key, width as u32, height as u32, &raw_bytes, format)
-    {
+    if let Err(err) = assets_rc.borrow_mut().register_pixmap(
+        &key,
+        width as u32,
+        height as u32,
+        raw_bytes.as_bytes().as_ref(),
+        format,
+    ) {
         return vm::nil_err(lua, err.to_string());
     }
     ok_bool(true)
@@ -901,11 +871,11 @@ fn lua_capture_output(
         return vm::nil_err(lua, "expected pixmap uri");
     };
 
-    let mut mgr = mgr_rc.borrow_mut();
-    let captured = match mgr.bridge.as_mut() {
-        Some(bridge) => match bridge.capture_output_rgba(&output_name) {
+    let mgr = mgr_rc.borrow();
+    let captured = match mgr.wayland.as_ref() {
+        Some(wayland) => match wayland.borrow_mut().capture_output_rgba(&output_name) {
             Ok(img) => img,
-            Err(err) => return vm::nil_err(lua, err),
+            Err(err) => return vm::nil_err(lua, err.to_string()),
         },
         None => return vm::nil_err(lua, "wayland unavailable"),
     };
@@ -996,10 +966,6 @@ fn lua_offscreen_export(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let mut mgr = mgr_rc.borrow_mut();
-    let Some(dl) = mgr.offscreen_dl.take() else {
-        return vm::nil_err(lua, "no offscreen draw pass");
-    };
     let Some(width) = arg_i32(&args, 0, 1, 8192) else {
         return vm::nil_err(lua, "invalid width");
     };
@@ -1008,6 +974,11 @@ fn lua_offscreen_export(
     };
     let out_path = arg_str(&args, 2).unwrap_or_default();
     let copy_clipboard = arg_bool(&args, 3);
+
+    let mut mgr = mgr_rc.borrow_mut();
+    let Some(dl) = mgr.offscreen_dl.take() else {
+        return vm::nil_err(lua, "no offscreen draw pass");
+    };
 
     let rgba = {
         let assets = mgr.assets.borrow();
@@ -1038,10 +1009,10 @@ fn lua_offscreen_export(
     }
 
     if copy_clipboard {
-        let Some(bridge) = mgr.bridge.as_mut() else {
+        let Some(wayland) = mgr.wayland.as_ref() else {
             return vm::nil_err(lua, "wayland unavailable");
         };
-        if !bridge.clipboard_set_png(&png_bytes) {
+        if !wayland.borrow_mut().set_clipboard_png(&png_bytes) {
             return vm::nil_err(lua, "clipboard unavailable");
         }
     }

@@ -1,6 +1,36 @@
 --!strict
 
-local native = ...
+local wm_types = require("@hati/wm/types")
+
+export type Rect = wm_types.Rect
+export type LayerInfo = wm_types.LayerInfo
+export type Workspace = wm_types.Workspace
+export type WindowInfo = wm_types.WindowInfo
+export type ActiveWindow = wm_types.ActiveWindow
+export type OutputInfo = wm_types.OutputInfo
+export type KeyboardInfo = wm_types.KeyboardInfo
+export type BellEvent = wm_types.BellEvent
+export type OutputConfig = wm_types.OutputConfig
+export type Emit = wm_types.Emit
+export type WmDriver = wm_types.WmDriver
+
+type WaylandSnapshot = {
+    workspaces: { Workspace }?,
+    windows: { WindowInfo }?,
+    active_window: ActiveWindow?,
+}
+
+type WaylandNative = {
+    wl_wm_available: (() -> boolean)?,
+    wl_wm_state: (() -> WaylandSnapshot?)?,
+    wl_wm_on_change: ((cb: (() -> ())?) -> ())?,
+    wl_wm_focus_workspace: ((target: string) -> ())?,
+    wl_wm_focus_window: ((id: number) -> ())?,
+    wl_wm_close_window: ((id: number) -> ())?,
+}
+
+local native_raw = ...
+local native: WaylandNative? = if type(native_raw) == "table" then native_raw :: WaylandNative else nil
 
 local wayland = {}
 
@@ -11,7 +41,7 @@ function wayland.available(): boolean
     return native.wl_wm_available() == true
 end
 
-function wayland.connect(emit: any): any
+function wayland.connect(emit: Emit): WmDriver
     local function sync()
         if not native or not native.wl_wm_state then
             return
@@ -23,7 +53,7 @@ function wayland.connect(emit: any): any
         emit.workspaces(if type(snap.workspaces) == "table" then snap.workspaces else {})
         emit.windows(if type(snap.windows) == "table" then snap.windows else {})
         emit.active_window(if type(snap.active_window) == "table" then snap.active_window else nil)
-        emit.snapshot(snap)
+        emit.snapshot(snap :: { [string]: unknown })
     end
 
     if native and native.wl_wm_on_change then

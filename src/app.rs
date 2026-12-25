@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use rustix::event::epoll::EventFlags;
 use thiserror::Error;
 
-use crate::platform::{PopupPlacement, WaylandConnection, WaylandError, WindowEvent, WindowKind};
+use crate::platform::{
+    PopupPlacement, SCALE_BASE, WaylandConnection, WaylandError, WindowEvent, WindowKind,
+};
 use crate::runtime::{FdToken, Host, Reactor, ReactorEvent, ReactorOptions, Runtime, RuntimeError};
 use crate::sys::Inotify;
 use crate::ui::{UiCommand, WindowManager};
@@ -33,7 +35,7 @@ pub fn check_script(script_path: &str) -> Result<(), AppError> {
         handle_signals: false,
     })?));
     let host = Host::new(reactor.borrow().waker());
-    let mut rt = Runtime::new(Rc::clone(&reactor), &host, None, 120)?;
+    let mut rt = Runtime::new(Rc::clone(&reactor), &host, None, SCALE_BASE)?;
     rt.windows.borrow_mut().set_outputs(&[], &[]);
     rt.load_file(script_path)?;
     drop(rt);
@@ -129,36 +131,37 @@ impl App {
         let Some(inotify) = &self.inotify else {
             return;
         };
-        let mut dirs = Vec::new();
-        if let Some(parent) = Path::new(&self.script_path).parent() {
-            let p = parent.to_string_lossy().into_owned();
-            dirs.push(if p.is_empty() { ".".to_string() } else { p });
-        }
-        for path in self.rt.module_paths() {
-            if let Some(parent) = Path::new(&path).parent() {
-                let p = parent.to_string_lossy().into_owned();
-                dirs.push(if p.is_empty() { ".".to_string() } else { p });
-            }
-        }
-        for dir in dirs {
-            if self.watched_dirs.contains(&dir) {
+        let paths = self.rt.module_paths.borrow();
+        for path in std::iter::once(self.script_path.as_str())
+            .chain(paths.iter().map(String::as_str))
+        {
+            let Some(parent) = Path::new(path).parent() else {
                 continue;
-            }
-            if inotify.add_dir(&dir).is_ok() {
-                self.watched_dirs.insert(dir);
+            };
+            let parent_str = parent.to_string_lossy();
+            let dir = if parent_str.is_empty() {
+                "."
+            } else {
+                parent_str.as_ref()
+            };
+            if !self.watched_dirs.contains(dir) && inotify.add_dir(dir).is_ok() {
+                self.watched_dirs.insert(dir.to_string());
             }
         }
     }
 
+    fn clear_window_surface(&self, index: usize) {
+        self.rt.windows.borrow_mut().set_window_surface(index, None);
+    }
+
     fn destroy_all_platform_windows(&mut self) {
-        let mut wm = self.rt.windows.borrow_mut();
         for (&ui_idx, &plat_id) in &self.window_map {
             // Destroy wgpu SurfaceTarget before destroying wl_surface.
-            if ui_idx < wm.windows.len() {
-                wm.windows[ui_idx].surface_target = None;
-                wm.windows[ui_idx].surface = None;
-            }
-            self.conn.borrow_mut().capture_mut().clear_window_previews(ui_idx);
+            self.clear_window_surface(ui_idx);
+            self.conn
+                .borrow_mut()
+                .capture_mut()
+                .clear_window_previews(ui_idx);
             self.conn.borrow_mut().destroy_window(plat_id);
         }
         self.window_map.clear();
@@ -171,9 +174,13 @@ impl App {
             (c.output_names(), c.output_scales(), c.default_scale_num())
         };
 
-        // Build and validate the new session on the same Host before touching live windows.
-        let mut next = match Runtime::new(Rc::clone(&self.reactor), &self.host, None, default_scale)
-        {
+        // Attach Wayland before loading so top-level wm, capture, clipboard, and hotkeys work.
+        let mut next = match Runtime::new(
+            Rc::clone(&self.reactor),
+            &self.host,
+            Some(Rc::clone(&self.conn)),
+            default_scale,
+        ) {
             Ok(rt) => rt,
             Err(err) => {
                 log::warn!("script reload rejected: {err}");
@@ -184,21 +191,18 @@ impl App {
             .borrow_mut()
             .set_outputs(&output_names, &output_scales);
 
+        self.conn.borrow_mut().hotkeys_mut().clear_all();
+        self.conn.borrow_mut().stop_capture_streaming();
+
         if let Err(err) = next.load_file(&self.script_path) {
             log::warn!("script reload rejected: {err}");
             return;
         }
 
-        self.conn.borrow_mut().hotkeys_mut().clear_all();
         self.destroy_all_platform_windows();
         let old = std::mem::replace(&mut self.rt, next);
         drop(old);
 
-        // Only expose the live connection after the replacement script succeeds.
-        self.rt
-            .windows
-            .borrow_mut()
-            .attach_wayland(Rc::clone(&self.conn));
         self.flush_commands();
         self.add_script_watches();
         log::info!("reloaded {}", self.script_path);
@@ -215,8 +219,11 @@ impl App {
                 } => {
                     if let Some(old_plat) = self.window_map.remove(&index) {
                         self.platform_to_ui.remove(&old_plat);
-                        self.rt.windows.borrow_mut().windows[index].surface_target = None;
-                        self.rt.windows.borrow_mut().set_window_surface(index, None);
+                        self.conn
+                            .borrow_mut()
+                            .capture_mut()
+                            .clear_window_previews(index);
+                        self.clear_window_surface(index);
                         self.conn.borrow_mut().destroy_window(old_plat);
                     }
                     let created = self.conn.borrow_mut().create_window(&options);
@@ -225,11 +232,7 @@ impl App {
                             let surf_ptr = self.conn.borrow().window_raw_surface_ptr(plat_id);
                             self.window_map.insert(index, plat_id);
                             self.platform_to_ui.insert(plat_id, index);
-                            let opt_ptr = if surf_ptr.is_null() {
-                                None
-                            } else {
-                                Some(surf_ptr)
-                            };
+                            let opt_ptr = (!surf_ptr.is_null()).then_some(surf_ptr);
                             self.rt.windows.borrow_mut().set_window_surface(index, opt_ptr);
                         }
                         Err(err) => {
@@ -251,8 +254,7 @@ impl App {
                         .clear_window_previews(index);
                     if let Some(plat_id) = self.window_map.remove(&index) {
                         self.platform_to_ui.remove(&plat_id);
-                        self.rt.windows.borrow_mut().windows[index].surface_target = None;
-                        self.rt.windows.borrow_mut().set_window_surface(index, None);
+                        self.clear_window_surface(index);
                         self.conn.borrow_mut().destroy_window(plat_id);
                     }
                 }
@@ -274,11 +276,7 @@ impl App {
                         continue;
                     };
                     // Drop swapchain before recreating wl_surface to satisfy NVIDIA WSI.
-                    {
-                        let mut wm = self.rt.windows.borrow_mut();
-                        wm.windows[index].surface_target = None;
-                        wm.set_window_surface(index, None);
-                    }
+                    self.clear_window_surface(index);
                     let serial = self.conn.borrow().last_serial();
                     let placement = PopupPlacement {
                         anchor,
@@ -296,25 +294,17 @@ impl App {
                             let mut wm = self.rt.windows.borrow_mut();
                             wm.set_window_surface(
                                 index,
-                                if surf_ptr.is_null() {
-                                    None
-                                } else {
-                                    Some(surf_ptr)
-                                },
+                                (!surf_ptr.is_null()).then_some(surf_ptr),
                             );
-                            wm.windows[index].dirty = true;
+                            if let Some(win) = wm.windows.get_mut(index) {
+                                win.dirty = true;
+                            }
                         }
                         Err(err) => log::warn!("popup {index}: {err}"),
                     }
                 }
                 UiCommand::PopupHide { index } => {
-                    {
-                        let mut wm = self.rt.windows.borrow_mut();
-                        if index < wm.windows.len() {
-                            wm.windows[index].surface_target = None;
-                            wm.set_window_surface(index, None);
-                        }
-                    }
+                    self.clear_window_surface(index);
                     if let Some(&plat_id) = self.window_map.get(&index) {
                         self.conn.borrow_mut().hide_popup(plat_id);
                     }
@@ -328,31 +318,16 @@ impl App {
 
     fn dispatch_wayland_events(&mut self) {
         let events = self.conn.borrow_mut().drain_window_events();
-        for ev in events {
-            let plat_id = match &ev {
-                WindowEvent::Button { window_id, .. }
-                | WindowEvent::Motion { window_id, .. }
-                | WindowEvent::Scroll { window_id, .. }
-                | WindowEvent::Key { window_id, .. }
-                | WindowEvent::KeyboardLeave { window_id }
-                | WindowEvent::Resize { window_id, .. }
-                | WindowEvent::Scale { window_id, .. }
-                | WindowEvent::PopupDone { window_id }
-                | WindowEvent::Closed { window_id } => *window_id,
-            };
+        for mut ev in events {
+            let plat_id = *event_window_id_mut(&mut ev);
             let Some(&ui_idx) = self.platform_to_ui.get(&plat_id) else {
                 continue;
             };
+            *event_window_id_mut(&mut ev) = ui_idx;
 
             match ev {
                 WindowEvent::PopupDone { .. } => {
-                    {
-                        let mut wm = self.rt.windows.borrow_mut();
-                        if ui_idx < wm.windows.len() {
-                            wm.windows[ui_idx].surface_target = None;
-                            wm.set_window_surface(ui_idx, None);
-                        }
-                    }
+                    self.clear_window_surface(ui_idx);
                     self.conn.borrow_mut().hide_popup(plat_id);
                     WindowManager::on_dismiss(&self.rt.windows, &self.rt.lua, ui_idx);
                 }
@@ -364,7 +339,7 @@ impl App {
                     WindowManager::on_close(&self.rt.windows, &self.rt.lua, ui_idx);
                     {
                         let mut wm = self.rt.windows.borrow_mut();
-                        if ui_idx < wm.windows.len() && wm.windows[ui_idx].active {
+                        if wm.windows.get(ui_idx).is_some_and(|w| w.active) {
                             wm.delete_window(ui_idx);
                         }
                     }
@@ -384,8 +359,7 @@ impl App {
                     }
                 }
                 other => {
-                    let remapped = remap_event_window_id(other, ui_idx);
-                    WindowManager::dispatch_window_event(&self.rt.windows, &self.rt.lua, remapped);
+                    WindowManager::dispatch_window_event(&self.rt.windows, &self.rt.lua, other);
                 }
             }
         }
@@ -396,38 +370,15 @@ impl App {
         let now_s = self.start_time.elapsed().as_secs_f64();
         self.render_frame = self.render_frame.wrapping_add(1).max(1);
         let frame_id = self.render_frame;
-        let pairs: Vec<(usize, usize)> = self
-            .window_map
-            .iter()
-            .map(|(&ui_idx, &plat_id)| (ui_idx, plat_id))
-            .collect();
 
-        for (ui_idx, plat_id) in pairs {
-            let Some((mapped, configured, pending_frame, lw, lh, scale)) =
-                self.conn.borrow().window(plat_id).map(|w| {
-                    let lw = if w.width > 0 {
-                        w.width
-                    } else {
-                        w.requested_width
-                    };
-                    let lh = if w.height > 0 {
-                        w.height
-                    } else {
-                        w.requested_height
-                    };
-                    let pending = w.surface.as_ref().is_some_and(|s| s.has_pending_frame());
-                    let scale = w.surface.as_ref().map(|s| s.scale_factor()).unwrap_or(1.0);
-                    (w.mapped, w.configured, pending, lw, lh, scale)
-                })
+        for (&ui_idx, &plat_id) in &self.window_map {
+            let Some((mapped, configured, pending_frame, mut lw, mut lh, mut scale)) =
+                window_render_state(&self.conn.borrow(), plat_id)
             else {
                 continue;
             };
 
-            if !mapped || !configured || pending_frame {
-                continue;
-            }
-
-            if lw <= 0 || lh <= 0 {
+            if !mapped || !configured || pending_frame || lw <= 0 || lh <= 0 {
                 continue;
             }
             let Some(deadline) = self.rt.windows.borrow().paint_deadline(ui_idx) else {
@@ -439,6 +390,27 @@ impl App {
             }
             if self.rt.windows.borrow().has_frame_callback(ui_idx) {
                 WindowManager::on_frame(&self.rt.windows, &self.rt.lua, ui_idx, now_s);
+                let alive = self
+                    .rt
+                    .windows
+                    .borrow()
+                    .windows
+                    .get(ui_idx)
+                    .is_some_and(|w| w.active && w.surface.is_some());
+                if !alive {
+                    continue;
+                }
+                let Some((mapped, configured, pending_frame, new_lw, new_lh, new_scale)) =
+                    window_render_state(&self.conn.borrow(), plat_id)
+                else {
+                    continue;
+                };
+                if !mapped || !configured || pending_frame || new_lw <= 0 || new_lh <= 0 {
+                    continue;
+                }
+                lw = new_lw;
+                lh = new_lh;
+                scale = new_scale;
             }
 
             let pw = ((lw as f64) * scale).round().max(1.0) as u32;
@@ -531,12 +503,9 @@ impl App {
 
             for ev in events.drain(..) {
                 match ev {
-                    ReactorEvent::Signal => {
-                        self.reactor.borrow_mut().set_running(false);
-                        break;
-                    }
+                    ReactorEvent::Signal => break,
                     ReactorEvent::Wake => {}
-                    ReactorEvent::Fd { token, flags, .. } if Some(token) == wl_token => {
+                    ReactorEvent::Fd { token, flags } if Some(token) == wl_token => {
                         let mut r = self.reactor.borrow_mut();
                         self.conn.borrow_mut().handle_fd_event(flags, &mut r)?;
                     }
@@ -592,50 +561,37 @@ impl App {
     }
 }
 
-fn remap_event_window_id(ev: WindowEvent, ui_idx: usize) -> WindowEvent {
+fn window_render_state(
+    conn: &WaylandConnection,
+    plat_id: usize,
+) -> Option<(bool, bool, bool, i32, i32, f64)> {
+    conn.window(plat_id).map(|w| {
+        let lw = if w.width > 0 {
+            w.width
+        } else {
+            w.requested_width
+        };
+        let lh = if w.height > 0 {
+            w.height
+        } else {
+            w.requested_height
+        };
+        let pending = w.surface.as_ref().is_some_and(|s| s.has_pending_frame());
+        let scale = w.surface.as_ref().map(|s| s.scale_factor()).unwrap_or(1.0);
+        (w.mapped, w.configured, pending, lw, lh, scale)
+    })
+}
+
+fn event_window_id_mut(ev: &mut WindowEvent) -> &mut usize {
     match ev {
-        WindowEvent::Button {
-            button,
-            down,
-            position,
-            ..
-        } => WindowEvent::Button {
-            window_id: ui_idx,
-            button,
-            down,
-            position,
-        },
-        WindowEvent::Motion { position, .. } => WindowEvent::Motion {
-            window_id: ui_idx,
-            position,
-        },
-        WindowEvent::Scroll {
-            position, dy, dx, ..
-        } => WindowEvent::Scroll {
-            window_id: ui_idx,
-            position,
-            dy,
-            dx,
-        },
-        WindowEvent::Key {
-            name, text, mods, ..
-        } => WindowEvent::Key {
-            window_id: ui_idx,
-            name,
-            text,
-            mods,
-        },
-        WindowEvent::KeyboardLeave { .. } => WindowEvent::KeyboardLeave { window_id: ui_idx },
-        WindowEvent::Resize { width, height, .. } => WindowEvent::Resize {
-            window_id: ui_idx,
-            width,
-            height,
-        },
-        WindowEvent::Scale { scale_num, .. } => WindowEvent::Scale {
-            window_id: ui_idx,
-            scale_num,
-        },
-        WindowEvent::PopupDone { .. } => WindowEvent::PopupDone { window_id: ui_idx },
-        WindowEvent::Closed { .. } => WindowEvent::Closed { window_id: ui_idx },
+        WindowEvent::Button { window_id, .. }
+        | WindowEvent::Motion { window_id, .. }
+        | WindowEvent::Scroll { window_id, .. }
+        | WindowEvent::Key { window_id, .. }
+        | WindowEvent::KeyboardLeave { window_id }
+        | WindowEvent::Resize { window_id, .. }
+        | WindowEvent::Scale { window_id, .. }
+        | WindowEvent::PopupDone { window_id }
+        | WindowEvent::Closed { window_id } => window_id,
     }
 }

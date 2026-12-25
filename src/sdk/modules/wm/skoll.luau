@@ -1,11 +1,51 @@
 --!strict
 
-local _, req = ...
-local ipc = req("@hati/ipc")
-local json = req("@hati/json")
-local fs = req("@hati/fs")
+local ipc = require("@hati/ipc")
+local json = require("@hati/json")
+local fs = require("@hati/fs")
+local wm_types = require("@hati/wm/types")
+
+export type Rect = wm_types.Rect
+export type LayerInfo = wm_types.LayerInfo
+export type Workspace = wm_types.Workspace
+export type WindowInfo = wm_types.WindowInfo
+export type ActiveWindow = wm_types.ActiveWindow
+export type OutputInfo = wm_types.OutputInfo
+export type KeyboardInfo = wm_types.KeyboardInfo
+export type BellEvent = wm_types.BellEvent
+export type OutputConfig = wm_types.OutputConfig
+export type Emit = wm_types.Emit
+export type WmDriver = wm_types.WmDriver
+
+type Geometry = { x: number?, y: number?, width: number?, height: number? }
+type Output = Geometry & {
+    name: string?, active: number?, enabled: boolean?, focused: boolean?,
+    scale: number?, mode: string?, modes: { string }?, transform: number?, usable: Rect?,
+}
+type WindowTitle = { title: string?, appId: string?, icon: string?, tag: string? }
+type Window = Geometry & WindowTitle & {
+    id: (string | number)?, workspace: number?, output: string?, pid: number?,
+    floating: boolean?, fullscreen: boolean?, pinned: boolean?, focused: boolean?, urgent: boolean?,
+}
+type Workspaces = { active: number?, occupied: { number }?, urgent: { number }? }
+type RawKeyboard = { layouts: { string }?, variants: { string }?, current: number? }
+type Snapshot = {
+    workspaces: Workspaces?,
+    outputs: { Output }?,
+    windows: { Window }?,
+    activeWindow: WindowTitle?,
+    keyboard: RawKeyboard?,
+    cursor: { x: number?, y: number? }?,
+    layers: { LayerInfo }?,
+}
 
 local skoll = {}
+
+local function opt_str(v: unknown): string?
+    if v == nil then return nil end
+    local s = tostring(v)
+    return if s ~= "" then s else nil
+end
 
 local function socket_paths(): (string?, string?)
     local sock = fs.env("SKOLL_SOCKET")
@@ -22,8 +62,8 @@ function skoll.available(): boolean
     return sock ~= nil and fs.exists(sock)
 end
 
-local function build_workspaces(snap: any): { any }
-    local ws_obj = if type(snap.workspaces) == "table" then snap.workspaces else {}
+local function build_workspaces(snap: Snapshot): { Workspace }
+    local ws_obj: Workspaces = if type(snap.workspaces) == "table" then snap.workspaces else {}
     local active_id = tonumber(ws_obj.active) or 0
 
     local occupied_set: { [number]: boolean } = {}
@@ -60,7 +100,7 @@ local function build_workspaces(snap: any): { any }
     for id in pairs(urgent_set) do all_ids[id] = true end
     for id in pairs(visible_set) do all_ids[id] = true end
 
-    local out: { any } = {}
+    local out: { Workspace } = {}
     for id in pairs(all_ids) do
         out[#out + 1] = {
             id = id,
@@ -72,21 +112,21 @@ local function build_workspaces(snap: any): { any }
             output = output_for_ws[id] or "",
         }
     end
-    table.sort(out, function(a, b) return a.id < b.id end)
+    table.sort(out, function(a: Workspace, b: Workspace) return a.id < b.id end)
     return out
 end
 
-local function build_windows(snap: any): ({ any }, any)
-    local out: { any } = {}
-    local focused_win: any = nil
+local function build_windows(snap: Snapshot): ({ WindowInfo }, ActiveWindow?)
+    local out: { WindowInfo } = {}
+    local focused_win: WindowInfo? = nil
     if type(snap.windows) == "table" then
         for _, w in ipairs(snap.windows) do
-            local item = {
+            local item: WindowInfo = {
                 id = tostring(w.id or ""),
                 app_id = tostring(w.appId or ""),
                 title = tostring(w.title or ""),
-                icon = tostring(w.icon or ""),
-                tag = tostring(w.tag or ""),
+                icon = opt_str(w.icon),
+                tag = opt_str(w.tag),
                 workspace = tonumber(w.workspace),
                 output = tostring(w.output or ""),
                 floating = w.floating == true,
@@ -106,26 +146,28 @@ local function build_windows(snap: any): ({ any }, any)
     end
 
     local aw = snap.activeWindow
-    local active: any = nil
+    local active: ActiveWindow? = nil
     if type(aw) == "table" then
-        active = {
-            id = if focused_win then focused_win.id else "",
+        local item: ActiveWindow = {
+            id = if focused_win and focused_win.id ~= "" then focused_win.id else nil,
             title = tostring(aw.title or ""),
             app_id = tostring(aw.appId or ""),
-            icon = tostring(aw.icon or ""),
-            tag = tostring(aw.tag or ""),
+            icon = opt_str(aw.icon),
+            tag = opt_str(aw.tag),
             workspace = if focused_win then focused_win.workspace else nil,
             floating = if focused_win then focused_win.floating else false,
             fullscreen = if focused_win then focused_win.fullscreen else false,
         }
+        active = item
     end
     return out, active
 end
 
-local function build_outputs(snap: any): { any }
-    local out: { any } = {}
+local function build_outputs(snap: Snapshot): { OutputInfo }
+    local out: { OutputInfo } = {}
     if type(snap.outputs) ~= "table" then return out end
     for _, o in ipairs(snap.outputs) do
+        local modes: { string } = if type(o.modes) == "table" then o.modes else {}
         out[#out + 1] = {
             name = tostring(o.name or ""),
             enabled = o.enabled ~= false,
@@ -137,7 +179,7 @@ local function build_outputs(snap: any): { any }
             height = tonumber(o.height) or 0,
             scale = tonumber(o.scale) or 1.0,
             mode = tostring(o.mode or ""),
-            modes = if type(o.modes) == "table" then o.modes else {},
+            modes = modes,
             transform = tonumber(o.transform) or 0,
             usable = o.usable,
         }
@@ -145,7 +187,7 @@ local function build_outputs(snap: any): { any }
     return out
 end
 
-local function build_keyboard(snap: any): any
+local function build_keyboard(snap: Snapshot): KeyboardInfo
     local kb = snap.keyboard
     if type(kb) ~= "table" then
         return { layouts = {}, variants = {}, current = 0, name = "" }
@@ -161,14 +203,16 @@ local function build_keyboard(snap: any): any
     }
 end
 
-function skoll.connect(emit: any): any
+function skoll.connect(emit: Emit): WmDriver
     local sock, ev_sock = socket_paths()
-    local conn: any = nil
-    local ev_conn: any = nil
-    local last_kb = { layouts = {}, variants = {}, current = 0, name = "" }
+    local conn: ipc.IpcConn? = nil
+    local ev_conn: ipc.IpcConn? = nil
+    local last_kb: KeyboardInfo = { layouts = {}, variants = {}, current = 0, name = "" }
 
-    local function send_cmd(payload: { [string]: any })
-        local line = json.encode(payload) .. "\n"
+    local function send_cmd(payload: { [string]: unknown })
+        local encoded = json.encode(payload)
+        if not encoded then return end
+        local line = encoded .. "\n"
         if conn then
             conn:write(line)
             return
@@ -185,35 +229,29 @@ function skoll.connect(emit: any): any
         local buf = ""
         conn = ipc.connect(sock, {
             data = function(chunk: string)
-                buf ..= chunk
-                while true do
-                    local nl = buf:find("\n", 1, true)
-                    if not nl then break end
-                    local line = buf:sub(1, nl - 1)
-                    buf = buf:sub(nl + 1)
-                    if #line > 0 then
-                        local ok, snap = pcall(json.decode, line)
-                        if ok and type(snap) == "table" then
-                            local wins, active = build_windows(snap)
-                            last_kb = build_keyboard(snap)
-                            emit.workspaces(build_workspaces(snap))
-                            emit.windows(wins)
-                            emit.active_window(active)
-                            emit.outputs(build_outputs(snap))
-                            emit.keyboard(last_kb)
-                            if type(snap.cursor) == "table" then
-                                emit.cursor({
-                                    x = tonumber(snap.cursor.x) or 0,
-                                    y = tonumber(snap.cursor.y) or 0,
-                                })
-                            end
-                            if type(snap.layers) == "table" then
-                                emit.layers(snap.layers)
-                            end
-                            emit.snapshot(snap)
+                buf = wm_types.read_lines(buf, chunk, function(line: string)
+                    local raw_snap, err = json.decode(line)
+                    if err == nil and type(raw_snap) == "table" then
+                        local snap = raw_snap :: Snapshot
+                        local wins, active = build_windows(snap)
+                        last_kb = build_keyboard(snap)
+                        emit.workspaces(build_workspaces(snap))
+                        emit.windows(wins)
+                        emit.active_window(active)
+                        emit.outputs(build_outputs(snap))
+                        emit.keyboard(last_kb)
+                        if type(snap.cursor) == "table" then
+                            emit.cursor({
+                                x = tonumber(snap.cursor.x) or 0,
+                                y = tonumber(snap.cursor.y) or 0,
+                            })
                         end
+                        if type(snap.layers) == "table" then
+                            emit.layers(snap.layers)
+                        end
+                        emit.snapshot(raw_snap :: { [string]: unknown })
                     end
-                end
+                end)
             end,
             close = function()
                 conn = nil
@@ -225,23 +263,19 @@ function skoll.connect(emit: any): any
         local ev_buf = ""
         ev_conn = ipc.connect(ev_sock, {
             data = function(chunk: string)
-                ev_buf ..= chunk
-                while true do
-                    local nl = ev_buf:find("\n", 1, true)
-                    if not nl then break end
-                    local line = ev_buf:sub(1, nl - 1)
-                    ev_buf = ev_buf:sub(nl + 1)
-                    if #line > 0 then
-                        local ok, ev = pcall(json.decode, line)
-                        if ok and type(ev) == "table" and ev.event == "bell" then
+                ev_buf = wm_types.read_lines(ev_buf, chunk, function(line: string)
+                    local raw_ev, err = json.decode(line)
+                    if err == nil and type(raw_ev) == "table" then
+                        local ev = raw_ev :: { [string]: unknown }
+                        if ev.event == "bell" then
                             emit.bell({
-                                app_id = if ev.appId then tostring(ev.appId) else nil,
-                                title = if ev.title then tostring(ev.title) else nil,
+                                app_id = opt_str(ev.appId),
+                                title = opt_str(ev.title),
                                 workspace = tonumber(ev.workspace),
                             })
                         end
                     end
-                end
+                end)
             end,
             close = function()
                 ev_conn = nil
@@ -274,8 +308,8 @@ function skoll.connect(emit: any): any
             if count <= 1 then return end
             send_cmd({ cmd = "keyboard", layout = (last_kb.current + 1) % count })
         end,
-        configure_output = function(name: string, opts: { [string]: any })
-            local payload: { [string]: any } = { cmd = "output", name = name }
+        configure_output = function(name: string, opts: OutputConfig)
+            local payload: { [string]: unknown } = { cmd = "output", name = name }
             if opts.enabled ~= nil then payload.enabled = opts.enabled == true end
             if opts.scale ~= nil then payload.scale = opts.scale end
             if opts.mode ~= nil then payload.mode = tostring(opts.mode) end
@@ -286,7 +320,7 @@ function skoll.connect(emit: any): any
         reload = function()
             send_cmd({ cmd = "reload" })
         end,
-        dispatch = function(cmd: string, arg: any?)
+        dispatch = function(cmd: string, arg: unknown)
             if cmd == "reload" or cmd == "exit" then
                 send_cmd({ cmd = cmd })
             elseif cmd == "focus-window" or cmd == "close-window" then
@@ -294,15 +328,12 @@ function skoll.connect(emit: any): any
             elseif cmd == "keyboard" then
                 send_cmd({ cmd = "keyboard", layout = tonumber(arg) or 0 })
             elseif type(arg) == "table" and cmd == "raw" then
-                send_cmd(arg)
+                send_cmd(arg :: { [string]: unknown })
             else
-                local payload: { [string]: any } = { cmd = "dispatch", action = cmd }
+                local payload: { [string]: unknown } = { cmd = "dispatch", action = cmd }
                 if arg ~= nil then payload.arg = arg end
                 send_cmd(payload)
             end
-        end,
-        refresh = function()
-            -- Skoll pushes snapshots automatically on state changes.
         end,
         close = function()
             if conn then conn:close(); conn = nil end

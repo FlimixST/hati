@@ -177,10 +177,14 @@ impl PhysicsStore {
 
 fn parse_axis(s: Option<String>) -> Axis {
     match s.as_deref() {
-        Some("x") | Some("X") => Axis::X,
-        Some("z") | Some("Z") => Axis::Z,
+        Some("x") => Axis::X,
+        Some("z") => Axis::Z,
         _ => Axis::Y,
     }
+}
+
+fn clamp_half_extents(he: [f32; 3]) -> [f32; 3] {
+    [he[0].max(0.01), he[1].max(0.01), he[2].max(0.01)]
 }
 
 fn parse_shape(opts: Option<&Table>, bounds: Bounds, scale: Vec3) -> ShapeDesc {
@@ -198,17 +202,20 @@ fn parse_shape(opts: Option<&Table>, bounds: Bounds, scale: Vec3) -> ShapeDesc {
         "sphere" => {
             let radius = opts
                 .and_then(|t| tbl_f32(t, "radius"))
-                .unwrap_or_else(|| half_from_bounds[0].max(half_from_bounds[1]).max(half_from_bounds[2]));
+                .unwrap_or_else(|| half_from_bounds[0].max(half_from_bounds[1]).max(half_from_bounds[2]))
+                .max(0.01);
             ShapeDesc::Sphere { radius }
         }
         "capsule" => {
             let axis = parse_axis(opts.and_then(|t| tbl_str(t, "axis")));
             let radius = opts
                 .and_then(|t| tbl_f32(t, "radius"))
-                .unwrap_or_else(|| half_from_bounds[0].max(half_from_bounds[2]));
+                .unwrap_or_else(|| half_from_bounds[0].max(half_from_bounds[2]))
+                .max(0.01);
             let height = opts
                 .and_then(|t| tbl_f32(t, "height"))
-                .unwrap_or_else(|| (half_from_bounds[1] * 2.0 - radius * 2.0).max(0.1));
+                .unwrap_or_else(|| (half_from_bounds[1] * 2.0 - radius * 2.0).max(0.1))
+                .max(0.01);
             ShapeDesc::Capsule {
                 radius,
                 height,
@@ -218,13 +225,13 @@ fn parse_shape(opts: Option<&Table>, bounds: Bounds, scale: Vec3) -> ShapeDesc {
         "cylinder" => {
             let axis = parse_axis(opts.and_then(|t| tbl_str(t, "axis")));
             let half_extents = if let Some(he) = opts.and_then(|t| tbl_vec3(t, "half_extents")) {
-                he
+                clamp_half_extents(he)
             } else if let Some(r) = opts.and_then(|t| tbl_f32(t, "radius")) {
                 let hh = opts
                     .and_then(|t| tbl_f32(t, "height"))
                     .map(|h| h * 0.5)
                     .unwrap_or(half_from_bounds[1]);
-                [r, hh, r]
+                clamp_half_extents([r, hh, r])
             } else {
                 half_from_bounds
             };
@@ -232,9 +239,9 @@ fn parse_shape(opts: Option<&Table>, bounds: Bounds, scale: Vec3) -> ShapeDesc {
         }
         _ => {
             let half_extents = if let Some(he) = opts.and_then(|t| tbl_vec3(t, "half_extents")) {
-                he
+                clamp_half_extents(he)
             } else if let Some(sz) = opts.and_then(|t| tbl_scale(t, "size")) {
-                [sz.x * 0.5, sz.y * 0.5, sz.z * 0.5]
+                clamp_half_extents([sz.x * 0.5, sz.y * 0.5, sz.z * 0.5])
             } else {
                 half_from_bounds
             };
@@ -274,8 +281,7 @@ pub(super) fn lua_set_physics(
             scene.physics.ensure_world();
         }
     } else {
-        scene.physics.set_enabled(true);
-        scene.physics.ensure_world();
+        return vm::nil_err(lua, "expected boolean or physics table");
     }
     ok_bool(true)
 }
@@ -331,7 +337,7 @@ pub(super) fn lua_node_body(
 
     if let Some(opts) = opts {
         if let Some(m) = tbl_f32(opts, "mass") {
-            desc.mass = m;
+            desc.mass = m.max(0.001);
         }
         if let Some(f) = tbl_f32(opts, "friction") {
             desc.friction = f.max(0.0);
@@ -442,6 +448,10 @@ pub(super) fn lua_raycast(
     ) else {
         return Ok(MultiValue::from_vec(vec![Value::Nil]));
     };
+    let dir = Vec3::new(dx, dy, dz);
+    if dir.length_squared() <= 1e-8 {
+        return Ok(MultiValue::from_vec(vec![Value::Nil]));
+    }
     let max_dist = arg_f32(&args, 7).unwrap_or(1000.0).max(0.001);
     let mask = arg_u32(&args, 8)
         .map(|m| m.min(u32::from(u16::MAX)) as u16)
@@ -453,7 +463,7 @@ pub(super) fn lua_raycast(
     };
     let Some(hit) = scene
         .physics
-        .raycast(Vec3::new(ox, oy, oz), Vec3::new(dx, dy, dz), max_dist, mask)
+        .raycast(Vec3::new(ox, oy, oz), dir, max_dist, mask)
     else {
         return Ok(MultiValue::from_vec(vec![Value::Nil]));
     };
@@ -462,18 +472,8 @@ pub(super) fn lua_raycast(
     if hit.user_id > 0 {
         tbl.set("node_id", hit.user_id)?;
     }
-    let pt = lua.create_table()?;
-    pt.set(1, f64::from(hit.point.x))?;
-    pt.set(2, f64::from(hit.point.y))?;
-    pt.set(3, f64::from(hit.point.z))?;
-    tbl.set("point", pt)?;
-
-    let norm = lua.create_table()?;
-    norm.set(1, f64::from(hit.normal.x))?;
-    norm.set(2, f64::from(hit.normal.y))?;
-    norm.set(3, f64::from(hit.normal.z))?;
-    tbl.set("normal", norm)?;
-
+    tbl.set("point", vec3_table(lua, hit.point.to_array())?)?;
+    tbl.set("normal", vec3_table(lua, hit.normal.to_array())?)?;
     tbl.set("distance", f64::from(hit.fraction * max_dist))?;
     Ok(MultiValue::from_vec(vec![Value::Table(tbl)]))
 }

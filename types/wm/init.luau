@@ -1,84 +1,20 @@
 --!strict
 
 local state = require("./state")
+local wm_types = require("@self/types")
 
-export type Workspace = {
-    id: number,
-    name: string,
-    active: boolean,
-    focused: boolean,
-    occupied: boolean,
-    urgent: boolean,
-    output: string,
-}
-
-export type WindowInfo = {
-    id: string,
-    app_id: string,
-    title: string,
-    icon: string?,
-    tag: string?,
-    workspace: number?,
-    output: string,
-    floating: boolean,
-    fullscreen: boolean,
-    pinned: boolean,
-    focused: boolean,
-    urgent: boolean,
-    pid: number?,
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-}
-
-export type ActiveWindow = {
-    id: string?,
-    title: string,
-    app_id: string,
-    icon: string?,
-    tag: string?,
-    workspace: number?,
-    floating: boolean,
-    fullscreen: boolean,
-}
-
-export type OutputInfo = {
-    name: string,
-    enabled: boolean,
-    active_workspace: number,
-    focused: boolean,
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-    scale: number,
-    mode: string,
-    modes: { string },
-    transform: number,
-    usable: any?,
-}
-
-export type KeyboardInfo = {
-    layouts: { string },
-    variants: { string },
-    current: number,
-    name: string,
-}
-
-export type BellEvent = {
-    app_id: string?,
-    title: string?,
-    workspace: number?,
-}
-
-export type OutputConfig = {
-    enabled: boolean?,
-    scale: number?,
-    mode: string?,
-    position: string?,
-    transform: number?,
-}
+export type Rect = wm_types.Rect
+export type LayerInfo = wm_types.LayerInfo
+export type Workspace = wm_types.Workspace
+export type WindowInfo = wm_types.WindowInfo
+export type ActiveWindow = wm_types.ActiveWindow
+export type OutputInfo = wm_types.OutputInfo
+export type KeyboardInfo = wm_types.KeyboardInfo
+export type BellEvent = wm_types.BellEvent
+export type OutputConfig = wm_types.OutputConfig
+export type Emit = wm_types.Emit
+export type WmDriver = wm_types.WmDriver
+export type BackendName = wm_types.BackendName
 
 export type Wm = {
     workspaces: state.ReadonlySignal<{ Workspace }>,
@@ -87,14 +23,14 @@ export type Wm = {
     outputs: state.ReadonlySignal<{ OutputInfo }>,
     keyboard: state.ReadonlySignal<KeyboardInfo>,
     cursor: state.ReadonlySignal<{ x: number, y: number }>,
-    layers: state.ReadonlySignal<{ any }>,
-    snapshot: state.ReadonlySignal<any>,
-    preview_revision: state.ReadonlySignal<number>,
+    layers: state.ReadonlySignal<{ LayerInfo }>,
+    snapshot: state.ReadonlySignal<{ [string]: unknown }?>,
+    previews_revision: state.ReadonlySignal<number>,
     previews_available: () -> boolean,
     start_previews: () -> number,
     stop_previews: () -> (),
     refresh_previews: () -> number,
-    backend: () -> string,
+    backend: () -> BackendName,
     on_bell: (cb: (ev: BellEvent) -> ()) -> () -> (),
     focus_workspace: (target: number | string) -> (),
     focus_window: (id: string | number) -> (),
@@ -104,8 +40,9 @@ export type Wm = {
     next_layout: () -> (),
     configure_output: (name: string, opts: OutputConfig) -> (),
     reload: () -> (),
-    dispatch: (cmd: string, ...any) -> (),
+    dispatch: (cmd: string, ...unknown) -> (),
     refresh: () -> (),
+    close: () -> (),
 }
 
-return (nil :: any) :: Wm
+return {} :: Wm

@@ -8,7 +8,7 @@ export type TrayMenuItem = {
     kind: string,
     enabled: boolean,
     visible: boolean,
-    icon_name: string,
+    icon: string,
     toggle_type: string,
     toggle_state: number,
     children: { TrayMenuItem },
@@ -20,7 +20,7 @@ export type TrayItem = {
     path: string,
     title: string,
     status: string,
-    icon_name: string,
+    icon: string,
     icon_theme_path: string,
     icon_pixmap: string?,
     tooltip: string,
@@ -29,7 +29,8 @@ export type TrayItem = {
 
 export type Tray = {
     items: state.ReadonlySignal<{ TrayItem }>,
-    start: () -> boolean,
+    available: state.ReadonlySignal<boolean>,
+    start: () -> (boolean, string?),
     activate: (item: TrayItem, x: number?, y: number?) -> (),
     secondary_activate: (item: TrayItem, x: number?, y: number?) -> (),
     context_menu: (item: TrayItem, x: number?, y: number?) -> (),
@@ -38,4 +39,4 @@ export type Tray = {
     menu_activate: (item: TrayItem, menu_id: number) -> (),
 }
 
-return (nil :: any) :: Tray
+return {} :: Tray

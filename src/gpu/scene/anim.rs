@@ -38,6 +38,7 @@ pub(super) struct MmdAnimState {
     morph_clip: Option<VmdMorphClip>,
     manual_morphs: HashMap<String, f32>,
     time: f32,
+    duration_seconds: f32,
     looping: bool,
     speed: f32,
     playing: bool,
@@ -52,12 +53,58 @@ pub(super) enum NodeAnim {
     Mmd(Box<MmdAnimState>),
 }
 
+impl GltfAnimState {
+    fn is_active(&self) -> bool {
+        let Some(clip_idx) = self.clip else {
+            return false;
+        };
+        if self.prev_clip.is_some() || self.looping {
+            return true;
+        }
+        let dur = self
+            .rig
+            .clips
+            .get(clip_idx)
+            .map_or(0.0, |c| c.duration_seconds);
+        if dur <= 0.0 {
+            return false;
+        }
+        if self.speed > 0.0 {
+            self.time < dur
+        } else if self.speed < 0.0 {
+            self.time > 0.0
+        } else {
+            false
+        }
+    }
+}
+
+impl MmdAnimState {
+    fn is_playback_active(&self, has_music: bool) -> bool {
+        if !self.playing {
+            return false;
+        }
+        if has_music || self.looping || self.duration_seconds <= 0.0 {
+            return true;
+        }
+        if self.speed > 0.0 {
+            self.time < self.duration_seconds
+        } else if self.speed < 0.0 {
+            self.time > 0.0
+        } else {
+            false
+        }
+    }
+}
+
 impl NodeAnim {
-    pub(super) fn is_active(&self) -> bool {
+    pub(super) fn is_active(&self, has_music: bool) -> bool {
         match self {
             Self::None => false,
-            Self::Gltf(state) => state.clip.is_some(),
-            Self::Mmd(state) => state.playing || state.physics.is_some() || state.morphs_dirty,
+            Self::Gltf(state) => state.is_active(),
+            Self::Mmd(state) => {
+                state.is_playback_active(has_music) || state.physics.is_some() || state.morphs_dirty
+            }
         }
     }
 
@@ -93,6 +140,7 @@ impl NodeAnim {
             morph_clip: None,
             manual_morphs: HashMap::new(),
             time: 0.0,
+            duration_seconds: 0.0,
             looping: true,
             speed: 1.0,
             playing: false,
@@ -161,12 +209,39 @@ pub(super) fn step_scene(scene: &mut SceneInstance, gpu_pair: Option<(&Device, &
                 .map(|n| n.world_matrix);
             match &mut node.anim {
                 NodeAnim::Gltf(state) => {
+                    if !state.is_active() {
+                        continue;
+                    }
                     let Some(clip_idx) = state.clip else {
                         continue;
                     };
                     state.time += dt * state.speed;
+                    if !state.looping {
+                        let dur = state
+                            .rig
+                            .clips
+                            .get(clip_idx)
+                            .map_or(0.0, |c| c.duration_seconds);
+                        state.time = if dur > 0.0 {
+                            state.time.clamp(0.0, dur)
+                        } else {
+                            state.time.max(0.0)
+                        };
+                    }
                     if let Some(prev_idx) = state.prev_clip {
                         state.prev_time += dt * state.speed;
+                        if !state.prev_looping {
+                            let prev_dur = state
+                                .rig
+                                .clips
+                                .get(prev_idx)
+                                .map_or(0.0, |c| c.duration_seconds);
+                            state.prev_time = if prev_dur > 0.0 {
+                                state.prev_time.clamp(0.0, prev_dur)
+                            } else {
+                                state.prev_time.max(0.0)
+                            };
+                        }
                         state.fade_elapsed += dt;
                         let w = if state.fade_duration > 0.0 {
                             (state.fade_elapsed / state.fade_duration).clamp(0.0, 1.0)
@@ -193,7 +268,8 @@ pub(super) fn step_scene(scene: &mut SceneInstance, gpu_pair: Option<(&Device, &
                     any_gpu_updates = true;
                 }
                 NodeAnim::Mmd(state) => {
-                    if !state.playing && state.physics.is_none() && !state.morphs_dirty {
+                    let playback_active = state.is_playback_active(synced_time.is_some());
+                    if !playback_active && state.physics.is_none() && !state.morphs_dirty {
                         continue;
                     }
                     let has_bones = state
@@ -214,28 +290,31 @@ pub(super) fn step_scene(scene: &mut SceneInstance, gpu_pair: Option<(&Device, &
                     state.morphs.clear_weights();
 
                     if state.playing {
-                        let dur = state
-                            .bone_clip
-                            .as_ref()
-                            .map(|c| c.duration_seconds)
-                            .unwrap_or(0.0);
+                        let dur = state.duration_seconds;
                         let eval_t = if let Some(st) = synced_time {
-                            if dur > 0.0 && state.looping {
-                                st.rem_euclid(dur)
-                            } else {
-                                st
-                            }
-                        } else {
-                            state.time += dt * state.speed;
                             if dur > 0.0 {
                                 if state.looping {
-                                    state.time.rem_euclid(dur)
+                                    st.rem_euclid(dur)
                                 } else {
-                                    state.time.min(dur)
+                                    st.clamp(0.0, dur)
                                 }
                             } else {
-                                state.time
+                                st.max(0.0)
                             }
+                        } else {
+                            if playback_active {
+                                state.time += dt * state.speed;
+                                if dur > 0.0 {
+                                    if state.looping {
+                                        state.time = state.time.rem_euclid(dur);
+                                    } else {
+                                        state.time = state.time.clamp(0.0, dur);
+                                    }
+                                } else {
+                                    state.time = state.time.max(0.0);
+                                }
+                            }
+                            state.time
                         };
                         if eval_t + 0.5 < state.last_eval_t {
                             state.physics_needs_reset = true;
@@ -288,7 +367,7 @@ pub(super) fn step_scene(scene: &mut SceneInstance, gpu_pair: Option<(&Device, &
     if any_gpu_updates
         || scene.world.post.glitch > 0.0
         || scene.world.post.grain > 0.0
-        || !scene.mesh_shaders.is_empty()
+        || scene.has_active_mesh_shader()
         || scene.world.post.custom_shader.is_some()
     {
         scene.bump();
@@ -364,14 +443,10 @@ pub(super) fn lua_node_play(
                     let name = s.to_str().map(|s| s.to_string()).unwrap_or_default();
                     state.rig.find_clip(&name)
                 }
-                Value::Integer(i) if *i >= 1 => {
-                    let i0 = (*i - 1) as usize;
-                    if i0 < state.rig.clips.len() { Some(i0) } else { None }
-                }
-                Value::Number(n) if n.is_finite() && *n >= 1.0 => {
-                    let i0 = (*n as usize) - 1;
-                    if i0 < state.rig.clips.len() { Some(i0) } else { None }
-                }
+                Value::Integer(_) | Value::Number(_) => value_u32(&clip_val)
+                    .and_then(|i| i.checked_sub(1))
+                    .map(|i| i as usize)
+                    .filter(|&i| i < state.rig.clips.len()),
                 Value::Nil => {
                     if !state.rig.clips.is_empty() { Some(0) } else { None }
                 }
@@ -408,8 +483,18 @@ pub(super) fn lua_node_play(
                 Err(err) => return vm::nil_err(lua, format!("vmd parse failed: {err}")),
             };
             let motions = [motion];
-            state.bone_clip = Some(VmdBoneClip::from_motions(&state.skeleton, &motions));
-            state.morph_clip = Some(VmdMorphClip::from_motions(&state.morphs, &motions));
+            let bone_clip = VmdBoneClip::from_motions(&state.skeleton, &motions);
+            let morph_clip = VmdMorphClip::from_motions(&state.morphs, &motions);
+            let morph_dur = morph_clip
+                .tracks
+                .iter()
+                .filter_map(|t| t.frames.last())
+                .map(|f| f.frame)
+                .max()
+                .map_or(0.0, |frame| frame as f32 / rmmd_vmd::FPS);
+            state.duration_seconds = bone_clip.duration_seconds.max(morph_dur);
+            state.bone_clip = Some(bone_clip);
+            state.morph_clip = Some(morph_clip);
             state.time = 0.0;
             state.looping = looping;
             state.speed = speed;

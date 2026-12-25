@@ -7,6 +7,8 @@ use mani::render2d::UiRenderer;
 use mani::ui::UiLayer;
 use thiserror::Error;
 
+const OFFSCREEN_DIM_MAX: u32 = 8192;
+
 #[derive(Debug, Error)]
 pub enum CompositorError {
     #[error("gpu error: {0}")]
@@ -19,7 +21,6 @@ pub enum CompositorError {
     LayerHook(String),
 }
 
-pub type LayerEncodeFn = LayerEncoder<'static>;
 pub(crate) type LayerEncoder<'a> = dyn FnMut(
     &Device,
     &mut wgpu::CommandEncoder,
@@ -28,11 +29,6 @@ pub(crate) type LayerEncoder<'a> = dyn FnMut(
     u32,
     bool,
 ) -> Result<(), CompositorError> + 'a;
-
-/// Optional background pass encoded before the 2D UI overlay draws on top.
-pub struct LayerHook {
-    pub encode: Box<LayerEncodeFn>,
-}
 
 /// Shared WebGPU device and 2D UI renderer backing all Wayland windows.
 pub struct Compositor {
@@ -58,21 +54,19 @@ impl Compositor {
     }
 
     pub fn ensure_device(&mut self) -> Result<&Device, CompositorError> {
-        if self.device.is_none() {
-            self.device = Some(Device::new()?);
+        match self.device {
+            Some(ref dev) => Ok(dev),
+            None => Ok(self.device.insert(Device::new()?)),
         }
-        Ok(self.device.as_ref().unwrap())
     }
 
     pub fn ensure_ui_renderer(&mut self) -> Result<(&Device, &mut UiRenderer), CompositorError> {
-        if self.device.is_none() {
-            self.device = Some(Device::new()?);
-        }
-        let dev = self.device.as_ref().unwrap();
-        if self.ui_renderer.is_none() {
-            self.ui_renderer = Some(UiRenderer::new(dev));
-        }
-        Ok((self.device.as_ref().unwrap(), self.ui_renderer.as_mut().unwrap()))
+        let dev = match self.device {
+            Some(ref dev) => dev,
+            None => self.device.insert(Device::new()?),
+        };
+        let ur = self.ui_renderer.get_or_insert_with(|| UiRenderer::new(dev));
+        Ok((dev, ur))
     }
 
     /// Creates or resizes a Wayland presentation surface target.
@@ -90,38 +84,27 @@ impl Compositor {
         let w = width_px.max(1);
         let h = height_px.max(1);
         let dev = self.ensure_device()?;
-        if slot.is_none() {
-            let config = SurfaceConfig {
-                width_px: w,
-                height_px: h,
-                alpha_mode: AlphaMode::Premultiplied,
-                present_mode: PresentMode::Mailbox,
-                msaa_samples: 1,
-            };
-            let native = NativeSurface::Wayland {
-                display: wayland_display,
-                surface: wayland_surface,
-            };
-            // SAFETY: Caller upholds the native Wayland handle lifetime contract.
-            let target = unsafe { SurfaceTarget::new(dev, native, config)? };
-            *slot = Some(target);
-        }
-        let target = slot.as_mut().unwrap();
+        let target = match slot {
+            Some(existing) => existing,
+            None => {
+                let config = SurfaceConfig {
+                    width_px: w,
+                    height_px: h,
+                    alpha_mode: AlphaMode::Premultiplied,
+                    present_mode: PresentMode::Mailbox,
+                    msaa_samples: 1,
+                };
+                let native = NativeSurface::Wayland {
+                    display: wayland_display,
+                    surface: wayland_surface,
+                };
+                // SAFETY: Caller upholds the native Wayland handle lifetime contract.
+                let created = unsafe { SurfaceTarget::new(dev, native, config)? };
+                slot.insert(created)
+            }
+        };
         target.resize(dev, w, h);
         Ok(target)
-    }
-
-    pub fn render_ui(
-        &mut self,
-        target: &mut SurfaceTarget,
-        ui_layer: UiLayer<'_>,
-        backdrop: Option<&mut LayerHook>,
-    ) -> Result<(), CompositorError> {
-        self.render_ui_with(
-            target,
-            ui_layer,
-            backdrop.map(|hook| hook.encode.as_mut() as &mut LayerEncoder<'_>),
-        )
     }
 
     pub(crate) fn render_ui_with(
@@ -194,9 +177,25 @@ impl Compositor {
         width_px: u32,
         height_px: u32,
     ) -> Result<Vec<u8>, CompositorError> {
-        if width_px == 0 || height_px == 0 {
+        if width_px == 0
+            || height_px == 0
+            || width_px > OFFSCREEN_DIM_MAX
+            || height_px > OFFSCREEN_DIM_MAX
+        {
             return Err(CompositorError::InvalidDimensions);
         }
+        let unpadded_row = width_px
+            .checked_mul(4)
+            .ok_or(CompositorError::InvalidDimensions)?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = unpadded_row
+            .div_ceil(align)
+            .checked_mul(align)
+            .ok_or(CompositorError::InvalidDimensions)?;
+        let out_len = (unpadded_row as usize)
+            .checked_mul(height_px as usize)
+            .ok_or(CompositorError::InvalidDimensions)?;
+
         let (dev, ur) = self.ensure_ui_renderer()?;
         let format = Device::swapchain_format();
 
@@ -226,10 +225,7 @@ impl Compositor {
             AlphaMode::Opaque,
         );
 
-        let unpadded_row = width_px * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_row = unpadded_row.div_ceil(align) * align;
-        let readback_size = (padded_row as u64) * (height_px as u64);
+        let readback_size = u64::from(padded_row) * u64::from(height_px);
 
         let staging = dev.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("hati-offscreen-readback"),
@@ -280,8 +276,11 @@ impl Compositor {
         let mapped = slice.get_mapped_range();
         let unpadded = unpadded_row as usize;
         let padded = padded_row as usize;
-        let mut out = vec![0u8; unpadded * (height_px as usize)];
-        let is_bgra = format == wgpu::TextureFormat::Bgra8Unorm;
+        let mut out = vec![0u8; out_len];
+        let is_bgra = matches!(
+            format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
 
         for y in 0..(height_px as usize) {
             let src = &mapped[y * padded..y * padded + unpadded];

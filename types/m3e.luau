@@ -1,292 +1,140 @@
 --!strict
 
-export type RGBA = { number }
-export type SizeToken = "xs" | "s" | "m" | "l" | "xl"
-export type WidthVariant = "narrow" | "default" | "wide"
-export type ButtonVariant = "filled" | "tonal" | "elevated" | "outlined" | "text" | "error" | "error_tonal"
-export type IconButtonVariant = "standard" | "filled" | "tonal" | "outlined"
-export type ShapeMode = "round" | "square"
+local state = require("./state")
+local widgets = require("./ui")
+local common = require("../src/sdk/m3e/common")
+local sdk = require("../src/sdk/m3e")
+local indicators = require("../src/sdk/m3e/indicators")
+local search = require("../src/sdk/m3e/search")
+local overlays = require("../src/sdk/m3e/overlays")
+local navigation = require("../src/sdk/m3e/navigation")
+local extras = require("../src/sdk/m3e/extras")
+local inputs = require("../src/sdk/m3e/inputs")
 
-export type ThemeOptions = {
-    seed: (string | RGBA)?,
-    wallpaper: string?,
-    no_cache: boolean?,
-    mode: ("dark" | "light")?,
-    variant: ("expressive" | "tonal_spot" | "vibrant" | "neutral" | "monochrome" | "content" | "fidelity")?,
-    contrast: number?,
-    spec: ("2025" | "2021")?,
-    motion: ("expressive" | "standard")?,
-    font: string?,
-    font_emphasized: string?,
-}
-
-export type ButtonProps = {
-    key: string?,
-    theme: any?,
-    label: string?,
-    icon: string?,
-    variant: ButtonVariant?,
-    size: SizeToken?,
-    shape: ShapeMode?,
-    selected: boolean?,
-    disabled: boolean?,
-    width: (number | string)?,
-    height: number?,
-    min_width: number?,
-    flex_grow: number?,
-    padding_x: number?,
-    font: string?,
-    on_click: (() -> ())?,
-}
-
-export type IconButtonProps = {
-    key: string?,
-    theme: any?,
-    icon: string?,
-    glyph: string?,
-    variant: IconButtonVariant?,
-    size: (SizeToken | number)?,
-    width_variant: WidthVariant?,
-    shape: ShapeMode?,
-    icon_size: number?,
-    width: number?,
-    selected: boolean?,
-    disabled: boolean?,
-    font: string?,
-    on_click: (() -> ())?,
-}
-
-export type SplitButtonProps = {
-    key: string?,
-    theme: any?,
-    label: string?,
-    icon: string?,
-    trailing_icon: string?,
-    variant: ("filled" | "tonal")?,
-    size: SizeToken?,
-    height: number?,
-    expanded: boolean?,
-    on_click: (() -> ())?,
-    on_toggle: (() -> ())?,
-}
-
-export type ListItemProps = {
-    key: string?,
-    id: any?,
-    theme: any?,
-    overline: string?,
-    headline: string?,
-    supporting: string?,
-    leading: any?,
-    trailing: any?,
-    selected: boolean?,
-    disabled: boolean?,
-    position: ("single" | "first" | "middle" | "last")?,
-    bg: (string | RGBA)?,
-    shape: (string | number)?,
-    radius: number?,
-    radii: { number }?,
-    min_height: number?,
-    on_click: (() -> ())?,
-}
-
-export type ListProps = {
-    key: string?,
-    theme: any?,
-    items: { ListItemProps },
-    selected: any?,
-    width: (number | string)?,
-    gap: number?,
-    on_select: ((id: any, item: ListItemProps) -> ())?,
-}
-
-export type SearchBarProps = {
-    key: string?,
-    theme: any?,
-    value: string?,
-    placeholder: string?,
-    width: (number | string)?,
-    expanded_width: number?,
-    expanded: boolean?,
-    height: number?,
-    flex: number?,
-    padding_x: number?,
-    gap: number?,
-    font: string?,
-    font_size: number?,
-    line_height: number?,
-    bg: (string | RGBA)?,
-    opacity: number?,
-    radius: number?,
-    elevation: number?,
-    border_width: number?,
-    border_color: (string | RGBA)?,
-    input_bg: (string | RGBA)?,
-    input_height: number?,
-    input_radius: number?,
-    input_padding_x: number?,
-    input_border_width: number?,
-    input_border_color: (string | RGBA)?,
-    input_focus_border_color: (string | RGBA)?,
-    leading: any?,
-    leading_icon: string?,
-    icon_size: number?,
-    trailing: any?,
-    show_clear: boolean?,
-    disabled: boolean?,
-    auto_focus: boolean?,
-    on_back: (() -> ())?,
-    on_change: ((value: string) -> ())?,
-    on_submit: ((value: string) -> ())?,
-    on_escape: (() -> ())?,
-    on_key: ((name: string, text: string, mods: any) -> boolean?)?,
-}
-
-export type SearchViewProps<T> = {
-    key: string?,
-    theme: any?,
-    style: ("contained" | "divided")?,
-    layout: ("docked" | "full_screen")?,
-    open: boolean?,
-    show_empty_results: boolean?,
-    value: string?,
-    placeholder: string?,
-    width: (number | string)?,
-    collapsed_width: number?,
-    expanded_width: number?,
-    height: (number | string)?,
-    max_height: number?,
-    item_height: number?,
-    item_gap: number?,
-    elevation: number?,
-    font: string?,
-    font_size: number?,
-    leading: any?,
-    leading_icon: string?,
-    trailing: any?,
-    chips: { any }?,
-    footer: any?,
-    empty: any?,
-    empty_text: string?,
-    show_clear: boolean?,
-    scrollbar: boolean?,
-    auto_focus: boolean?,
-    items: { T }?,
-    selected: number?,
-    on_selected_change: ((index: number) -> ())?,
-    on_change: ((value: string) -> ())?,
-    on_submit: ((value: string) -> ())?,
-    on_select: ((item: T, index: number) -> ())?,
-    on_back: (() -> ())?,
-    on_escape: (() -> ())?,
-    on_key: ((name: string, text: string, mods: any) -> boolean?)?,
-    render_item: ((item: T, index: number, selected: boolean) -> any)?,
-}
-
-export type MenuItemProps = {
-    key: string?,
-    label: string?,
-    icon: string?,
-    trailing_text: string?,
-    selected: boolean?,
-    disabled: boolean?,
-    divider: boolean?,
-    on_click: (() -> ())?,
-}
-
-export type MenuProps = {
-    key: string?,
-    theme: any?,
-    open: boolean?,
-    variant: ("standard" | "vibrant")?,
-    segmented: boolean?,
-    x: number?,
-    y: number?,
-    min_width: number?,
-    max_width: number?,
-    items: { MenuItemProps }?,
-    sections: { { MenuItemProps } }?,
-    on_dismiss: (() -> ())?,
-}
-
-export type RichTooltipProps = {
-    key: string?,
-    theme: any?,
-    open: boolean?,
-    subhead: string?,
-    text: string?,
-    action_label: string?,
-    max_width: number?,
-    offset_x: number?,
-    offset_y: number?,
-    on_action: (() -> ())?,
-}
+export type ItemId = common.ItemId
+export type SizeToken = sdk.SizeToken
+export type WidthVariant = sdk.WidthVariant
+export type ButtonVariant = sdk.ButtonVariant
+export type IconButtonVariant = sdk.IconButtonVariant
+export type ShapeMode = sdk.ShapeMode
+export type ThemeOptions = sdk.ThemeOptions
+export type SurfaceProps = sdk.SurfaceProps
+export type TextProps = sdk.TextProps
+export type IconProps = sdk.IconProps
+export type FabProps = sdk.FabProps
+export type ChipProps = sdk.ChipProps
+export type CardProps = sdk.CardProps
+export type BadgeProps = sdk.BadgeProps
+export type DividerProps = sdk.DividerProps
+export type AppOptions = sdk.AppOptions
+export type ButtonProps = sdk.ButtonProps
+export type IconButtonProps = sdk.IconButtonProps
+export type ListItemProps = sdk.ListItemProps
+export type ListProps = sdk.ListProps
+export type SwitchProps = sdk.SwitchProps
+export type SliderProps = sdk.SliderProps
+export type Theme = sdk.Theme
+export type ShapeProps = indicators.ShapeProps
+export type LoadingIndicatorProps = indicators.LoadingIndicatorProps
+export type ProgressProps = indicators.ProgressProps
+export type CircularProgressProps = indicators.CircularProgressProps
+export type SearchItem = search.SearchItem
+export type SearchBarProps = search.SearchBarProps
+export type SearchViewProps<T> = search.SearchViewProps<T>
+export type MenuItemProps = overlays.MenuItemProps
+export type MenuProps = overlays.MenuProps
+export type DialogProps = overlays.DialogProps
+export type BottomSheetProps = overlays.BottomSheetProps
+export type SnackbarProps = overlays.SnackbarProps
+export type TooltipProps = overlays.TooltipProps
+export type RichTooltipProps = overlays.RichTooltipProps
+export type TopAppBarProps = navigation.TopAppBarProps
+export type FloatingToolbarProps = navigation.FloatingToolbarProps
+export type DockedToolbarProps = navigation.DockedToolbarProps
+export type NavigationBarProps = navigation.NavigationBarProps
+export type NavigationRailProps = navigation.NavigationRailProps
+export type TabsProps = navigation.TabsProps
+export type NavigationItem = navigation.NavigationItem
+export type DrawerProps = extras.DrawerProps
+export type DrawerItem = extras.DrawerItem
+export type SideSheetProps = extras.SideSheetProps
+export type CarouselProps = extras.CarouselProps
+export type CarouselItem = extras.CarouselItem
+export type DatePickerProps = extras.DatePickerProps
+export type TimePickerProps = extras.TimePickerProps
+export type ButtonGroupProps = inputs.ButtonGroupProps
+export type ButtonItem = inputs.ButtonItem
+export type TextFieldProps = inputs.TextFieldProps
+export type SplitButtonProps = inputs.SplitButtonProps
+export type CheckboxProps = inputs.CheckboxProps
+export type RadioProps = inputs.RadioProps
+export type FabMenuProps = inputs.FabMenuProps
 
 export type M3EModule = {
-    color: any,
-    motion: any,
-    tokens: any,
-    shapes: any,
-    signal: <T>(initial: T) -> any,
-    computed: <T>(fn: () -> T) -> any,
-    box: (props: any?, children: any?) -> any,
-    row: (props: any?, children: any?) -> any,
-    column: (props: any?, children: any?) -> any,
-    stack: (props: any?, children: any?) -> any,
-    spacer: (size: number?) -> any,
-    popup: (parent: any, options: any?, render_fn: ((any) -> any)?) -> any,
-    virtual_list: (props: any) -> any,
-    app: (opts: any?, render_fn: (any, any) -> any) -> any,
-    theme: (opts: (string | ThemeOptions)?) -> any,
-    setup: (seed_or_opts: (string | ThemeOptions)?) -> any,
-    seed_from_image: (path: string, no_cache: boolean?) -> string,
-    set_theme: (theme: any) -> (),
-    get_theme: () -> any,
-    with_theme: (theme: any, fn: () -> any) -> any,
-    surface: (props: any?, children: any?) -> any,
-    scroll: (props: any?, children: any?) -> any,
-    text: (value: any, style_or_props: any?) -> any,
-    icon: (src: string, props: any?) -> any,
-    shape: (name: string, props: any?) -> any,
-    button: (props_or_label: (string | ButtonProps), second: any?) -> any,
-    icon_button: (props: IconButtonProps) -> any,
-    button_group: (props: any) -> any,
-    split_button: (props: SplitButtonProps) -> any,
-    fab: (props: any) -> any,
-    fab_menu: (props: any) -> any,
-    switch: (props_or_checked: any, on_change: any?, opts: any?) -> any,
-    checkbox: (props_or_checked: any, on_change: any?, opts: any?) -> any,
-    radio: (props: any) -> any,
-    text_field: (props: any) -> any,
-    slider: (props_or_value: any, on_change: any?, opts: any?) -> any,
-    chip: (props_or_label: any, second: any?, third: any?) -> any,
-    card: (props_or_children: any?, children: any?) -> any,
-    progress: (props_or_value: any?, opts: any?) -> any,
-    circular_progress: (props_or_value: any?, opts: any?) -> any,
-    loading_indicator: (props: any?) -> any,
-    badge: (props_or_label: any?) -> any,
-    divider: (props: any?) -> any,
-    list_item: (props: ListItemProps) -> any,
-    list: (props: ListProps) -> any,
-    top_app_bar: (props: any) -> any,
-    navigation_bar: (props: any) -> any,
-    navigation_rail: (props: any) -> any,
-    navigation_drawer: (props: any) -> any,
-    tabs: (props: any) -> any,
-    floating_toolbar: (props: any?, children: any?) -> any,
-    docked_toolbar: (props: any?, children: any?) -> any,
-    search_bar: (props: SearchBarProps) -> any,
-    search_view: <T>(props: SearchViewProps<T>) -> any,
-    carousel: (props: any) -> any,
-    date_picker: (props: any) -> any,
-    time_picker: (props: any) -> any,
-    dialog: (props: any) -> any,
-    bottom_sheet: (props: any, children: any?) -> any,
-    side_sheet: (props: any, children: any?) -> any,
-    menu: (props: MenuProps) -> any,
-    snackbar: (props: any) -> any,
-    tooltip: (props: any, child: any) -> any,
-    rich_tooltip: (props: RichTooltipProps, child: any) -> any,
+    color: typeof(sdk.color),
+    motion: typeof(sdk.motion),
+    tokens: typeof(sdk.tokens),
+    shapes: typeof(sdk.shapes),
+    signal: typeof(state.signal),
+    computed: typeof(state.computed),
+    box: typeof(widgets.box),
+    row: typeof(widgets.row),
+    column: typeof(widgets.column),
+    stack: typeof(widgets.stack),
+    spacer: typeof(widgets.spacer),
+    popup: typeof(widgets.popup),
+    virtual_list: typeof(widgets.virtual_list),
+    app: typeof(sdk.app),
+    theme: typeof(sdk.theme),
+    setup: typeof(sdk.setup),
+    seed_from_image: typeof(sdk.seed_from_image),
+    set_theme: typeof(sdk.set_theme),
+    get_theme: typeof(sdk.get_theme),
+    with_theme: typeof(sdk.with_theme),
+    surface: typeof(sdk.surface),
+    scroll: typeof(widgets.scroll),
+    text: typeof(sdk.text),
+    icon: typeof(sdk.icon),
+    shape: typeof(sdk.shape),
+    button: typeof(sdk.button),
+    icon_button: typeof(sdk.icon_button),
+    button_group: typeof(sdk.button_group),
+    split_button: typeof(sdk.split_button),
+    fab: typeof(sdk.fab),
+    fab_menu: typeof(sdk.fab_menu),
+    switch: typeof(sdk.switch),
+    checkbox: typeof(sdk.checkbox),
+    radio: typeof(sdk.radio),
+    text_field: typeof(sdk.text_field),
+    slider: typeof(sdk.slider),
+    chip: typeof(sdk.chip),
+    card: typeof(sdk.card),
+    progress: typeof(sdk.progress),
+    circular_progress: typeof(sdk.circular_progress),
+    loading_indicator: typeof(sdk.loading_indicator),
+    badge: typeof(sdk.badge),
+    divider: typeof(sdk.divider),
+    list_item: typeof(sdk.list_item),
+    list: typeof(sdk.list),
+    top_app_bar: typeof(sdk.top_app_bar),
+    navigation_bar: typeof(sdk.navigation_bar),
+    navigation_rail: typeof(sdk.navigation_rail),
+    navigation_drawer: typeof(sdk.navigation_drawer),
+    tabs: typeof(sdk.tabs),
+    floating_toolbar: typeof(sdk.floating_toolbar),
+    docked_toolbar: typeof(sdk.docked_toolbar),
+    search_bar: typeof(sdk.search_bar),
+    search_view: <T>(props: SearchViewProps<T>?) -> widgets.Node,
+    carousel: typeof(sdk.carousel),
+    date_picker: typeof(sdk.date_picker),
+    time_picker: typeof(sdk.time_picker),
+    dialog: typeof(sdk.dialog),
+    bottom_sheet: typeof(sdk.bottom_sheet),
+    side_sheet: typeof(sdk.side_sheet),
+    menu: typeof(sdk.menu),
+    snackbar: typeof(sdk.snackbar),
+    tooltip: typeof(sdk.tooltip),
+    rich_tooltip: typeof(sdk.rich_tooltip),
 }
 
 return {} :: M3EModule

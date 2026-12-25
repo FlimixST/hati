@@ -1,6 +1,3 @@
-use std::fs;
-use std::path::Path;
-
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder};
 use thiserror::Error;
@@ -15,8 +12,6 @@ pub enum PngError {
     InvalidPixelBuffer,
     #[error("PNG encode failed: {0}")]
     Encode(#[from] image::ImageError),
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
 }
 
 /// Encodes tightly packed 8-bit RGBA pixels into a PNG byte buffer.
@@ -37,18 +32,6 @@ pub fn encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, PngE
         PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub);
     encoder.write_image(rgba, width, height, ExtendedColorType::Rgba8)?;
     Ok(out)
-}
-
-/// Encodes RGBA8 pixels as PNG and writes the file to disk.
-pub fn write_rgba_png(
-    path: impl AsRef<Path>,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-) -> Result<(), PngError> {
-    let bytes = encode_rgba(width, height, rgba)?;
-    fs::write(path, bytes)?;
-    Ok(())
 }
 
 #[cfg(test)]

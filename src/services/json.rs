@@ -2,6 +2,7 @@ use mlua::{Lua, LuaSerdeExt, MultiValue, Result as LuaResult, SerializeOptions, 
 use serde_json::Value as JsonValue;
 
 use crate::runtime::vm;
+use crate::services::lua_to_f64;
 
 const MAX_DEPTH: u32 = 64;
 
@@ -98,11 +99,7 @@ fn lua_array_len(tbl: &Table) -> Option<usize> {
     let mut max_key: usize = 0;
     for pair in tbl.pairs::<Value, Value>() {
         let Ok((k, _)) = pair else { return None };
-        let n = match k {
-            Value::Integer(i) => i as f64,
-            Value::Number(f) => f,
-            _ => return None,
-        };
+        let n = lua_to_f64(&k)?;
         if !n.is_finite() || n < 1.0 || n.fract() != 0.0 || n > 1e9 {
             return None;
         }

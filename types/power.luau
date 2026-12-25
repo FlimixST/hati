@@ -3,7 +3,8 @@
 local state = require("./state")
 
 export type Power = {
-    profile: state.ReadonlySignal<string>,
+    available: state.ReadonlySignal<boolean>,
+    profile: state.ReadonlySignal<string?>,
     profiles: state.ReadonlySignal<{ string }>,
     set_profile: (name: string) -> boolean,
     suspend: () -> boolean,
@@ -12,4 +13,4 @@ export type Power = {
     lock: (cmd: { string }?) -> boolean,
 }
 
-return (nil :: any) :: Power
+return {} :: Power

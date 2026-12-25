@@ -4,6 +4,7 @@
 -- color_utils, viewing_conditions, cam16, hct_solver, contrast,
 -- dynamic_scheme, color_spec_2021, and color_spec_2025 (M3 Expressive).
 
+local ui_color = require("@hati/ui/color")
 local color = {}
 
 export type RGBA = { number }
@@ -33,16 +34,6 @@ local LINRGB_FROM_SCALED_DISCOUNT = {
 
 local Y_FROM_LINRGB = { 0.2126, 0.7152, 0.0722 }
 local WHITE_POINT_D65 = { 95.047, 100.0, 108.883 }
-
-local CRITICAL_PLANES: { number } = {}
-for i = 0, 254 do
-    local s = (i + 0.5) / 255.0
-    if s <= 0.040449936 then
-        CRITICAL_PLANES[i] = (s / 12.92) * 100.0
-    else
-        CRITICAL_PLANES[i] = (((s + 0.055) / 1.055) ^ 2.4) * 100.0
-    end
-end
 
 local function signum(x: number): number
     if x < 0 then
@@ -119,6 +110,16 @@ local function linearized(channel: number): number
     return (((norm + 0.055) / 1.055) ^ 2.4) * 100.0
 end
 
+local CRITICAL_PLANES: { number } = {}
+for i = 0, 254 do
+    CRITICAL_PLANES[i] = linearized(i + 0.5)
+end
+
+local function chromatic_adaptation(component: number): number
+    local af = math.abs(component) ^ 0.42
+    return signum(component) * 400.0 * af / (af + 27.13)
+end
+
 local function true_delinearized(component: number): number
     local norm = component / 100.0
     local delin = if norm <= 0.0031308
@@ -166,15 +167,10 @@ local function make_default_viewing_conditions()
     local n = y_from_lstar(50.0) / xyz[2]
     local z = 1.48 + math.sqrt(n)
     local nbb = 0.725 / (n ^ 0.2)
-    local raf = {
-        ((fl * rgb_d[1] * r_w) / 100.0) ^ 0.42,
-        ((fl * rgb_d[2] * g_w) / 100.0) ^ 0.42,
-        ((fl * rgb_d[3] * b_w) / 100.0) ^ 0.42,
-    }
     local ra = {
-        (400.0 * raf[1]) / (raf[1] + 27.13),
-        (400.0 * raf[2]) / (raf[2] + 27.13),
-        (400.0 * raf[3]) / (raf[3] + 27.13),
+        chromatic_adaptation((fl * rgb_d[1] * r_w) / 100.0),
+        chromatic_adaptation((fl * rgb_d[2] * g_w) / 100.0),
+        chromatic_adaptation((fl * rgb_d[3] * b_w) / 100.0),
     }
     local aw = (2.0 * ra[1] + ra[2] + 0.05 * ra[3]) * nbb
     return {
@@ -186,7 +182,6 @@ local function make_default_viewing_conditions()
         nc = f,
         rgb_d = rgb_d,
         fl = fl,
-        fl_root = fl ^ 0.25,
         z = z,
     }
 end
@@ -194,21 +189,12 @@ end
 local VC = make_default_viewing_conditions()
 local T_INNER_COEFF = 1.0 / ((1.64 - (0.29 ^ VC.n)) ^ 0.73)
 
-function color.parse(value: any): RGBA
-    if type(value) == "table" then
-        return { value[1] or 0, value[2] or 0, value[3] or 0, value[4] or 255 }
-    end
-    assert(type(value) == "string", "expected hex string or rgba table")
-    local hex = value:gsub("^#", "")
-    assert(#hex == 6 or #hex == 8, "expected #rrggbb or #rrggbbaa")
-    local r = tonumber(hex:sub(1, 2), 16) :: number
-    local g = tonumber(hex:sub(3, 4), 16) :: number
-    local b = tonumber(hex:sub(5, 6), 16) :: number
-    local a = if #hex == 8 then (tonumber(hex:sub(7, 8), 16) :: number) else 255
-    return { r, g, b, a }
+function color.parse(value: string | RGBA): RGBA
+    local rgba = ui_color.parse(value)
+    return if type(value) == "string" then table.clone(rgba) else rgba
 end
 
-function color.hct_from_rgb(rgb: any): Hct
+function color.hct_from_rgb(rgb: string | RGBA): Hct
     local c = color.parse(rgb)
     local lin = { linearized(c[1]), linearized(c[2]), linearized(c[3]) }
     local xyz = mat_mul(lin, SRGB_TO_XYZ)
@@ -222,13 +208,9 @@ function color.hct_from_rgb(rgb: any): Hct
     local g_d = VC.rgb_d[2] * g_c
     local b_d = VC.rgb_d[3] * b_c
 
-    local r_af = ((VC.fl * math.abs(r_d)) / 100.0) ^ 0.42
-    local g_af = ((VC.fl * math.abs(g_d)) / 100.0) ^ 0.42
-    local b_af = ((VC.fl * math.abs(b_d)) / 100.0) ^ 0.42
-
-    local r_a = (signum(r_d) * 400.0 * r_af) / (r_af + 27.13)
-    local g_a = (signum(g_d) * 400.0 * g_af) / (g_af + 27.13)
-    local b_a = (signum(b_d) * 400.0 * b_af) / (b_af + 27.13)
+    local r_a = chromatic_adaptation((VC.fl * r_d) / 100.0)
+    local g_a = chromatic_adaptation((VC.fl * g_d) / 100.0)
+    local b_a = chromatic_adaptation((VC.fl * b_d) / 100.0)
 
     local a_val = (11.0 * r_a - 12.0 * g_a + b_a) / 11.0
     local b_val = (r_a + g_a - 2.0 * b_a) / 9.0
@@ -246,11 +228,6 @@ function color.hct_from_rgb(rgb: any): Hct
     local chroma = alpha * math.sqrt(j / 100.0)
 
     return { hue = hue, chroma = chroma, tone = tone }
-end
-
-local function chromatic_adaptation(component: number): number
-    local af = math.abs(component) ^ 0.42
-    return signum(component) * 400.0 * af / (af + 27.13)
 end
 
 local function inverse_chromatic_adaptation(adapted: number): number
@@ -643,13 +620,15 @@ local VIB_HUES = { 0, 41, 61, 101, 131, 181, 251, 301, 360 }
 local VIB_SEC_ROT = { 18, 15, 10, 12, 15, 18, 15, 12, 12 }
 local VIB_TER_ROT = { 35, 30, 20, 25, 30, 35, 30, 25, 25 }
 
-function color.scheme(seed: any, opts: {
+export type SchemeOptions = {
     mode: string?,
     variant: string?,
     contrast: number?,
     spec: string?,
-}?): { [string]: RGBA }
-    local o = opts or {}
+}
+
+function color.scheme(seed: string | RGBA, opts: SchemeOptions?): { [string]: RGBA }
+    local o: SchemeOptions = opts or {}
     local is_dark = (o.mode or "dark") == "dark"
     local variant = o.variant or "tonal_spot"
     local contrast_level = math.clamp(o.contrast or 0.0, -1.0, 1.0)
@@ -784,10 +763,11 @@ function color.scheme(seed: any, opts: {
     tc_t, tertiary_t = color.tone_delta_pair(tc_t, tertiary_t, pair_delta, "relative_lighter", is_dark)
     ec_t, error_t = color.tone_delta_pair(ec_t, error_t, pair_delta, "relative_lighter", is_dark)
 
-    local on_primary_t = color.foreground_tone(primary_t, color.contrast_curve(4.5, 6.0, 7.0, 11.0, contrast_level))
-    local on_secondary_t = color.foreground_tone(secondary_t, color.contrast_curve(4.5, 6.0, 7.0, 11.0, contrast_level))
-    local on_tertiary_t = color.foreground_tone(tertiary_t, color.contrast_curve(4.5, 6.0, 7.0, 11.0, contrast_level))
-    local on_error_t = color.foreground_tone(error_t, color.contrast_curve(4.5, 6.0, 7.0, 11.0, contrast_level))
+    local on_accent_ratio = color.contrast_curve(4.5, 6.0, 7.0, 11.0, contrast_level)
+    local on_primary_t = color.foreground_tone(primary_t, on_accent_ratio)
+    local on_secondary_t = color.foreground_tone(secondary_t, on_accent_ratio)
+    local on_tertiary_t = color.foreground_tone(tertiary_t, on_accent_ratio)
+    local on_error_t = color.foreground_tone(error_t, on_accent_ratio)
 
     local on_pc_t = color.foreground_tone(pc_t, subtext_ratio)
     local on_sc_t = color.foreground_tone(sc_c_t, subtext_ratio)

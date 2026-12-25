@@ -53,7 +53,6 @@ pub struct Hotkeys {
     slots: Vec<HotkeySlot>,
     next_id: u32,
     events: Vec<HotkeyEvent>,
-    pub dirty: bool,
 }
 
 impl Default for Hotkeys {
@@ -71,7 +70,6 @@ impl Hotkeys {
             slots: Vec::new(),
             next_id: 1,
             events: Vec::new(),
-            dirty: false,
         }
     }
 
@@ -108,22 +106,9 @@ impl Hotkeys {
             }
         }
         self.events.clear();
-        self.dirty = false;
-    }
-
-    pub fn deinit(&mut self) {
-        self.clear_all();
-        if let Some(mgr) = self.hypr_mgr.take() {
-            mgr.destroy();
-        }
-        if let Some(mgr) = self.xx_mgr.take() {
-            mgr.destroy();
-        }
-        self.xx_app_id_sent = false;
     }
 
     pub fn drain_events(&mut self) -> Vec<HotkeyEvent> {
-        self.dirty = false;
         std::mem::take(&mut self.events)
     }
 
@@ -257,7 +242,7 @@ impl Hotkeys {
             xx_hotkey_v1::Event::Bound => {
                 self.push_event(HotkeyEvent {
                     id,
-                    kind: HotkeyEventKind::Activated,
+                    kind: HotkeyEventKind::Bound,
                     reason: String::new(),
                     message: String::new(),
                 });
@@ -268,17 +253,19 @@ impl Hotkeys {
                     WEnum::Value(xx_hotkey_v1::DenyReason::NotPermitted) => "not_permitted",
                     _ => "denied",
                 };
+                self.unregister(id);
                 self.push_event(HotkeyEvent {
                     id,
-                    kind: HotkeyEventKind::Failed,
+                    kind: HotkeyEventKind::Denied,
                     reason: reason_str.to_string(),
                     message,
                 });
             }
             xx_hotkey_v1::Event::Revoked { message } => {
+                self.unregister(id);
                 self.push_event(HotkeyEvent {
                     id,
-                    kind: HotkeyEventKind::Deactivated,
+                    kind: HotkeyEventKind::Revoked,
                     reason: String::new(),
                     message,
                 });
@@ -351,7 +338,19 @@ impl Hotkeys {
 
     fn push_event(&mut self, ev: HotkeyEvent) {
         self.events.push(ev);
-        self.dirty = true;
+    }
+}
+
+impl Drop for Hotkeys {
+    fn drop(&mut self) {
+        self.clear_all();
+        if let Some(mgr) = self.hypr_mgr.take() {
+            mgr.destroy();
+        }
+        if let Some(mgr) = self.xx_mgr.take() {
+            mgr.destroy();
+        }
+        self.xx_app_id_sent = false;
     }
 }
 
@@ -385,6 +384,9 @@ pub fn parse_combo(spec: &str) -> Option<ParsedCombo> {
         {
             mods |= XxModifiers::Super;
         } else {
+            if !key_token.is_empty() {
+                return None;
+            }
             key_token = part;
         }
     }
@@ -433,5 +435,6 @@ mod tests {
 
         assert!(parse_combo("").is_none());
         assert!(parse_combo("Super+").is_none());
+        assert!(parse_combo("Super+A+B").is_none());
     }
 }

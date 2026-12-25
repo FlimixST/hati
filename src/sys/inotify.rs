@@ -1,5 +1,5 @@
-use std::ffi::CStr;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
@@ -43,54 +43,36 @@ impl Inotify {
     }
 
     pub fn drain(&self, mut on_event: impl FnMut(i32, &str)) {
-        let mut buf = [0u8; EVENT_BUF_BYTES];
-        let header_size = std::mem::size_of::<libc::inotify_event>();
+        let mut buf = [MaybeUninit::<u8>::uninit(); EVENT_BUF_BYTES];
+        let mut reader = inotify::Reader::new(&self.fd, &mut buf);
+        let mut reads = 0;
 
-        for _ in 0..DRAIN_ITERATIONS_MAX {
-            match rustix::io::read(&self.fd, &mut buf) {
-                Ok(0) => return,
-                Ok(n) => {
-                    let mut offset = 0;
-                    while offset + header_size <= n {
-                        // SAFETY: inotify_event is a POD C struct aligned inside the kernel buffer.
-                        let ev = unsafe {
-                            std::ptr::read_unaligned(
-                                buf.as_ptr().add(offset) as *const libc::inotify_event
-                            )
-                        };
-                        let name_start = offset + header_size;
-                        let name_len = ev.len as usize;
-                        let name_end = name_start.saturating_add(name_len);
-                        if name_end > n {
-                            break;
-                        }
-                        let name = if name_len > 0 {
-                            let raw = &buf[name_start..name_end];
-                            let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                            std::str::from_utf8(&raw[..nul]).unwrap_or("")
-                        } else {
-                            ""
-                        };
-                        on_event(ev.wd, name);
-                        offset = name_end;
+        loop {
+            if reader.is_buffer_empty() {
+                if reads >= DRAIN_ITERATIONS_MAX {
+                    return;
+                }
+                reads += 1;
+            }
+            match reader.next() {
+                Ok(ev) => {
+                    if ev.events().contains(ReadFlags::QUEUE_OVERFLOW) || ev.wd() == -1 {
+                        log::warn!("inotify queue overflowed; some file events were dropped");
+                        continue;
                     }
+                    let name = ev
+                        .file_name()
+                        .and_then(|s| s.to_str().ok())
+                        .unwrap_or("");
+                    on_event(ev.wd(), name);
                 }
                 Err(Errno::INTR) => continue,
                 Err(Errno::AGAIN) => return,
-                Err(_) => return,
+                Err(err) => {
+                    log::warn!("inotify read failed: {err}");
+                    return;
+                }
             }
         }
     }
-
-    pub fn read_flags_unused_guard(&self) -> ReadFlags {
-        ReadFlags::empty()
-    }
-}
-
-pub fn cstr_to_str(bytes: &[u8]) -> &str {
-    let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    CStr::from_bytes_until_nul(&bytes[..=nul.min(bytes.len().saturating_sub(1))])
-        .ok()
-        .and_then(|s| s.to_str().ok())
-        .unwrap_or("")
 }

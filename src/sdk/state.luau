@@ -2,111 +2,84 @@
 
 local state = {}
 
-type SignalRecord = {
-    value: any,
-    watchers: { [(any) -> ()]: boolean },
+export type ReadonlySignal<T> = {
+    get: (self: ReadonlySignal<T>) -> T,
+    peek: (self: ReadonlySignal<T>) -> T,
+    watch: (self: ReadonlySignal<T>, cb: (T) -> ()) -> () -> (),
+    subscribe: (self: ReadonlySignal<T>, cb: (T) -> ()) -> () -> (),
 }
 
-local records: { [any]: SignalRecord } = setmetatable({}, { __mode = "k" }) :: any
-local tracker_stack: { { [any]: boolean } } = {}
+export type Signal<T> = {
+    get: (self: Signal<T>) -> T,
+    peek: (self: Signal<T>) -> T,
+    set: (self: Signal<T>, value: T) -> (),
+    update: (self: Signal<T>, fn: (T) -> T) -> (),
+    watch: (self: Signal<T>, cb: (T) -> ()) -> () -> (),
+    subscribe: (self: Signal<T>, cb: (T) -> ()) -> () -> (),
+}
+
+type Notify = () -> ()
+type Subscribe = (Notify) -> Notify
+local tracker_stack: { { [Subscribe]: boolean } } = {}
 local batch_depth = 0
-local pending_queue: { [SignalRecord]: { [(any) -> ()]: boolean } } = {}
+local pending: { [Notify]: boolean } = {}
 
 local function flush_pending()
     local guard = 0
-    while next(pending_queue) ~= nil and guard < 64 do
+    while next(pending) ~= nil and guard < 64 do
         guard += 1
-        local snapshot: { { record: SignalRecord, cb: (any) -> () } } = {}
-        for record, cbs in pairs(pending_queue) do
-            for cb in pairs(cbs) do
-                snapshot[#snapshot + 1] = { record = record, cb = cb }
-            end
-        end
-        table.clear(pending_queue)
-        for _, item in ipairs(snapshot) do
-            if item.record.watchers[item.cb] then
-                item.cb(item.record.value)
-            end
-        end
+        local batch = pending
+        pending = {}
+        for notify in batch do notify() end
     end
 end
 
-local Signal = {}
-Signal.__index = Signal
+function state.signal<T>(initial: T): Signal<T>
+    local value = initial
+    local watchers: { [(T) -> ()]: Notify } = {}
 
-function state.signal(initial: any): any
-    local sig = setmetatable({}, Signal)
-    records[sig] = {
-        value = initial,
-        watchers = {},
+    local function subscribe(callback: (T) -> ()): Notify
+        local function notify()
+            if watchers[callback] == notify then callback(value) end
+        end
+        watchers[callback] = watchers[callback] or notify
+        return function()
+            watchers[callback] = nil
+        end
+    end
+
+    local function track(notify: Notify): Notify
+        return subscribe(function() notify() end)
+    end
+
+    local function set(next_value: T)
+        if rawequal(value, next_value) then return end
+        value = next_value
+        if batch_depth > 0 then
+            for _, notify in watchers do pending[notify] = true end
+            return
+        end
+        for callback, notify in table.clone(watchers) do
+            if watchers[callback] == notify then callback(next_value) end
+        end
+    end
+
+    return {
+        peek = function(_) return value end,
+        get = function(_)
+            local deps = tracker_stack[#tracker_stack]
+            if deps then deps[track] = true end
+            return value
+        end,
+        set = function(_, next_value: T) set(next_value) end,
+        update = function(_, fn: (T) -> T) set(fn(value)) end,
+        watch = function(_, callback: (T) -> ())
+            local dispose = subscribe(callback)
+            callback(value)
+            return dispose
+        end,
+        subscribe = function(_, callback: (T) -> ()) return subscribe(callback) end,
     }
-    return sig
-end
-
-function Signal:peek(): any
-    return records[self].value
-end
-
-function Signal:get(): any
-    local top = tracker_stack[#tracker_stack]
-    if top ~= nil then
-        top[self] = true
-    end
-    return records[self].value
-end
-
-function Signal:set(value: any)
-    local record = records[self]
-    if rawequal(record.value, value) then
-        return
-    end
-    record.value = value
-
-    local snapshot: { (any) -> () } = {}
-    for cb in pairs(record.watchers) do
-        snapshot[#snapshot + 1] = cb
-    end
-
-    if batch_depth > 0 then
-        local queued = pending_queue[record]
-        if queued == nil then
-            queued = {}
-            pending_queue[record] = queued
-        end
-        for _, cb in ipairs(snapshot) do
-            if record.watchers[cb] then
-                queued[cb] = true
-            end
-        end
-        return
-    end
-
-    for _, cb in ipairs(snapshot) do
-        if record.watchers[cb] then
-            cb(value)
-        end
-    end
-end
-
-function Signal:update(fn: (any) -> any)
-    self:set(fn(self:peek()))
-end
-
-function Signal:watch(callback: (any) -> ()): () -> ()
-    local record = records[self]
-    record.watchers[callback] = true
-    callback(record.value)
-    return function()
-        record.watchers[callback] = nil
-    end
-end
-
-function Signal:subscribe(callback: (any) -> ()): () -> ()
-    local record = records[self]
-    record.watchers[callback] = true
-    return function()
-        record.watchers[callback] = nil
-    end
 end
 
 function state.batch(fn: () -> ())
@@ -121,8 +94,8 @@ function state.batch(fn: () -> ())
     end
 end
 
-function state.track(fn: () -> any, on_change: () -> ()): (any, () -> ())
-    local deps: { [any]: boolean } = {}
+function state.track<T>(fn: () -> T, on_change: () -> ()): (T, () -> ())
+    local deps: { [Subscribe]: boolean } = {}
     tracker_stack[#tracker_stack + 1] = deps
     local ok, result = pcall(fn)
     tracker_stack[#tracker_stack] = nil
@@ -140,8 +113,8 @@ function state.track(fn: () -> any, on_change: () -> ()): (any, () -> ())
         on_change()
     end
 
-    for sig in pairs(deps) do
-        unsubs[#unsubs + 1] = sig:subscribe(notify)
+    for subscribe in deps do
+        unsubs[#unsubs + 1] = subscribe(notify)
     end
 
     local function dispose()
@@ -154,32 +127,23 @@ function state.track(fn: () -> any, on_change: () -> ()): (any, () -> ())
     return result, dispose
 end
 
-function state.computed(fn: () -> any): any
-    local out = state.signal(nil)
-    local dispose: (() -> ())? = nil
+function state.computed<T>(fn: () -> T): ReadonlySignal<T>
+    local out: Signal<T>
+    local dispose: Notify
     local function recompute()
-        if dispose then
-            dispose()
-            dispose = nil
-        end
-        local value, next_dispose = state.track(fn, recompute)
-        dispose = next_dispose
+        dispose()
+        local value, unsubscribe = state.track(fn, recompute)
+        dispose = unsubscribe
         out:set(value)
     end
-    recompute()
+    local value, unsubscribe = state.track(fn, recompute)
+    dispose = unsubscribe
+    out = state.signal(value)
     return {
-        get = function(_)
-            return out:get()
-        end,
-        peek = function(_)
-            return out:peek()
-        end,
-        watch = function(_, cb: (any) -> ())
-            return out:watch(cb)
-        end,
-        subscribe = function(_, cb: (any) -> ())
-            return out:subscribe(cb)
-        end,
+        get = function(_) return out:get() end,
+        peek = function(_) return out:peek() end,
+        watch = function(_, cb: (T) -> ()) return out:watch(cb) end,
+        subscribe = function(_, cb: (T) -> ()) return out:subscribe(cb) end,
     }
 end
 
@@ -188,10 +152,7 @@ function state.effect(fn: () -> (() -> ())?): () -> ()
     local cleanup: (() -> ())? = nil
     local stopped = false
 
-    local function run()
-        if stopped then
-            return
-        end
+    local function teardown()
         if cleanup then
             cleanup()
             cleanup = nil
@@ -200,6 +161,13 @@ function state.effect(fn: () -> (() -> ())?): () -> ()
             dispose_track()
             dispose_track = nil
         end
+    end
+
+    local function run()
+        if stopped then
+            return
+        end
+        teardown()
         local res, next_dispose = state.track(fn, run)
         dispose_track = next_dispose
         if type(res) == "function" then
@@ -210,18 +178,11 @@ function state.effect(fn: () -> (() -> ())?): () -> ()
     run()
     return function()
         stopped = true
-        if cleanup then
-            cleanup()
-            cleanup = nil
-        end
-        if dispose_track then
-            dispose_track()
-            dispose_track = nil
-        end
+        teardown()
     end
 end
 
-function state.lazy(inner: any, on_access: () -> ()): any
+function state.lazy<T>(inner: Signal<T>, on_access: () -> ()): ReadonlySignal<T>
     return {
         get = function(_)
             on_access()
@@ -231,11 +192,11 @@ function state.lazy(inner: any, on_access: () -> ()): any
             on_access()
             return inner:peek()
         end,
-        watch = function(_, cb: (any) -> ())
+        watch = function(_, cb: (T) -> ())
             on_access()
             return inner:watch(cb)
         end,
-        subscribe = function(_, cb: (any) -> ())
+        subscribe = function(_, cb: (T) -> ())
             on_access()
             return inner:subscribe(cb)
         end,
