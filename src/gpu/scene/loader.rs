@@ -318,7 +318,7 @@ pub(super) fn pump_async_loads(mgr_rc: &Rc<RefCell<SceneManager>>, lua: &Lua) {
                 Err(err) => func.call::<()>((Value::Nil, err)),
             };
             if let Err(err) = call_res {
-                log::error!("scene add_async callback: {err}");
+                log::error!("scene model_async callback: {err}");
             }
         }
     }
