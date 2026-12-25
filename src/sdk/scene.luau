@@ -411,7 +411,7 @@ end
 
 function Node.shader(self: Node, sh: Shader?, mat_index: number?): Node
     local sid: number? = if type(sh) == "table" then sh._id else nil
-    assert(native.node_shader(self._scene._id, self._id, sid, mat_index))
+    native.node_shader(self._scene._id, self._id, sid, mat_index)
     return self
 end
 
@@ -688,7 +688,7 @@ function Scene.post(self: Scene, opts: PostOptions): Scene
         end
         out.shader = opts.shader._id
     end
-    assert(native.set_post(self._id, out))
+    native.set_post(self._id, out)
     return self
 end
 

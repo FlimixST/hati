@@ -43,9 +43,81 @@ pub const BUILTIN_MODULES: &[(&str, &str)] = &[
     ("hotkeys", include_str!("../sdk/modules/hotkeys.luau")),
 ];
 
+pub const TYPE_FILES: &[(&str, &str)] = &[
+    ("apps.luau", include_str!("../../types/apps.luau")),
+    ("audio.luau", include_str!("../../types/audio.luau")),
+    ("battery.luau", include_str!("../../types/battery.luau")),
+    ("bluetooth.luau", include_str!("../../types/bluetooth.luau")),
+    ("brightness.luau", include_str!("../../types/brightness.luau")),
+    ("dbus.luau", include_str!("../../types/dbus.luau")),
+    ("fs.luau", include_str!("../../types/fs.luau")),
+    ("hotkeys.luau", include_str!("../../types/hotkeys.luau")),
+    ("ipc.luau", include_str!("../../types/ipc.luau")),
+    ("json.luau", include_str!("../../types/json.luau")),
+    ("m3e.luau", include_str!("../../types/m3e.luau")),
+    ("mpris.luau", include_str!("../../types/mpris.luau")),
+    ("net.luau", include_str!("../../types/net.luau")),
+    ("network.luau", include_str!("../../types/network.luau")),
+    ("notifications.luau", include_str!("../../types/notifications.luau")),
+    ("power.luau", include_str!("../../types/power.luau")),
+    ("process.luau", include_str!("../../types/process.luau")),
+    ("scene.luau", include_str!("../../types/scene.luau")),
+    ("state.luau", include_str!("../../types/state.luau")),
+    ("sysinfo.luau", include_str!("../../types/sysinfo.luau")),
+    ("time.luau", include_str!("../../types/time.luau")),
+    ("tray.luau", include_str!("../../types/tray.luau")),
+    ("ui.luau", include_str!("../../types/ui.luau")),
+    ("wm/hyprland.luau", include_str!("../../types/wm/hyprland.luau")),
+    ("wm/init.luau", include_str!("../../types/wm/init.luau")),
+    ("wm/types.luau", include_str!("../../types/wm/types.luau")),
+];
+
 pub fn find_builtin(name: &str) -> Option<&'static str> {
     BUILTIN_MODULES
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, src)| *src)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::TYPE_FILES;
+
+    fn collect_luau_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+        for entry in fs::read_dir(dir).expect("read types dir") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            if path.is_dir() {
+                collect_luau_files(root, &path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("luau") {
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("strip prefix")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel);
+            }
+        }
+    }
+
+    #[test]
+    fn type_bundle_matches_types_dir_and_is_standalone() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("types");
+        let mut on_disk = BTreeSet::new();
+        collect_luau_files(&root, &root, &mut on_disk);
+
+        let bundled: BTreeSet<String> = TYPE_FILES.iter().map(|(p, _)| (*p).to_string()).collect();
+        assert_eq!(bundled, on_disk);
+
+        for (rel, content) in TYPE_FILES {
+            assert!(
+                !content.contains("../src/"),
+                "types/{rel} must not depend on ../src/"
+            );
+        }
+    }
 }

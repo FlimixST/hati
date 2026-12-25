@@ -62,15 +62,24 @@ What is still missing or rough:
 cargo build --release
 ```
 
-Run a shell script:
+Initialize a starter config, `.luaurc`, and bundled Luau type definitions:
 
 ```sh
-./target/release/hati path/to/init.luau
-./target/release/hati --no-reload path/to/init.luau
-./target/release/hati check path/to/init.luau
+./target/release/hati init          # writes to ~/.config/hati (or $XDG_CONFIG_HOME/hati)
+./target/release/hati init ./mybar  # or a custom directory
+./target/release/hati               # runs ~/.config/hati/main.luau
 ```
 
-With no script argument, `hati` loads `$XDG_CONFIG_HOME/hati/init.luau` or `~/.config/hati/init.luau`.
+Other CLI commands:
+
+```sh
+./target/release/hati path/to/main.luau
+./target/release/hati --no-reload path/to/main.luau
+./target/release/hati check path/to/main.luau
+./target/release/hati types [dir]   # exports type stubs only (default: ~/.local/share/hati/types)
+```
+
+`hati init` never overwrites an existing `main.luau`; running it in an existing config directory updates the exported types and sets the `@hati` alias in `.luaurc`.
 
 ## Quick start
 
@@ -151,7 +160,7 @@ Luau SDK batteries:
 - `@hati/hotkeys` - global hotkeys via `xx-hotkey-v1` and `hyprland-global-shortcuts-v1`
 - `@hati/wm` - shared WM interface and window previews (`skoll`, `hyprland`, and generic `wayland` backends, plus Hyprland-specific IPC under `@hati/wm/hyprland`)
 
-Point the `@hati` alias in `.luaurc` at `types/` in the repository. The M3E declarations import widget types from `src/sdk/`, so keep both directories together.
+Standalone Luau type definitions for all `@hati/*` modules are embedded in the binary. Run `hati init` (or `hati types` to export stubs only) to write them to `~/.local/share/hati/types` and point the `"hati"` alias in `.luaurc` there for `luau-lsp` autocomplete without cloning this repository.
 
 ## Testing
 

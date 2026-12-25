@@ -735,7 +735,7 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                     return vm::nil_err(lua, "DbusCallFailed");
                 }
                 bus.calls.insert(call_id, key);
-                Ok(MultiValue::new())
+                args::ok_bool(true)
             })?,
         )?;
     }

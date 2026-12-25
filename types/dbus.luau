@@ -18,8 +18,8 @@ export type DbusPropertySpec = {
 }
 
 export type DbusBus = {
-    call: (self: DbusBus, dest: string, path: string, iface: string, member: string, args: { unknown }?, cb: (ok: boolean, result: unknown) -> ()) -> (nil, string?),
-    call_typed: (self: DbusBus, dest: string, path: string, iface: string, member: string, signature: string, args: { unknown }?, cb: (ok: boolean, result: unknown) -> ()) -> (nil, string?),
+    call: (self: DbusBus, dest: string, path: string, iface: string, member: string, args: { unknown }?, cb: (ok: boolean, result: unknown) -> ()) -> (boolean?, string?),
+    call_typed: (self: DbusBus, dest: string, path: string, iface: string, member: string, signature: string, args: { unknown }?, cb: (ok: boolean, result: unknown) -> ()) -> (boolean?, string?),
     on: (self: DbusBus, sender: string?, path: string?, iface: string?, member: string?, cb: (args: { unknown }) -> ()) -> ((() -> ())?, string?),
     own: (self: DbusBus, name: string) -> (boolean?, string?),
     export: (self: DbusBus, path: string, iface: string, methods: { [string]: DbusMethodSpec }, properties: { [string]: DbusPropertySpec }?) -> (boolean?, string?),
