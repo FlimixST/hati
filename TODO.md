@@ -1,6 +1,7 @@
 # TODO
 
 ## Bugs & Performance
+- [ ] Fix hot-reload dropping `org.freedesktop.Notifications` on D-Bus (`notifications.start()` does not re-own the bus name after `.luau` reload, causing `notify-send` to hang).
 - [ ] Verify MMD model physics in `mani` (rigid bodies, joints, constraints, cloth/hair simulation stability).
 - [ ] Fix high GPU usage when application preview rendering is enabled.
 - [ ] Profile idle power/CPU/GPU usage on static bars (verify zero unnecessary epoll wakeups).
@@ -14,6 +15,8 @@
 - [ ] Add Nix packaging (`flake.nix` with package, devShell, overlay, and Home Manager module).
 
 ## UX & Tooling
+- [ ] Add built-in backdrop/image blur support in UI nodes (`ui.box` / `ui.image`).
+- [ ] Add `glyph` and `font` support to `m3e.button_group` items (for icon fonts like Material Symbols alongside `icon`).
 - [ ] Surface config and hot-reload errors via desktop notification or fallback banner when running outside a terminal.
 - [ ] Add CLI `--log-level` flag for runtime diagnostics.
 
