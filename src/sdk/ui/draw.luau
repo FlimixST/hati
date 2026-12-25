@@ -1,6 +1,7 @@
 --!strict
 
 local native, req = ...
+local paths = req("@hati/ui/paths")
 local color = req("@hati/ui/color")
 
 export type DrawCtx = {
@@ -66,26 +67,7 @@ local function build_wave_svg(
         return cached
     end
 
-    local cy = qh * 0.5
-    local pad = qt * 0.5
-    local span = math.max(1, qw - pad * 2)
-    local steps = math.clamp(math.floor(span / 3), 12, 96)
-    local parts = table.create(steps + 1)
-    for i = 0, steps do
-        local px = pad + (span * i) / steps
-        local py = cy + math.sin((px / qwl) * TWO_PI + qphase) * qa
-        parts[i + 1] = string.format("%s%.1f %.1f", if i == 0 then "M" else "L", px, py)
-    end
-    local svg = string.format(
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d">'
-            .. '<path d="%s" fill="none" stroke="#ffffff" stroke-width="%.1f" stroke-linecap="round" stroke-linejoin="round"/>'
-            .. "</svg>",
-        qw,
-        qh,
-        table.concat(parts, " "),
-        qt
-    )
-    return cache_svg(key, svg)
+    return cache_svg(key, paths.wave(qw, qh, qa, qwl, qphase, qt, false))
 end
 
 local function build_arc_svg(
@@ -114,32 +96,8 @@ local function build_arc_svg(
         return cached
     end
 
-    local cx = size * 0.5
-    local cy = size * 0.5
-    local base_r = math.max(1, size * 0.5 - qt * 0.5 - qamp - 0.5)
     local steps = math.clamp(math.floor(qsweep * 14), 8, 72)
-    local parts = table.create(steps + 1)
-    for i = 0, steps do
-        local frac = i / steps
-        local a = qstart + qsweep * frac
-        local r = base_r
-        if qamp > 0 and qcyc > 0 then
-            r += math.sin(a * qcyc + qphase) * qamp
-        end
-        local px = cx + math.cos(a) * r
-        local py = cy + math.sin(a) * r
-        parts[i + 1] = string.format("%s%.1f %.1f", if i == 0 then "M" else "L", px, py)
-    end
-    local svg = string.format(
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d">'
-            .. '<path d="%s" fill="none" stroke="#ffffff" stroke-width="%.1f" stroke-linecap="round" stroke-linejoin="round"/>'
-            .. "</svg>",
-        size,
-        size,
-        table.concat(parts, " "),
-        qt
-    )
-    return cache_svg(key, svg)
+    return cache_svg(key, paths.arc(size, qt, qstart, qsweep, qamp, qcyc, qphase, steps, false))
 end
 
 function draw.create(handle: number): DrawCtx

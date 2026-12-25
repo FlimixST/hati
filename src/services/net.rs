@@ -291,81 +291,39 @@ fn worker_loop(
     }
 }
 
+impl RequestJob {
+    fn configure<B>(&self, mut req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        if let Some(timeout) = self.timeout {
+            req = req.config().timeout_global(Some(timeout)).build();
+        }
+        for (key, value) in &self.headers {
+            req = req.header(key.as_str(), value.as_str());
+        }
+        req
+    }
+}
+
 fn execute_job(agent: &Agent, job: RequestJob) -> Completed {
+    let send = |req: ureq::RequestBuilder<ureq::typestate::WithBody>| {
+        let req = job.configure(req);
+        match &job.body {
+            Some(body) => req.send(body.as_slice()),
+            None => req.send_empty(),
+        }
+    };
     let response = match job.method {
-        HttpMethod::Get => {
-            let mut req = agent.get(&job.url);
-            if let Some(t) = job.timeout {
-                req = req.config().timeout_global(Some(t)).build();
-            }
-            for (k, v) in &job.headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            req.call()
-        }
-        HttpMethod::Head => {
-            let mut req = agent.head(&job.url);
-            if let Some(t) = job.timeout {
-                req = req.config().timeout_global(Some(t)).build();
-            }
-            for (k, v) in &job.headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            req.call()
-        }
+        HttpMethod::Get => job.configure(agent.get(&job.url)).call(),
+        HttpMethod::Head => job.configure(agent.head(&job.url)).call(),
         HttpMethod::Delete => {
-            let mut req = agent.delete(&job.url);
-            if let Some(t) = job.timeout {
-                req = req.config().timeout_global(Some(t)).build();
-            }
-            for (k, v) in &job.headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            if let Some(body) = job.body {
-                req.force_send_body().send(body)
-            } else {
-                req.call()
-            }
-        }
-        HttpMethod::Post => {
-            let mut req = agent.post(&job.url);
-            if let Some(t) = job.timeout {
-                req = req.config().timeout_global(Some(t)).build();
-            }
-            for (k, v) in &job.headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
+            let req = job.configure(agent.delete(&job.url));
             match job.body {
-                Some(body) => req.send(body),
-                None => req.send_empty(),
+                Some(body) => req.force_send_body().send(body),
+                None => req.call(),
             }
         }
-        HttpMethod::Put => {
-            let mut req = agent.put(&job.url);
-            if let Some(t) = job.timeout {
-                req = req.config().timeout_global(Some(t)).build();
-            }
-            for (k, v) in &job.headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            match job.body {
-                Some(body) => req.send(body),
-                None => req.send_empty(),
-            }
-        }
-        HttpMethod::Patch => {
-            let mut req = agent.patch(&job.url);
-            if let Some(t) = job.timeout {
-                req = req.config().timeout_global(Some(t)).build();
-            }
-            for (k, v) in &job.headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            match job.body {
-                Some(body) => req.send(body),
-                None => req.send_empty(),
-            }
-        }
+        HttpMethod::Post => send(agent.post(&job.url)),
+        HttpMethod::Put => send(agent.put(&job.url)),
+        HttpMethod::Patch => send(agent.patch(&job.url)),
     };
 
     let mut resp = match response {

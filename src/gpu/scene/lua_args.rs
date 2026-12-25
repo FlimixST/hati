@@ -1,14 +1,12 @@
 use glam::Vec3;
 use mani::core::asset::{AlphaMode, ShadingModel};
-use mlua::{MultiValue, Result as LuaResult, Table, Value};
+use mlua::{MultiValue, Table, Value};
 
 use super::nodes::NodeMaterial;
+use crate::runtime::args::{arg_num, tbl_num};
+pub(super) use crate::runtime::args::{arg_str, ok_bool, tbl_bool, tbl_str};
 
-pub(super) fn ok_bool(v: bool) -> LuaResult<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::Boolean(v)]))
-}
-
-pub(super) fn arg_u32(args: &[Value], idx: usize) -> Option<u32> {
+pub(super) fn arg_u32(args: &MultiValue, idx: usize) -> Option<u32> {
     match args.get(idx)? {
         Value::Integer(i) if *i >= 0 => u32::try_from(*i).ok(),
         Value::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Some(*n as u32),
@@ -16,29 +14,18 @@ pub(super) fn arg_u32(args: &[Value], idx: usize) -> Option<u32> {
     }
 }
 
-pub(super) fn arg_f32(args: &[Value], idx: usize) -> Option<f32> {
-    match args.get(idx)? {
-        Value::Number(n) if n.is_finite() => Some(*n as f32),
-        Value::Integer(i) => Some(*i as f32),
-        _ => None,
-    }
+pub(super) fn arg_f32(args: &MultiValue, idx: usize) -> Option<f32> {
+    arg_num(args, idx).map(|n| n as f32)
 }
 
-pub(super) fn arg_str(args: &[Value], idx: usize) -> Option<String> {
-    match args.get(idx)? {
-        Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
-        _ => None,
-    }
-}
-
-pub(super) fn arg_bool(args: &[Value], idx: usize) -> Option<bool> {
+pub(super) fn arg_bool(args: &MultiValue, idx: usize) -> Option<bool> {
     match args.get(idx)? {
         Value::Boolean(b) => Some(*b),
         _ => None,
     }
 }
 
-pub(super) fn arg_table(args: &[Value], idx: usize) -> Option<&Table> {
+pub(super) fn arg_table(args: &MultiValue, idx: usize) -> Option<&Table> {
     match args.get(idx)? {
         Value::Table(t) => Some(t),
         _ => None,
@@ -46,25 +33,7 @@ pub(super) fn arg_table(args: &[Value], idx: usize) -> Option<&Table> {
 }
 
 pub(super) fn tbl_f32(tbl: &Table, key: &str) -> Option<f32> {
-    match tbl.raw_get::<Value>(key).ok()? {
-        Value::Number(n) if n.is_finite() => Some(n as f32),
-        Value::Integer(i) => Some(i as f32),
-        _ => None,
-    }
-}
-
-pub(super) fn tbl_bool(tbl: &Table, key: &str) -> Option<bool> {
-    match tbl.raw_get::<Value>(key).ok()? {
-        Value::Boolean(b) => Some(b),
-        _ => None,
-    }
-}
-
-pub(super) fn tbl_str(tbl: &Table, key: &str) -> Option<String> {
-    match tbl.raw_get::<Value>(key).ok()? {
-        Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
-        _ => None,
-    }
+    tbl_num(tbl, key).map(|n| n as f32)
 }
 
 pub(super) fn tbl_vec3(tbl: &Table, key: &str) -> Option<[f32; 3]> {

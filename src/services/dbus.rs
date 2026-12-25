@@ -277,6 +277,17 @@ struct DbusInner {
 }
 
 impl DbusInner {
+    fn bus(&self, kind: BusKind) -> Option<&BusHandle> {
+        match kind {
+            BusKind::Session => self.session.as_ref(),
+            BusKind::System => self.system.as_ref(),
+        }
+    }
+
+    fn export(&self, kind: BusKind, id: u32) -> Option<&ExportEntry> {
+        self.bus(kind)?.exports.iter().find(|e| e.id == id)
+    }
+
     fn bus_mut(&mut self, kind: BusKind) -> Option<&mut BusHandle> {
         match kind {
             BusKind::Session => self.session.as_mut(),
@@ -304,6 +315,18 @@ pub struct DbusService {
     // Luau callbacks invoked during pump() can call bus methods without panicking.
     inner: Rc<RefCell<DbusInner>>,
 }
+
+struct MethodError(&'static str, &'static str);
+
+impl MethodError {
+    const UNKNOWN_PROPERTY: Self = Self("UnknownProperty", "unknown property");
+
+    fn failed(detail: &'static str) -> Self {
+        Self("Failed", detail)
+    }
+}
+
+type Reply = Result<BodyPayload, MethodError>;
 
 impl DbusService {
     pub fn new(waker: Waker) -> Self {
@@ -388,11 +411,8 @@ impl DbusService {
                 BusEvent::Signal { bus, match_id, msg } => {
                     let func: Option<Function> = {
                         let state = self.inner.borrow();
-                        let bus_opt = match bus {
-                            BusKind::Session => state.session.as_ref(),
-                            BusKind::System => state.system.as_ref(),
-                        };
-                        bus_opt
+                        state
+                            .bus(bus)
                             .and_then(|b| b.matches.get(&match_id))
                             .and_then(|key| lua.registry_value::<Function>(key).ok())
                     };
@@ -417,7 +437,15 @@ impl DbusService {
                     output_sig,
                     msg,
                 } => {
-                    self.handle_incoming_method(lua, bus, export_id, &method_name, &output_sig, msg);
+                    let reply = self.handle_incoming_method(
+                        lua,
+                        bus,
+                        export_id,
+                        &method_name,
+                        &output_sig,
+                        &msg,
+                    );
+                    self.reply(bus, msg, reply);
                 }
                 BusEvent::IncomingPropGet {
                     bus,
@@ -426,7 +454,9 @@ impl DbusService {
                     prop_sig,
                     msg,
                 } => {
-                    self.handle_incoming_prop_get(lua, bus, export_id, &prop_name, &prop_sig, msg);
+                    let reply =
+                        self.handle_incoming_prop_get(lua, bus, export_id, &prop_name, &prop_sig);
+                    self.reply(bus, msg, reply);
                 }
                 BusEvent::IncomingPropSet {
                     bus,
@@ -434,14 +464,17 @@ impl DbusService {
                     prop_name,
                     msg,
                 } => {
-                    self.handle_incoming_prop_set(lua, bus, export_id, &prop_name, msg);
+                    let reply =
+                        self.handle_incoming_prop_set(lua, bus, export_id, &prop_name, &msg);
+                    self.reply(bus, msg, reply);
                 }
                 BusEvent::IncomingPropGetAll {
                     bus,
                     export_id,
                     msg,
                 } => {
-                    self.handle_incoming_prop_get_all(lua, bus, export_id, msg);
+                    let reply = self.handle_incoming_prop_get_all(lua, bus, export_id);
+                    self.reply(bus, msg, reply);
                 }
             }
         }
@@ -457,13 +490,16 @@ impl DbusService {
         }
     }
 
-    fn send_cmd(&self, kind: BusKind, cmd: BusCmd) {
-        let state = self.inner.borrow();
-        let bus = match kind {
-            BusKind::Session => state.session.as_ref(),
-            BusKind::System => state.system.as_ref(),
+    fn reply(&self, bus: BusKind, call_msg: Message, reply: Reply) {
+        let cmd = match reply {
+            Ok(body) => BusCmd::SendMethodReturn { call_msg, body },
+            Err(MethodError(name, detail)) => BusCmd::SendMethodError {
+                call_msg,
+                error_name: format!("org.freedesktop.DBus.Error.{name}"),
+                detail: detail.into(),
+            },
         };
-        if let Some(bus) = bus {
+        if let Some(bus) = self.inner.borrow().bus(bus) {
             let _ = bus.cmd_tx.send(cmd);
         }
     }
@@ -473,118 +509,32 @@ impl DbusService {
         lua: &Lua,
         bus: BusKind,
         export_id: u32,
-        method_name: &str,
+        name: &str,
         output_sig: &str,
-        msg: Message,
-    ) {
-        let func: Option<Function> = {
-            let state = self.inner.borrow();
-            let bus_opt = match bus {
-                BusKind::Session => state.session.as_ref(),
-                BusKind::System => state.system.as_ref(),
-            };
-            bus_opt.and_then(|b| {
-                b.exports
-                    .iter()
-                    .find(|e| e.id == export_id)
-                    .and_then(|e| e.methods.iter().find(|m| m.name == method_name))
-                    .and_then(|m| lua.registry_value::<Function>(&m.callback).ok())
-            })
-        };
-
-        let Some(func) = func else {
-            self.send_cmd(
-                bus,
-                BusCmd::SendMethodError {
-                    call_msg: msg,
-                    error_name: "org.freedesktop.DBus.Error.UnknownMethod".to_string(),
-                    detail: "unknown method".to_string(),
-                },
-            );
-            return;
-        };
-
-        let args = match decode_message_body(lua, &msg) {
-            Ok(tbl) => tbl,
-            Err(_) => {
-                self.send_cmd(
-                    bus,
-                    BusCmd::SendMethodError {
-                        call_msg: msg,
-                        error_name: "org.freedesktop.DBus.Error.Failed".to_string(),
-                        detail: "cannot decode arguments".to_string(),
-                    },
-                );
-                return;
-            }
-        };
-
+        msg: &Message,
+    ) -> Reply {
+        // Release the RefCell borrow before calling back into Luau.
+        let func = self
+            .inner
+            .borrow()
+            .export(bus, export_id)
+            .and_then(|e| e.methods.iter().find(|m| m.name == name))
+            .and_then(|m| lua.registry_value::<Function>(&m.callback).ok())
+            .ok_or(MethodError("UnknownMethod", "unknown method"))?;
+        let args = decode_message_body(lua, msg)
+            .map_err(|_| MethodError::failed("cannot decode arguments"))?;
         let sender = msg.header().sender().map(|s| s.to_string());
-        let ret = match func.call::<LuaValue>((args, sender)) {
-            Ok(val) => val,
-            Err(err) => {
-                log::error!("dbus method {method_name}: {err}");
-                self.send_cmd(
-                    bus,
-                    BusCmd::SendMethodError {
-                        call_msg: msg,
-                        error_name: "org.freedesktop.DBus.Error.Failed".to_string(),
-                        detail: "callback failed".to_string(),
-                    },
-                );
-                return;
-            }
-        };
-
+        let ret = func.call::<LuaValue>((args, sender)).map_err(|err| {
+            log::error!("dbus method {name}: {err}");
+            MethodError::failed("callback failed")
+        })?;
         if output_sig.is_empty() {
-            self.send_cmd(
-                bus,
-                BusCmd::SendMethodReturn {
-                    call_msg: msg,
-                    body: BodyPayload::Empty,
-                },
-            );
-            return;
+            return Ok(BodyPayload::Empty);
         }
-
-        let ret_table = match ret {
-            LuaValue::Table(t) => Some(t),
-            LuaValue::Nil => None,
-            _ => {
-                self.send_cmd(
-                    bus,
-                    BusCmd::SendMethodError {
-                        call_msg: msg,
-                        error_name: "org.freedesktop.DBus.Error.Failed".to_string(),
-                        detail: "cannot encode reply".to_string(),
-                    },
-                );
-                return;
-            }
-        };
-
-        match encode_typed_args(output_sig, ret_table.as_ref()) {
-            Ok(body) => {
-                self.send_cmd(
-                    bus,
-                    BusCmd::SendMethodReturn {
-                        call_msg: msg,
-                        body,
-                    },
-                );
-            }
-            Err(err) => {
-                log::error!("dbus method {method_name} reply encode: {err}");
-                self.send_cmd(
-                    bus,
-                    BusCmd::SendMethodError {
-                        call_msg: msg,
-                        error_name: "org.freedesktop.DBus.Error.Failed".to_string(),
-                        detail: "cannot encode reply".to_string(),
-                    },
-                );
-            }
-        }
+        encode_typed_args(output_sig, ret.as_table()).map_err(|err| {
+            log::error!("dbus method {name} reply encode: {err}");
+            MethodError::failed("cannot encode reply")
+        })
     }
 
     fn handle_incoming_prop_get(
@@ -592,90 +542,23 @@ impl DbusService {
         lua: &Lua,
         bus: BusKind,
         export_id: u32,
-        prop_name: &str,
-        prop_sig: &str,
-        msg: Message,
-    ) {
-        let getter: Option<Function> = {
-            let state = self.inner.borrow();
-            let bus_opt = match bus {
-                BusKind::Session => state.session.as_ref(),
-                BusKind::System => state.system.as_ref(),
-            };
-            bus_opt.and_then(|b| {
-                b.exports
-                    .iter()
-                    .find(|e| e.id == export_id)
-                    .and_then(|e| e.properties.iter().find(|p| p.name == prop_name))
-                    .and_then(|p| lua.registry_value::<Function>(&p.get_callback).ok())
-            })
-        };
-
-        let Some(getter) = getter else {
-            self.send_cmd(
-                bus,
-                BusCmd::SendMethodError {
-                    call_msg: msg,
-                    error_name: "org.freedesktop.DBus.Error.UnknownProperty".to_string(),
-                    detail: "unknown property".to_string(),
-                },
-            );
-            return;
-        };
-
-        let val = match getter.call::<LuaValue>(()) {
-            Ok(v) => v,
-            Err(err) => {
-                log::error!("dbus property get {prop_name}: {err}");
-                self.send_cmd(
-                    bus,
-                    BusCmd::SendMethodError {
-                        call_msg: msg,
-                        error_name: "org.freedesktop.DBus.Error.Failed".to_string(),
-                        detail: "property getter failed".to_string(),
-                    },
-                );
-                return;
-            }
-        };
-
-        let mut cursor = 0usize;
-        match encode_type(prop_sig, &mut cursor, &val) {
-            Ok(zval) => {
-                let variant = ZValue::Value(Box::new(zval));
-                match BodyPayload::from_values(vec![variant]) {
-                    Ok(body) => {
-                        self.send_cmd(
-                            bus,
-                            BusCmd::SendMethodReturn {
-                                call_msg: msg,
-                                body,
-                            },
-                        );
-                    }
-                    Err(_) => {
-                        self.send_cmd(
-                            bus,
-                            BusCmd::SendMethodError {
-                                call_msg: msg,
-                                error_name: "org.freedesktop.DBus.Error.Failed".to_string(),
-                                detail: "cannot encode property".to_string(),
-                            },
-                        );
-                    }
-                }
-            }
-            Err(_) => {
-                self.send_cmd(
-                    bus,
-                    BusCmd::SendMethodError {
-                        call_msg: msg,
-                        error_name: "org.freedesktop.DBus.Error.Failed".to_string(),
-                        detail: "cannot encode property".to_string(),
-                    },
-                );
-            }
-        }
+        name: &str,
+        sig: &str,
+    ) -> Reply {
+        let getter = self
+            .inner
+            .borrow()
+            .export(bus, export_id)
+            .and_then(|e| e.properties.iter().find(|p| p.name == name))
+            .and_then(|p| lua.registry_value::<Function>(&p.get_callback).ok())
+            .ok_or(MethodError::UNKNOWN_PROPERTY)?;
+        let val = getter.call::<LuaValue>(()).map_err(|err| {
+            log::error!("dbus property get {name}: {err}");
+            MethodError::failed("property getter failed")
+        })?;
+        encode_single(sig, &val)
+            .and_then(|v| BodyPayload::from_values(vec![ZValue::Value(Box::new(v))]))
+            .map_err(|_| MethodError::failed("cannot encode property"))
     }
 
     fn handle_incoming_prop_set(
@@ -683,110 +566,41 @@ impl DbusService {
         lua: &Lua,
         bus: BusKind,
         export_id: u32,
-        prop_name: &str,
-        msg: Message,
-    ) {
-        let setter_state: Option<Option<Function>> = {
-            let state = self.inner.borrow();
-            let bus_opt = match bus {
-                BusKind::Session => state.session.as_ref(),
-                BusKind::System => state.system.as_ref(),
-            };
-            bus_opt.and_then(|b| {
-                b.exports
-                    .iter()
-                    .find(|e| e.id == export_id)
-                    .and_then(|e| e.properties.iter().find(|p| p.name == prop_name))
-                    .map(|p| {
-                        p.set_callback
-                            .as_ref()
-                            .and_then(|k| lua.registry_value::<Function>(k).ok())
-                    })
-            })
-        };
-
-        let Some(maybe_setter) = setter_state else {
-            self.send_cmd(
-                bus,
-                BusCmd::SendMethodError {
-                    call_msg: msg,
-                    error_name: "org.freedesktop.DBus.Error.UnknownProperty".to_string(),
-                    detail: "unknown property".to_string(),
-                },
-            );
-            return;
-        };
-
-        let Some(setter) = maybe_setter else {
-            self.send_cmd(
-                bus,
-                BusCmd::SendMethodError {
-                    call_msg: msg,
-                    error_name: "org.freedesktop.DBus.Error.PropertyReadOnly".to_string(),
-                    detail: "read-only property".to_string(),
-                },
-            );
-            return;
-        };
-
-        let args = match decode_message_body(lua, &msg) {
-            Ok(tbl) => tbl,
-            Err(_) => {
-                self.send_cmd(
-                    bus,
-                    BusCmd::SendMethodError {
-                        call_msg: msg,
-                        error_name: "org.freedesktop.DBus.Error.Failed".to_string(),
-                        detail: "cannot decode property".to_string(),
-                    },
-                );
-                return;
-            }
-        };
-
+        name: &str,
+        msg: &Message,
+    ) -> Reply {
+        let setter = self
+            .inner
+            .borrow()
+            .export(bus, export_id)
+            .and_then(|e| e.properties.iter().find(|p| p.name == name))
+            .ok_or(MethodError::UNKNOWN_PROPERTY)?
+            .set_callback
+            .as_ref()
+            .and_then(|k| lua.registry_value::<Function>(k).ok())
+            .ok_or(MethodError("PropertyReadOnly", "read-only property"))?;
+        let args = decode_message_body(lua, msg)
+            .map_err(|_| MethodError::failed("cannot decode property"))?;
         let val: LuaValue = args.raw_get(3).unwrap_or(LuaValue::Nil);
-        if let Err(err) = setter.call::<()>(val) {
-            log::error!("dbus property set {prop_name}: {err}");
-            self.send_cmd(
-                bus,
-                BusCmd::SendMethodError {
-                    call_msg: msg,
-                    error_name: "org.freedesktop.DBus.Error.Failed".to_string(),
-                    detail: "property setter failed".to_string(),
-                },
-            );
-            return;
-        }
-
-        self.send_cmd(
-            bus,
-            BusCmd::SendMethodReturn {
-                call_msg: msg,
-                body: BodyPayload::Empty,
-            },
-        );
+        setter.call::<()>(val).map_err(|err| {
+            log::error!("dbus property set {name}: {err}");
+            MethodError::failed("property setter failed")
+        })?;
+        Ok(BodyPayload::Empty)
     }
 
-    fn handle_incoming_prop_get_all(&self, lua: &Lua, bus: BusKind, export_id: u32, msg: Message) {
-        let props: Vec<(String, String, Function)> = {
-            let state = self.inner.borrow();
-            let bus_opt = match bus {
-                BusKind::Session => state.session.as_ref(),
-                BusKind::System => state.system.as_ref(),
-            };
-            bus_opt
-                .and_then(|b| b.exports.iter().find(|e| e.id == export_id))
-                .map(|e| {
-                    e.properties
-                        .iter()
-                        .filter_map(|p| {
-                            let f = lua.registry_value::<Function>(&p.get_callback).ok()?;
-                            Some((p.name.clone(), p.signature.clone(), f))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+    fn handle_incoming_prop_get_all(&self, lua: &Lua, bus: BusKind, export_id: u32) -> Reply {
+        let props: Vec<_> = self
+            .inner
+            .borrow()
+            .export(bus, export_id)
+            .into_iter()
+            .flat_map(|e| &e.properties)
+            .filter_map(|p| {
+                let getter = lua.registry_value::<Function>(&p.get_callback).ok()?;
+                Some((p.name.clone(), p.signature.clone(), getter))
+            })
+            .collect();
 
         let mut dict = Dict::new(&Signature::Str, &Signature::Variant);
         for (name, sig, getter) in props {
@@ -797,33 +611,12 @@ impl DbusService {
                     continue;
                 }
             };
-            let mut cursor = 0usize;
-            if let Ok(zval) = encode_type(&sig, &mut cursor, &val) {
+            if let Ok(zval) = encode_single(&sig, &val) {
                 let _ = dict.append(ZValue::Str(Str::from(name)), ZValue::Value(Box::new(zval)));
             }
         }
-
-        match BodyPayload::from_values(vec![ZValue::Dict(dict)]) {
-            Ok(body) => {
-                self.send_cmd(
-                    bus,
-                    BusCmd::SendMethodReturn {
-                        call_msg: msg,
-                        body,
-                    },
-                );
-            }
-            Err(_) => {
-                self.send_cmd(
-                    bus,
-                    BusCmd::SendMethodError {
-                        call_msg: msg,
-                        error_name: "org.freedesktop.DBus.Error.Failed".to_string(),
-                        detail: "cannot encode properties".to_string(),
-                    },
-                );
-            }
-        }
+        BodyPayload::from_values(vec![ZValue::Dict(dict)])
+            .map_err(|_| MethodError::failed("cannot encode properties"))
     }
 }
 
@@ -844,156 +637,72 @@ fn open_bus(lua: &Lua, inner: &Rc<RefCell<DbusInner>>, kind: BusKind) -> LuaResu
 fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> LuaResult<Table> {
     let tbl = lua.create_table()?;
 
-    {
-        let inner_c = Rc::clone(&inner);
+    for (name, typed) in [("call", false), ("call_typed", true)] {
+        let inner = Rc::clone(&inner);
         tbl.set(
-            "call",
-            lua.create_function(
-                move |lua,
-                      (
-                    _self,
-                    dest,
-                    path,
-                    iface,
-                    member,
-                    args,
-                    cb,
-                ): (
+            name,
+            lua.create_function(move |lua, args: MultiValue| {
+                type Address = Option<String>;
+                let (_, dest, path, iface, member, rest): (
                     LuaValue,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    LuaValue,
-                    Option<Function>,
-                )| {
-                    let Some(dest) = dest else {
-                        return vm::nil_err(lua, "expected a destination");
-                    };
-                    let Some(path) = path else {
-                        return vm::nil_err(lua, "expected an object path");
-                    };
-                    let Some(iface) = iface else {
-                        return vm::nil_err(lua, "expected an interface");
-                    };
-                    let Some(member) = member else {
-                        return vm::nil_err(lua, "expected a member");
-                    };
-                    let Some(cb) = cb else {
-                        return vm::nil_err(lua, "expected a callback");
-                    };
-                    let body = match encode_untyped_args(&args) {
-                        Ok(b) => b,
-                        Err(err) => return vm::nil_err(lua, err),
-                    };
-                    let key = lua.create_registry_value(cb)?;
-                    let mut state = inner_c.borrow_mut();
-                    let Some(bus) = state.bus_mut(kind) else {
-                        let _ = lua.remove_registry_value(key);
-                        return vm::nil_err(lua, "DbusClosed");
-                    };
-                    let call_id = bus.next_call_id;
-                    bus.next_call_id = bus.next_call_id.wrapping_add(1).max(1);
-                    bus.calls.insert(call_id, key);
-                    let sent = bus.call_tx.as_ref().is_some_and(|tx| {
-                        tx.send(CallJob {
-                            call_id,
-                            destination: dest,
-                            path,
-                            interface: iface,
-                            member,
-                            body,
-                        })
-                        .is_ok()
-                    });
-                    if !sent {
-                        if let Some(k) = bus.calls.remove(&call_id) {
-                            let _ = lua.remove_registry_value(k);
-                        }
-                        return vm::nil_err(lua, "DbusCallFailed");
-                    }
-                    Ok(MultiValue::new())
-                },
-            )?,
-        )?;
-    }
-
-    {
-        let inner_c = Rc::clone(&inner);
-        tbl.set(
-            "call_typed",
-            lua.create_function(
-                move |lua,
-                      (
-                    _self,
-                    dest,
-                    path,
-                    iface,
-                    member,
-                    sig,
-                    args,
-                    cb,
-                ): (
-                    LuaValue,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<Table>,
-                    Option<Function>,
-                )| {
-                    let Some(dest) = dest else {
-                        return vm::nil_err(lua, "expected a destination");
-                    };
-                    let Some(path) = path else {
-                        return vm::nil_err(lua, "expected an object path");
-                    };
-                    let Some(iface) = iface else {
-                        return vm::nil_err(lua, "expected an interface");
-                    };
-                    let Some(member) = member else {
-                        return vm::nil_err(lua, "expected a member");
-                    };
+                    Address,
+                    Address,
+                    Address,
+                    Address,
+                    MultiValue,
+                ) = lua.unpack_multi(args)?;
+                let Some(destination) = dest else {
+                    return vm::nil_err(lua, "expected a destination");
+                };
+                let Some(path) = path else {
+                    return vm::nil_err(lua, "expected an object path");
+                };
+                let Some(interface) = iface else {
+                    return vm::nil_err(lua, "expected an interface");
+                };
+                let Some(member) = member else {
+                    return vm::nil_err(lua, "expected a member");
+                };
+                let (body, cb) = if typed {
+                    let (sig, args, cb): (Option<String>, Option<Table>, Option<Function>) =
+                        lua.unpack_multi(rest)?;
                     let Some(sig) = sig else {
                         return vm::nil_err(lua, "expected a signature");
                     };
-                    let Some(cb) = cb else {
-                        return vm::nil_err(lua, "expected a callback");
-                    };
-                    let body = match encode_typed_args(&sig, args.as_ref()) {
-                        Ok(b) => b,
-                        Err(err) => return vm::nil_err(lua, err),
-                    };
-                    let key = lua.create_registry_value(cb)?;
-                    let mut state = inner_c.borrow_mut();
-                    let Some(bus) = state.bus_mut(kind) else {
-                        let _ = lua.remove_registry_value(key);
-                        return vm::nil_err(lua, "DbusClosed");
-                    };
-                    let call_id = bus.next_call_id;
-                    bus.next_call_id = bus.next_call_id.wrapping_add(1).max(1);
-                    bus.calls.insert(call_id, key);
-                    let sent = bus.call_tx.as_ref().is_some_and(|tx| {
-                        tx.send(CallJob {
-                            call_id,
-                            destination: dest,
-                            path,
-                            interface: iface,
-                            member,
-                            body,
-                        })
-                        .is_ok()
-                    });
-                    if !sent {
-                        if let Some(k) = bus.calls.remove(&call_id) {
-                            let _ = lua.remove_registry_value(k);
-                        }
-                        return vm::nil_err(lua, "DbusCallFailed");
-                    }
-                    Ok(MultiValue::new())
-                },
-            )?,
+                    (encode_typed_args(&sig, args.as_ref()), cb)
+                } else {
+                    let (args, cb): (LuaValue, Option<Function>) = lua.unpack_multi(rest)?;
+                    (encode_untyped_args(&args), cb)
+                };
+                let Some(cb) = cb else {
+                    return vm::nil_err(lua, "expected a callback");
+                };
+                let body = match body {
+                    Ok(body) => body,
+                    Err(err) => return vm::nil_err(lua, err),
+                };
+                let mut state = inner.borrow_mut();
+                let Some(bus) = state.bus_mut(kind) else {
+                    return vm::nil_err(lua, "DbusClosed");
+                };
+                let call_id = bus.next_call_id;
+                bus.next_call_id = bus.next_call_id.wrapping_add(1).max(1);
+                let job = CallJob {
+                    call_id,
+                    destination,
+                    path,
+                    interface,
+                    member,
+                    body,
+                };
+                let key = lua.create_registry_value(cb)?;
+                if !bus.call_tx.as_ref().is_some_and(|tx| tx.send(job).is_ok()) {
+                    lua.remove_registry_value(key)?;
+                    return vm::nil_err(lua, "DbusCallFailed");
+                }
+                bus.calls.insert(call_id, key);
+                Ok(MultiValue::new())
+            })?,
         )?;
     }
 
@@ -1061,8 +770,7 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
             },
         )?
     };
-    tbl.set("on", on_fn.clone())?;
-    tbl.set("subscribe", on_fn)?;
+    tbl.set("on", on_fn)?;
 
     let own_fn = {
         let inner_c = Rc::clone(&inner);
@@ -1094,8 +802,7 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
             }
         })?
     };
-    tbl.set("own", own_fn.clone())?;
-    tbl.set("own_name", own_fn)?;
+    tbl.set("own", own_fn)?;
 
     let export_fn = {
         let inner_c = Rc::clone(&inner);
@@ -1202,8 +909,7 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
             },
         )?
     };
-    tbl.set("export", export_fn.clone())?;
-    tbl.set("add_object", export_fn)?;
+    tbl.set("export", export_fn)?;
 
     {
         let inner_c = Rc::clone(&inner);
@@ -1330,8 +1036,7 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                     for (name, found) in getters {
                         if let Some((sig, getter)) = found {
                             if let Ok(val) = getter.call::<LuaValue>(()) {
-                                let mut cursor = 0usize;
-                                if let Ok(zval) = encode_type(&sig, &mut cursor, &val) {
+                                if let Ok(zval) = encode_single(&sig, &val) {
                                     let _ = changed.append(
                                         ZValue::Str(Str::from(name)),
                                         ZValue::Value(Box::new(zval)),
@@ -2047,15 +1752,14 @@ fn build_introspect_xml(path: &str, shared: &SharedBusState) -> String {
                 xml.push_str(&format!("  <interface name=\"{}\">\n", export.interface));
                 for m in &export.methods {
                     xml.push_str(&format!("    <method name=\"{}\">\n", m.name));
-                    for arg_sig in split_signature(&m.input) {
-                        xml.push_str(&format!(
-                            "      <arg type=\"{arg_sig}\" direction=\"in\"/>\n"
-                        ));
-                    }
-                    for arg_sig in split_signature(&m.output) {
-                        xml.push_str(&format!(
-                            "      <arg type=\"{arg_sig}\" direction=\"out\"/>\n"
-                        ));
+                    for (direction, signature) in [("in", &m.input), ("out", &m.output)] {
+                        if let Ok(Signature::Structure(fields)) = argument_signature(signature) {
+                            for arg in fields.iter() {
+                                xml.push_str(&format!(
+                                    "      <arg type=\"{arg}\" direction=\"{direction}\"/>\n"
+                                ));
+                            }
+                        }
                     }
                     xml.push_str("    </method>\n");
                 }
@@ -2223,161 +1927,100 @@ fn encode_untyped_value(val: &LuaValue) -> Result<ZValue<'static>, String> {
     }
 }
 
-fn encode_typed_args(signature: &str, args: Option<&Table>) -> Result<BodyPayload, String> {
+// Wrap the argument list so a single struct argument stays distinct from its fields.
+fn argument_signature(signature: &str) -> Result<Signature, String> {
     if signature.is_empty() {
-        return Ok(BodyPayload::Empty);
+        return Ok(Signature::Unit);
     }
-    let Some(tbl) = args else {
-        return Err("UnsupportedArgument".to_string());
+    Signature::from_str(&format!("({signature})")).map_err(|_| "BadSignature".into())
+}
+
+fn encode_typed_args(signature: &str, args: Option<&Table>) -> Result<BodyPayload, String> {
+    let Signature::Structure(fields) = argument_signature(signature)? else {
+        return Ok(BodyPayload::Empty);
     };
-    let mut cursor = 0usize;
-    let mut pos = 1usize;
+    let tbl = args.ok_or("UnsupportedArgument")?;
     let mut values = Vec::new();
-    while cursor < signature.len() {
-        let val: LuaValue = tbl
-            .raw_get(pos)
-            .map_err(|_| "UnsupportedArgument".to_string())?;
-        values.push(encode_type(signature, &mut cursor, &val)?);
-        pos += 1;
+    for (i, sig) in fields.iter().enumerate() {
+        let val = tbl.raw_get(i + 1).map_err(|_| "UnsupportedArgument")?;
+        values.push(encode_type(sig, &val)?);
     }
     BodyPayload::from_values(values)
 }
 
-fn encode_type(
-    signature: &str,
-    cursor: &mut usize,
-    val: &LuaValue,
-) -> Result<ZValue<'static>, String> {
-    let bytes = signature.as_bytes();
-    if *cursor >= bytes.len() {
-        return Err("ShortSignature".to_string());
+fn encode_single(signature: &str, val: &LuaValue) -> Result<ZValue<'static>, String> {
+    let Signature::Structure(fields) = argument_signature(signature)? else {
+        return Err("ShortSignature".into());
+    };
+    let mut iter = fields.iter();
+    let sig = iter.next().ok_or("ShortSignature")?;
+    if iter.next().is_some() {
+        return Err("BadSignature".into());
     }
-    match bytes[*cursor] {
-        b'a' => {
-            *cursor += 1;
-            let start = *cursor;
-            let end = type_end(signature, start);
-            let inner = &signature[start..end];
-            *cursor = end;
+    encode_type(sig, val)
+}
 
-            if inner == "y" {
-                let mut arr = Array::new(&Signature::U8);
-                match val {
-                    LuaValue::String(s) => {
-                        for b in s.as_bytes().iter() {
-                            arr.append(ZValue::U8(*b))
-                                .map_err(|_| "DbusWriteFailed".to_string())?;
-                        }
-                        return Ok(ZValue::Array(arr));
-                    }
-                    LuaValue::Table(tbl) => {
-                        let count = tbl.raw_len();
-                        for idx in 1..=count {
-                            let elem: LuaValue = tbl
-                                .raw_get(idx)
-                                .map_err(|_| "UnsupportedArgument".to_string())?;
-                            let n = lua_to_f64(&elem)?;
-                            let b = n.clamp(0.0, 255.0) as u8;
-                            arr.append(ZValue::U8(b))
-                                .map_err(|_| "DbusWriteFailed".to_string())?;
-                        }
-                        return Ok(ZValue::Array(arr));
-                    }
-                    _ => return Err("UnsupportedArgument".to_string()),
+fn encode_type(sig: &Signature, val: &LuaValue) -> Result<ZValue<'static>, String> {
+    match sig {
+        Signature::Array(inner) => {
+            let mut arr = Array::new(inner);
+            if matches!(&**inner, Signature::U8)
+                && let LuaValue::String(s) = val
+            {
+                for &byte in s.as_bytes().iter() {
+                    arr.append(ZValue::U8(byte))
+                        .map_err(|_| "DbusWriteFailed")?;
                 }
-            }
-
-            let LuaValue::Table(tbl) = val else {
-                return Err("UnsupportedArgument".to_string());
-            };
-
-            if inner.starts_with('{') && inner.ends_with('}') && inner.len() >= 4 {
-                let entry_sig = &inner[1..inner.len() - 1];
-                let key_sig_str = &entry_sig[0..1];
-                let val_sig_str = &entry_sig[1..];
-                let key_sig = Signature::from_str(key_sig_str)
-                    .map_err(|_| "BadSignature".to_string())?;
-                let val_sig = Signature::from_str(val_sig_str)
-                    .map_err(|_| "BadSignature".to_string())?;
-                let mut dict = Dict::new(&key_sig, &val_sig);
-                for pair in tbl.pairs::<LuaValue, LuaValue>() {
-                    let (k, v) = pair.map_err(|_| "UnsupportedArgument".to_string())?;
-                    let mut kc = 0usize;
-                    let mut vc = 0usize;
-                    let zk = encode_type(key_sig_str, &mut kc, &k)?;
-                    let zv = encode_type(val_sig_str, &mut vc, &v)?;
-                    dict.append(zk, zv)
-                        .map_err(|_| "DbusWriteFailed".to_string())?;
-                }
-                Ok(ZValue::Dict(dict))
             } else {
-                let elem_sig =
-                    Signature::from_str(inner).map_err(|_| "BadSignature".to_string())?;
-                let mut arr = Array::new(&elem_sig);
-                let count = tbl.raw_len();
-                for idx in 1..=count {
-                    let elem: LuaValue = tbl
-                        .raw_get(idx)
-                        .map_err(|_| "UnsupportedArgument".to_string())?;
-                    let mut sub = 0usize;
-                    let zv = encode_type(inner, &mut sub, &elem)?;
-                    arr.append(zv).map_err(|_| "DbusWriteFailed".to_string())?;
+                let tbl = val.as_table().ok_or("UnsupportedArgument")?;
+                for i in 1..=tbl.raw_len() {
+                    let item = tbl.raw_get(i).map_err(|_| "UnsupportedArgument")?;
+                    arr.append(encode_type(inner, &item)?)
+                        .map_err(|_| "DbusWriteFailed")?;
                 }
-                Ok(ZValue::Array(arr))
             }
+            Ok(ZValue::Array(arr))
         }
-        b'(' => {
-            let open_pos = *cursor;
-            let close_pos = find_matching_close(signature, open_pos, b'(', b')')
-                .ok_or_else(|| "BadSignature".to_string())?;
-            let inner = &signature[open_pos + 1..close_pos];
-            *cursor = close_pos + 1;
-            let LuaValue::Table(tbl) = val else {
-                return Err("UnsupportedArgument".to_string());
-            };
-            let mut sb = StructureBuilder::new();
-            let mut sub = 0usize;
-            let mut pos = 1usize;
-            while sub < inner.len() {
-                let elem: LuaValue = tbl
-                    .raw_get(pos)
-                    .map_err(|_| "UnsupportedArgument".to_string())?;
-                let zv = encode_type(inner, &mut sub, &elem)?;
-                sb.push_value(zv);
-                pos += 1;
+        Signature::Dict { key, value } => {
+            let tbl = val.as_table().ok_or("UnsupportedArgument")?;
+            let mut dict = Dict::new(key, value);
+            for pair in tbl.pairs::<LuaValue, LuaValue>() {
+                let (k, v) = pair.map_err(|_| "UnsupportedArgument")?;
+                dict.append(encode_type(key, &k)?, encode_type(value, &v)?)
+                    .map_err(|_| "DbusWriteFailed")?;
             }
-            let st = sb.build().map_err(|_| "DbusWriteFailed".to_string())?;
-            Ok(ZValue::Structure(st))
+            Ok(ZValue::Dict(dict))
         }
-        b'v' => {
-            *cursor += 1;
-            let LuaValue::Table(tbl) = val else {
-                return Err("UnsupportedArgument".to_string());
+        Signature::Structure(fields) => {
+            let tbl = val.as_table().ok_or("UnsupportedArgument")?;
+            let mut builder = StructureBuilder::new();
+            for (i, field) in fields.iter().enumerate() {
+                let item = tbl.raw_get(i + 1).map_err(|_| "UnsupportedArgument")?;
+                builder.push_value(encode_type(field, &item)?);
+            }
+            builder
+                .build()
+                .map(ZValue::Structure)
+                .map_err(|_| "DbusWriteFailed".into())
+        }
+        Signature::Variant => {
+            let tbl = val.as_table().ok_or("UnsupportedArgument")?;
+            let LuaValue::String(inner) =
+                tbl.get("signature").map_err(|_| "UnsupportedArgument")?
+            else {
+                return Err("UnsupportedArgument".into());
             };
-            let inner_sig = match tbl.get::<LuaValue>("signature") {
-                Ok(LuaValue::String(s)) => s
-                    .to_str()
-                    .map_err(|_| "UnsupportedArgument".to_string())?
-                    .to_string(),
-                _ => return Err("UnsupportedArgument".to_string()),
-            };
-            let inner_val: LuaValue = tbl
-                .get("value")
-                .map_err(|_| "UnsupportedArgument".to_string())?;
-            let mut sub = 0usize;
-            let zv = encode_type(&inner_sig, &mut sub, &inner_val)?;
-            Ok(ZValue::Value(Box::new(zv)))
+            let value = tbl.get("value").map_err(|_| "UnsupportedArgument")?;
+            let sig = inner.to_str().map_err(|_| "UnsupportedArgument")?;
+            Ok(ZValue::Value(Box::new(encode_single(&sig, &value)?)))
         }
-        kind => {
-            *cursor += 1;
-            encode_basic(kind, val)
-        }
+        _ => encode_basic(sig, val),
     }
 }
 
-fn encode_basic(kind: u8, val: &LuaValue) -> Result<ZValue<'static>, String> {
+fn encode_basic(kind: &Signature, val: &LuaValue) -> Result<ZValue<'static>, String> {
     match kind {
-        b's' => {
+        Signature::Str => {
             let LuaValue::String(s) = val else {
                 return Err("UnsupportedArgument".to_string());
             };
@@ -2387,7 +2030,7 @@ fn encode_basic(kind: u8, val: &LuaValue) -> Result<ZValue<'static>, String> {
                 .to_string();
             Ok(ZValue::Str(Str::from(text)))
         }
-        b'o' => {
+        Signature::ObjectPath => {
             let LuaValue::String(s) = val else {
                 return Err("UnsupportedArgument".to_string());
             };
@@ -2395,11 +2038,10 @@ fn encode_basic(kind: u8, val: &LuaValue) -> Result<ZValue<'static>, String> {
                 .to_str()
                 .map_err(|_| "UnsupportedArgument".to_string())?
                 .to_string();
-            let path =
-                ObjectPath::try_from(text).map_err(|_| "UnsupportedArgument".to_string())?;
+            let path = ObjectPath::try_from(text).map_err(|_| "UnsupportedArgument".to_string())?;
             Ok(ZValue::ObjectPath(path))
         }
-        b'g' => {
+        Signature::Signature => {
             let LuaValue::String(s) = val else {
                 return Err("UnsupportedArgument".to_string());
             };
@@ -2409,7 +2051,7 @@ fn encode_basic(kind: u8, val: &LuaValue) -> Result<ZValue<'static>, String> {
             let sig = Signature::from_str(&text).map_err(|_| "UnsupportedArgument".to_string())?;
             Ok(ZValue::Signature(sig))
         }
-        b'b' => {
+        Signature::Bool => {
             let truthy = match val {
                 LuaValue::Nil => false,
                 LuaValue::Boolean(b) => *b,
@@ -2417,20 +2059,29 @@ fn encode_basic(kind: u8, val: &LuaValue) -> Result<ZValue<'static>, String> {
             };
             Ok(ZValue::Bool(truthy))
         }
-        b'y' | b'n' | b'q' | b'i' | b'u' | b'x' | b't' | b'd' => {
+        Signature::U8
+        | Signature::I16
+        | Signature::U16
+        | Signature::I32
+        | Signature::U32
+        | Signature::I64
+        | Signature::U64
+        | Signature::F64 => {
             let num = lua_to_f64(val)?;
-            if kind != b'd' && !num.is_finite() {
+            if !matches!(kind, Signature::F64) && !num.is_finite() {
                 return Err("UnsupportedArgument".to_string());
             }
             Ok(match kind {
-                b'y' => ZValue::U8(num.clamp(0.0, 255.0) as u8),
-                b'n' => ZValue::I16(num.clamp(-32768.0, 32767.0) as i16),
-                b'q' => ZValue::U16(num.clamp(0.0, 65535.0) as u16),
-                b'i' => ZValue::I32(num.clamp(-2147483648.0, 2147483647.0) as i32),
-                b'u' => ZValue::U32(num.clamp(0.0, 4294967295.0) as u32),
-                b'x' => ZValue::I64(num.clamp(-9007199254740992.0, 9007199254740992.0) as i64),
-                b't' => ZValue::U64(num.clamp(0.0, 9007199254740992.0) as u64),
-                b'd' => ZValue::F64(num),
+                Signature::U8 => ZValue::U8(num.clamp(0.0, 255.0) as u8),
+                Signature::I16 => ZValue::I16(num.clamp(-32768.0, 32767.0) as i16),
+                Signature::U16 => ZValue::U16(num.clamp(0.0, 65535.0) as u16),
+                Signature::I32 => ZValue::I32(num.clamp(-2147483648.0, 2147483647.0) as i32),
+                Signature::U32 => ZValue::U32(num.clamp(0.0, 4294967295.0) as u32),
+                Signature::I64 => {
+                    ZValue::I64(num.clamp(-9007199254740992.0, 9007199254740992.0) as i64)
+                }
+                Signature::U64 => ZValue::U64(num.clamp(0.0, 9007199254740992.0) as u64),
+                Signature::F64 => ZValue::F64(num),
                 _ => unreachable!(),
             })
         }
@@ -2446,48 +2097,28 @@ fn lua_to_f64(val: &LuaValue) -> Result<f64, String> {
     }
 }
 
-fn find_matching_close(signature: &str, start: usize, open: u8, close: u8) -> Option<usize> {
-    let bytes = signature.as_bytes();
-    let mut depth = 0usize;
-    for (i, &b) in bytes.iter().enumerate().skip(start) {
-        if b == open {
-            depth += 1;
-        } else if b == close {
-            if depth == 0 {
-                return None;
-            }
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn type_end(signature: &str, start: usize) -> usize {
-    let bytes = signature.as_bytes();
-    if start >= bytes.len() {
-        return start;
+    #[test]
+    fn typed_arguments_preserve_nested_structs_and_variants() -> LuaResult<()> {
+        let lua = Lua::new();
+        let args = lua
+            .load(r#"return {{"x", 42}, {item={signature="ay", value="hi"}}, {1, 2}}"#)
+            .eval::<Table>()?;
+        let BodyPayload::Fields(fields) =
+            encode_typed_args("(su)a{sv}ai", Some(&args)).map_err(mlua::Error::external)?
+        else {
+            panic!("empty body")
+        };
+        assert_eq!(fields.signature().to_string(), "((su)a{sv}ai)");
+        let BodyPayload::Fields(single) =
+            encode_typed_args("(su)", Some(&args)).map_err(mlua::Error::external)?
+        else {
+            panic!("empty body")
+        };
+        assert_eq!(single.signature().to_string(), "((su))");
+        Ok(())
     }
-    match bytes[start] {
-        b'a' => type_end(signature, start + 1),
-        b'(' => find_matching_close(signature, start, b'(', b')').unwrap_or(bytes.len() - 1) + 1,
-        b'{' => find_matching_close(signature, start, b'{', b'}').unwrap_or(bytes.len() - 1) + 1,
-        _ => start + 1,
-    }
-}
-
-fn split_signature(signature: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < signature.len() {
-        let end = type_end(signature, pos);
-        if end <= pos {
-            break;
-        }
-        out.push(&signature[pos..end]);
-        pos = end;
-    }
-    out
 }

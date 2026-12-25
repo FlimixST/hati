@@ -28,12 +28,13 @@ local function parse_rgba(value: any): { number }?
     return { c[1], c[2], c[3], c[4] }
 end
 
-local function copy_table(src: { [string]: any }): { [string]: any }
-    local out: { [string]: any } = {}
-    for k, v in pairs(src) do
-        out[k] = v
+local function model_options(opts: { [string]: any }?): { [string]: any }?
+    if type(opts) ~= "table" or type(opts.parent) ~= "table" or opts.parent._id == nil then
+        return opts
     end
-    return out
+    local mapped = table.clone(opts)
+    mapped.parent = opts.parent._id
+    return mapped
 end
 
 local function map_material_opts(opts: { [string]: any }): { [string]: any }
@@ -43,7 +44,7 @@ local function map_material_opts(opts: { [string]: any }): { [string]: any }
     if not needs_copy then
         return opts
     end
-    local mapped = copy_table(opts)
+    local mapped = table.clone(opts)
     if type(opts.parent) == "table" and opts.parent._id ~= nil then
         mapped.parent = opts.parent._id
     end
@@ -60,7 +61,7 @@ local function map_particle_opts(opts: { [string]: any }): { [string]: any }
     if opts.color_start == nil and opts.color_end == nil then
         return opts
     end
-    local mapped = copy_table(opts)
+    local mapped = table.clone(opts)
     if opts.color_start ~= nil then
         mapped.color_start = parse_rgba(opts.color_start)
     end
@@ -77,6 +78,11 @@ local function register_node(scene: any, id: number): any
     local node = setmetatable({ _id = id, _scene = scene }, Node)
     scene._nodes[id] = node
     return node
+end
+
+local function node_result(scene: any, id: number?, err: string?): (any?, string?)
+    if not id then return nil, err end
+    return register_node(scene, id), nil
 end
 
 function Node:set(opts: { [string]: any })
@@ -232,7 +238,7 @@ local Light = {}
 Light.__index = Light
 
 local function map_light_opts(opts: { [string]: any }): { [string]: any }
-    local out = copy_table(opts)
+    local out = table.clone(opts)
     if opts.color ~= nil then
         out.color = parse_rgb(opts.color)
     end
@@ -398,7 +404,7 @@ function Scene:sun(opts: { [string]: any })
     if type(opts) ~= "table" then
         return self
     end
-    local out = copy_table(opts)
+    local out = table.clone(opts)
     if opts.color ~= nil then
         out.color = parse_rgb(opts.color)
     end
@@ -417,7 +423,7 @@ function Scene:sky(opts: any)
     if type(opts) ~= "table" then
         return self
     end
-    local out = copy_table(opts)
+    local out = table.clone(opts)
     if opts.zenith ~= nil then
         out.zenith = parse_rgb(opts.zenith)
     end
@@ -444,7 +450,7 @@ function Scene:fog(opts: any)
     if type(opts) ~= "table" then
         return self
     end
-    local out = copy_table(opts)
+    local out = table.clone(opts)
     if opts.color ~= nil then
         out.color = parse_rgb(opts.color)
     end
@@ -456,7 +462,7 @@ function Scene:post(opts: { [string]: any })
     if type(opts) ~= "table" then
         return self
     end
-    local out = copy_table(opts)
+    local out = table.clone(opts)
     if opts.tint ~= nil then
         out.tint = parse_rgb(opts.tint)
     end
@@ -478,16 +484,7 @@ function Scene:msaa(samples: number)
 end
 
 function Scene:add(path: string, opts: { [string]: any }?): (any?, string?)
-    local mapped = opts
-    if type(opts) == "table" and type(opts.parent) == "table" and opts.parent._id ~= nil then
-        mapped = copy_table(opts)
-        mapped.parent = opts.parent._id
-    end
-    local node_id, err = native.add_model(self._id, path, mapped)
-    if not node_id then
-        return nil, err
-    end
-    return register_node(self, node_id), nil
+    return node_result(self, native.add_model(self._id, path, model_options(opts)))
 end
 
 function Scene:add_async(path: string, opts_or_cb: any, cb: ((any?, string?) -> ())?): (boolean, string?)
@@ -496,11 +493,7 @@ function Scene:add_async(path: string, opts_or_cb: any, cb: ((any?, string?) -> 
     if type(opts_or_cb) == "function" then
         user_cb = opts_or_cb
     elseif type(opts_or_cb) == "table" then
-        opts = opts_or_cb
-        if type(opts_or_cb.parent) == "table" and opts_or_cb.parent._id ~= nil then
-            opts = copy_table(opts_or_cb)
-            opts.parent = opts_or_cb.parent._id
-        end
+        opts = model_options(opts_or_cb)
     end
     if type(user_cb) ~= "function" then
         return false, "expected callback function"
@@ -578,11 +571,7 @@ end
 
 local function add_primitive(self: any, kind: string, opts: { [string]: any }?): (any?, string?)
     local mapped: { [string]: any }? = if type(opts) == "table" then map_material_opts(opts) else nil
-    local node_id, err = native.add_primitive(self._id, kind, mapped)
-    if not node_id then
-        return nil, err
-    end
-    return register_node(self, node_id), nil
+    return node_result(self, native.add_primitive(self._id, kind, mapped))
 end
 
 function Scene:box(opts: { [string]: any }?): (any?, string?)
@@ -603,68 +592,37 @@ end
 
 function Scene:group(opts: { [string]: any }?): (any?, string?)
     local mapped: { [string]: any }? = if type(opts) == "table" then map_material_opts(opts) else nil
-    local node_id, err = native.add_group(self._id, mapped)
-    if not node_id then
-        return nil, err
-    end
-    return register_node(self, node_id), nil
+    return node_result(self, native.add_group(self._id, mapped))
 end
 
 function Scene:mesh(opts: { [string]: any }): (any?, string?)
     if type(opts) ~= "table" then
         return nil, "expected mesh options"
     end
-    local node_id, err = native.add_mesh(self._id, map_material_opts(opts))
-    if not node_id then
-        return nil, err
-    end
-    return register_node(self, node_id), nil
+    return node_result(self, native.add_mesh(self._id, map_material_opts(opts)))
+end
+
+local function scene_handle(scene: any, mt: any, id: number?, err: string?): (any?, string?)
+    if not id then return nil, err end
+    return setmetatable({ _id = id, _scene = scene }, mt), nil
 end
 
 function Scene:shader(source_or_path: string, opts: { [string]: any }?): (any?, string?)
-    local shader_id, err = native.register_shader(self._id, source_or_path, opts)
-    if not shader_id then
-        return nil, err
-    end
-    return setmetatable({
-        _id = shader_id,
-        _scene = self,
-    }, Shader), nil
+    return scene_handle(self, Shader, native.register_shader(self._id, source_or_path, opts))
 end
 
 function Scene:post_shader(source_or_path: string): (any?, string?)
-    local shader_id, err = native.register_post_shader(self._id, source_or_path)
-    if not shader_id then
-        return nil, err
-    end
-    return setmetatable({
-        _id = shader_id,
-        _scene = self,
-    }, PostShader), nil
+    return scene_handle(self, PostShader, native.register_post_shader(self._id, source_or_path))
 end
 
 function Scene:particles(opts: { [string]: any }?): (any?, string?)
     local mapped = if type(opts) == "table" then map_particle_opts(opts) else nil
-    local pid, err = native.add_particles(self._id, mapped)
-    if not pid then
-        return nil, err
-    end
-    return setmetatable({
-        _id = pid,
-        _scene = self,
-    }, Particles), nil
+    return scene_handle(self, Particles, native.add_particles(self._id, mapped))
 end
 
 function Scene:light(opts: { [string]: any }?): (any?, string?)
     local mapped = if type(opts) == "table" then map_light_opts(opts) else nil
-    local light_id, err = native.add_light(self._id, mapped)
-    if not light_id then
-        return nil, err
-    end
-    return setmetatable({
-        _id = light_id,
-        _scene = self,
-    }, Light), nil
+    return scene_handle(self, Light, native.add_light(self._id, mapped))
 end
 
 function Scene:step(dt: number?)

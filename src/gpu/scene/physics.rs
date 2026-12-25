@@ -248,7 +248,6 @@ pub(super) fn lua_set_physics(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -286,7 +285,6 @@ pub(super) fn lua_node_body(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -367,7 +365,6 @@ pub(super) fn lua_node_impulse(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(node_id), Some(x), Some(y), Some(z)) = (
         arg_u32(&args, 0),
         arg_u32(&args, 1),
@@ -390,7 +387,6 @@ pub(super) fn lua_node_velocity(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(node_id), Some(x), Some(y), Some(z)) = (
         arg_u32(&args, 0),
         arg_u32(&args, 1),
@@ -413,7 +409,6 @@ pub(super) fn lua_node_get_velocity(
     _lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(node_id)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
         return Ok(MultiValue::from_vec(vec![Value::Nil]));
     };
@@ -436,7 +431,6 @@ pub(super) fn lua_raycast(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(ox), Some(oy), Some(oz), Some(dx), Some(dy), Some(dz)) = (
         arg_u32(&args, 0),
         arg_f32(&args, 1),

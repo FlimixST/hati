@@ -6,6 +6,7 @@ license = "MIT"
 description = "Wayland desktop shell runtime scripted in Luau"
 
 [dependencies]
+bitflags = "2"
 ash = "0.38"
 crossbeam-channel = "0.5"
 drm = "0.14"

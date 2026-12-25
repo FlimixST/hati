@@ -1,8 +1,9 @@
 --!strict
 
--- Official Material 3 Expressive & Standard motion spring tokens (AndroidX v41.1.19)
--- and analytical damped harmonic oscillator solver (AndroidX SpringSimulation.kt).
+local _, req = ...
+local spring = req("@hati/ui/spring")
 
+-- Material 3 Expressive and Standard spring tokens (AndroidX v41.1.19).
 local motion = {}
 
 export type SpringSpec = {
@@ -44,42 +45,7 @@ function motion.step(
     spec: SpringSpec,
     dt: number
 ): (number, number)
-    local damping = spec.damping
-    local natural_freq = math.sqrt(spec.stiffness)
-    local displacement = value - target
-    local r = -damping * natural_freq
-    local next_disp: number
-    local next_vel: number
-
-    if damping > 1.0 then
-        local s = natural_freq * math.sqrt(damping * damping - 1.0)
-        local gamma_plus = r + s
-        local gamma_minus = r - s
-        local coeff_b = (gamma_minus * displacement - velocity) / (gamma_minus - gamma_plus)
-        local coeff_a = displacement - coeff_b
-        local exp_m = math.exp(gamma_minus * dt)
-        local exp_p = math.exp(gamma_plus * dt)
-        next_disp = coeff_a * exp_m + coeff_b * exp_p
-        next_vel = coeff_a * gamma_minus * exp_m + coeff_b * gamma_plus * exp_p
-    elseif damping == 1.0 then
-        local coeff_a = displacement
-        local coeff_b = velocity + natural_freq * displacement
-        local exp_t = math.exp(-natural_freq * dt)
-        next_disp = (coeff_a + coeff_b * dt) * exp_t
-        next_vel = next_disp * (-natural_freq) + coeff_b * exp_t
-    else
-        local damped_freq = natural_freq * math.sqrt(1.0 - damping * damping)
-        local cos_coeff = displacement
-        local sin_coeff = (1.0 / damped_freq) * ((-r * displacement) + velocity)
-        local df_dt = damped_freq * dt
-        local exp_r = math.exp(r * dt)
-        local cos_t = math.cos(df_dt)
-        local sin_t = math.sin(df_dt)
-        next_disp = exp_r * (cos_coeff * cos_t + sin_coeff * sin_t)
-        next_vel = next_disp * r + exp_r * (-damped_freq * cos_coeff * sin_t + damped_freq * sin_coeff * cos_t)
-    end
-
-    return next_disp + target, next_vel
+    return spring.step(value, velocity, target, spec.damping, spec.stiffness, dt)
 end
 
 return motion

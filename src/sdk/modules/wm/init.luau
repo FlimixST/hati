@@ -140,42 +140,15 @@ wm.layers = state.lazy(layers_sig, ensure_connected)
 wm.snapshot = state.lazy(snapshot_sig, ensure_connected)
 
 local preview_rev_sig = state.signal(0)
-local capture_hooked = false
+native.wl_capture_on_change(function(revision: number)
+    preview_rev_sig:set(revision)
+end)
 
-local function ensure_capture_hook()
-    if capture_hooked then return end
-    capture_hooked = true
-    if native.wl_capture_on_change then
-        native.wl_capture_on_change(function()
-            local rev = if native.wl_capture_revision then native.wl_capture_revision() else (preview_rev_sig:peek() + 1)
-            preview_rev_sig:set(rev)
-        end)
-    end
-end
-
-wm.preview_revision = state.lazy(preview_rev_sig, ensure_capture_hook)
-
-function wm.previews_available(): boolean
-    if not native.wl_capture_available then return false end
-    return native.wl_capture_available() == true
-end
-
-function wm.start_previews(max_dim_px: number?): number
-    ensure_capture_hook()
-    if not native.wl_capture_start then return 0 end
-    return native.wl_capture_start(max_dim_px or 384)
-end
-
-function wm.stop_previews()
-    if not native.wl_capture_stop then return end
-    native.wl_capture_stop()
-end
-
-function wm.refresh_previews(max_dim_px: number?): number
-    ensure_capture_hook()
-    if not native.wl_capture_refresh then return 0 end
-    return native.wl_capture_refresh(max_dim_px or 384)
-end
+wm.preview_revision = preview_rev_sig
+wm.previews_available = native.wl_capture_available
+wm.start_previews = native.wl_capture_start
+wm.stop_previews = native.wl_capture_stop
+wm.refresh_previews = native.wl_capture_refresh
 
 function wm.backend(): string
     if not initialized then
@@ -198,46 +171,34 @@ function wm.on_bell(cb: (BellEvent) -> ()): () -> ()
     end
 end
 
-function wm.focus_workspace(target: number | string)
+local function invoke(method: string, ...: any)
     ensure_connected()
-    if driver and driver.focus_workspace then
-        driver.focus_workspace(target)
-    end
+    local action = if driver then driver[method] else nil
+    if type(action) == "function" then action(...) end
+end
+
+function wm.focus_workspace(target: number | string)
+    invoke("focus_workspace", target)
 end
 
 function wm.focus_window(id: string | number)
-    ensure_connected()
-    if driver and driver.focus_window then
-        driver.focus_window(id)
-    end
+    invoke("focus_window", id)
 end
 
 function wm.close_window(id: string | number)
-    ensure_connected()
-    if driver and driver.close_window then
-        driver.close_window(id)
-    end
+    invoke("close_window", id)
 end
 
 function wm.move_window(id: string | number, workspace: number | string)
-    ensure_connected()
-    if driver and driver.move_window then
-        driver.move_window(id, workspace)
-    end
+    invoke("move_window", id, workspace)
 end
 
 function wm.set_layout(index: number)
-    ensure_connected()
-    if driver and driver.set_layout then
-        driver.set_layout(index)
-    end
+    invoke("set_layout", index)
 end
 
 function wm.next_layout()
-    ensure_connected()
-    if driver and driver.next_layout then
-        driver.next_layout()
-    end
+    invoke("next_layout")
 end
 
 function wm.configure_output(name: string, opts: {
@@ -247,31 +208,19 @@ function wm.configure_output(name: string, opts: {
     position: string?,
     transform: number?,
 })
-    ensure_connected()
-    if driver and driver.configure_output then
-        driver.configure_output(name, opts)
-    end
+    invoke("configure_output", name, opts)
 end
 
 function wm.reload()
-    ensure_connected()
-    if driver and driver.reload then
-        driver.reload()
-    end
+    invoke("reload")
 end
 
 function wm.dispatch(cmd: string, ...: any)
-    ensure_connected()
-    if driver and driver.dispatch then
-        driver.dispatch(cmd, ...)
-    end
+    invoke("dispatch", cmd, ...)
 end
 
 function wm.refresh()
-    ensure_connected()
-    if driver and driver.refresh then
-        driver.refresh()
-    end
+    invoke("refresh")
 end
 
 return wm

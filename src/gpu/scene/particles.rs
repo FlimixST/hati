@@ -212,7 +212,6 @@ pub(super) fn lua_add_particles(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -247,7 +246,6 @@ pub(super) fn lua_particles_burst(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(handle), Some(count)) = (
         arg_u32(&args, 0),
         arg_u32(&args, 1),
@@ -273,7 +271,6 @@ pub(super) fn lua_particles_set(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(handle), Some(opts)) = (
         arg_u32(&args, 0),
         arg_u32(&args, 1),
@@ -297,7 +294,6 @@ pub(super) fn lua_particles_clear(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(handle)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
         return vm::nil_err(lua, "invalid arguments");
     };
@@ -317,7 +313,6 @@ pub(super) fn lua_particles_count(
     _lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(handle)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
         return Ok(MultiValue::from_vec(vec![Value::Integer(0)]));
     };
@@ -335,7 +330,6 @@ pub(super) fn lua_particles_remove(
     _lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(handle)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
         return ok_bool(false);
     };

@@ -1385,6 +1385,7 @@ name = "hati"
 version = "0.2.0"
 dependencies = [
  "ash",
+ "bitflags 2.13.2",
  "crossbeam-channel",
  "drm",
  "drm-fourcc",

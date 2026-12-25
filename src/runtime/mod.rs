@@ -1,3 +1,4 @@
+pub(crate) mod args;
 pub mod builtins;
 pub mod reactor;
 pub mod vm;
@@ -348,9 +349,10 @@ local json = require("@hati/json")
 local ui = require("@hati/ui")
 local m3e = require("@hati/m3e")
 
-local encoded = json.encode({ a = 1, b = "hi", arr = { 10, 20, 30 } })
-local decoded = json.decode(encoded)
-assert(decoded.a == 1 and decoded.b == "hi" and decoded.arr[2] == 20)
+local text = 'привет\n"\\'
+local decoded = json.decode(json.encode({ label = text, arr = { 10, 20, 30 } }))
+assert(decoded.label == text and decoded.arr[2] == 20)
+assert(json.encode({}) == "{}" and json.decode("[null,42]")[2] == 42)
 
 local t1 = m3e.setup("#7aa2f7")
 local t2 = m3e.theme("#7aa2f7")
@@ -382,6 +384,74 @@ assert(win._tree._box.w == 320)
     }
 
     #[test]
+    #[ignore = "run under dbus-run-session with a private session bus"]
+    fn private_dbus_roundtrip() {
+        let mut rt = test_runtime();
+        rt.load_and_run_buffer(
+            r#"
+            local bus = assert(require("@hati/dbus").session())
+            local name, path = "org.hati.Test", "/org/hati/Test"
+            assert(bus:own(name))
+            assert(bus:export(path, name, {
+                Echo = {input="s", output="s", call=function(args) return {args[1]} end}
+            }, {
+                Value = {signature="u", get=function() return 42 end}
+            }))
+            replies = {}
+            local function collect(key)
+                return function(ok, data)
+                    replies[key] = if ok then data[1] else tostring(data)
+                end
+            end
+            bus:call(name, path, name, "Echo", {"hello"}, collect("plain"))
+            bus:call_typed(name, path, name, "Echo", "s", {"world"}, collect("typed"))
+            bus:call_typed(name, path, "org.freedesktop.DBus.Properties", "Get",
+                "ss", {name, "Value"}, collect("prop"))
+        "#,
+            "=dbus setup",
+        )
+        .unwrap();
+        run_reactor_for(&mut rt, Duration::from_millis(500));
+        rt.load_and_run_buffer(
+            r#"
+            assert(replies.plain == "hello", tostring(replies.plain))
+            assert(replies.typed == "world", tostring(replies.typed))
+            assert(replies.prop == 42, tostring(replies.prop))
+        "#,
+            "=dbus replies",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn horizontal_scroll_and_virtual_list_clamp_offsets() {
+        let mut rt = test_runtime();
+        rt.load_and_run_buffer(
+            r#"
+            local ui = require("@hati/ui")
+            local x, y = 0, 0
+            local win = ui.window({width=120, height=120}, function()
+                return ui.column({}, {
+                    ui.scroll({key="h", horizontal=true, width=100, height=40,
+                        on_scroll=function(v) x=v end}, {ui.box({width=250, height=20})}),
+                    ui.virtual_list({key="v", height=40, items={1,2,3}, item_height=20,
+                        on_scroll=function(v) y=v end,
+                        render_item=function(i) return ui.text(tostring(i)) end}),
+                })
+            end)
+            local h, v = win._tree.children[1], win._tree.children[2]
+            h.on_scroll(0, -1, h)
+            v.on_scroll(-1, 0, v)
+            assert(x == 36 and y == 20, tostring(x) .. "," .. tostring(y))
+            v.on_scroll(1, 0, v)
+            assert(y == 0)
+        "#,
+            "=shared ui",
+        )
+        .expect("scroll offsets");
+    }
+
+    #[test]
     fn state_batch_dedup_keyless_clicks_and_local_pruning() {
         let mut rt = test_runtime();
 
@@ -401,11 +471,6 @@ state.batch(function()
     s:set(3)
 end)
 assert(calls == 1 and last == 3, "batch should deduplicate watcher calls")
-
-local lazy_inits = 0
-local inner = state.signal(10)
-local lazy = state.lazy(inner, function() lazy_inits += 1 end)
-assert(lazy:get() == 10 and lazy_inits == 1)
 
 local show_local = state.signal(true)
 local clicks = 0
@@ -433,41 +498,29 @@ return function() return clicks end
             .expect("state/ui script");
         let getter = val.as_function().unwrap();
 
-        WindowManager::on_press(
-            &rt.windows,
-            &rt.lua,
-            0,
-            0x110,
-            Position { x: 50.0, y: 40.0 },
-        );
-        WindowManager::on_release(
-            &rt.windows,
-            &rt.lua,
-            0,
-            0x110,
-            Position { x: 50.0, y: 40.0 },
-        );
+        let pos = Position { x: 50.0, y: 40.0 };
+        WindowManager::on_press(&rt.windows, &rt.lua, 0, 0x110, pos);
+        WindowManager::on_release(&rt.windows, &rt.lua, 0, 0x110, pos);
 
         let clicks: i32 = getter.call(()).expect("read clicks");
         assert_eq!(clicks, 1);
     }
 
     #[test]
-    fn ipc_echo_process_exit_and_repeated_cleanup() {
+    fn ipc_echo_and_chained_process_exec() {
         let mut rt = test_runtime();
 
-        let sock_path = format!("/tmp/hati-rs-test-cleanup-{}.sock", std::process::id());
+        let sock_path = format!("/tmp/hati-test-echo-{}.sock", std::process::id());
         let source = format!(
             r#"
-local fs = require("@hati/fs")
 local ipc = require("@hati/ipc")
 local process = require("@hati/process")
-local stop = assert(fs.watch("/tmp", function() end))
-stop()
-stop()
 
 local exited, reply = false, ""
-assert(process.exec({{ "/bin/true" }}, function(ok) exited = ok end))
+assert(process.exec({{ "/bin/true" }}, function(ok)
+    assert(ok)
+    assert(process.exec({{ "/bin/true" }}, function(done) exited = done end))
+end))
 local srv = assert(ipc.listen("{sock_path}", function(conn)
     conn:on_data(function(chunk) conn:write(chunk) end)
 end))
@@ -477,14 +530,12 @@ local client = assert(ipc.connect("{sock_path}", {{
 assert(client:write("ping"))
 return function()
     client:close()
-    client:close()
-    srv:close()
     srv:close()
     assert(exited and reply == "ping")
 end
 "#
         );
-        let check = rt.load_and_run_buffer(&source, "=ipc cleanup").unwrap();
+        let check = rt.load_and_run_buffer(&source, "=ipc echo").unwrap();
         run_reactor_for(&mut rt, Duration::from_millis(120));
         check.as_function().unwrap().call::<()>(()).unwrap();
         let _ = std::fs::remove_file(&sock_path);

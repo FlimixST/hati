@@ -1569,80 +1569,48 @@ fn parse_props_object(obj: &Object, channel_gains: &mut Vec<f32>) -> ParsedProps
 }
 
 fn apply_set_mute(state: &PwState, node_id: u32, muted: bool) {
-    let Some(node) = state.nodes.get(&node_id) else {
-        return;
-    };
-    let props_obj = Object {
-        type_: sys::SPA_TYPE_OBJECT_Props,
-        id: sys::SPA_PARAM_Props,
-        properties: vec![Property {
-            key: sys::SPA_PROP_mute,
-            flags: PropertyFlags::empty(),
-            value: SpaValue::Bool(muted),
-        }],
-    };
-
-    if node.device_id != 0 && node.card_profile_device >= 0 {
-        if let Some(dev) = state.devices.get(&node.device_id) {
-            if let Some(route) = dev.routes.get(&node.card_profile_device) {
-                let route_val =
-                    build_route_pod_value(route.index, route.device, props_obj.clone());
-                if let Some(bytes) = serialize_pod(&route_val) {
-                    if let Some(pod) = Pod::from_bytes(&bytes) {
-                        dev.proxy.set_param(ParamType::Route, 0, pod);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    let props_val = SpaValue::Object(props_obj);
-    if let Some(bytes) = serialize_pod(&props_val) {
-        if let Some(pod) = Pod::from_bytes(&bytes) {
-            node.proxy.set_param(ParamType::Props, 0, pod);
-        }
-    }
+    apply_property(state, node_id, |_| Property {
+        key: sys::SPA_PROP_mute,
+        flags: PropertyFlags::empty(),
+        value: SpaValue::Bool(muted),
+    });
 }
 
 fn apply_set_volume(state: &PwState, node_id: u32, linear: f32) {
-    if !linear.is_finite() || linear < 0.0 {
-        return;
+    if linear.is_finite() && linear >= 0.0 {
+        apply_property(state, node_id, |gains| volume_property(gains, linear));
     }
+}
+
+fn apply_property(state: &PwState, node_id: u32, property: impl Fn(&[f32]) -> Property) {
     let Some(node) = state.nodes.get(&node_id) else {
         return;
     };
-
-    if node.device_id != 0 && node.card_profile_device >= 0 {
-        if let Some(dev) = state.devices.get(&node.device_id) {
-            if let Some(route) = dev.routes.get(&node.card_profile_device) {
-                let prop = volume_property(&route.channel_gains, linear);
-                let props_obj = Object {
-                    type_: sys::SPA_TYPE_OBJECT_Props,
-                    id: sys::SPA_PARAM_Props,
-                    properties: vec![prop],
-                };
-                let route_val = build_route_pod_value(route.index, route.device, props_obj);
-                if let Some(bytes) = serialize_pod(&route_val) {
-                    if let Some(pod) = Pod::from_bytes(&bytes) {
-                        dev.proxy.set_param(ParamType::Route, 0, pod);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    let prop = volume_property(&node.channel_gains, linear);
-    let props_val = SpaValue::Object(Object {
+    let props = |gains: &[f32]| Object {
         type_: sys::SPA_TYPE_OBJECT_Props,
         id: sys::SPA_PARAM_Props,
-        properties: vec![prop],
-    });
-    if let Some(bytes) = serialize_pod(&props_val) {
-        if let Some(pod) = Pod::from_bytes(&bytes) {
-            node.proxy.set_param(ParamType::Props, 0, pod);
-        }
+        properties: vec![property(gains)],
+    };
+
+    if node.device_id != 0
+        && node.card_profile_device >= 0
+        && let Some(dev) = state.devices.get(&node.device_id)
+        && let Some(route) = dev.routes.get(&node.card_profile_device)
+        && let Some(bytes) = serialize_pod(&build_route_pod_value(
+            route.index,
+            route.device,
+            props(&route.channel_gains),
+        ))
+        && let Some(pod) = Pod::from_bytes(&bytes)
+    {
+        dev.proxy.set_param(ParamType::Route, 0, pod);
+        return;
+    }
+
+    if let Some(bytes) = serialize_pod(&SpaValue::Object(props(&node.channel_gains)))
+        && let Some(pod) = Pod::from_bytes(&bytes)
+    {
+        node.proxy.set_param(ParamType::Props, 0, pod);
     }
 }
 

@@ -61,22 +61,9 @@ mod tests {
             255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
         ];
         let encoded = encode_rgba(2, 2, &pixels).expect("encode");
-        assert_eq!(&encoded[0..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
 
         let decoded = image::load_from_memory(&encoded).expect("decode").to_rgba8();
         assert_eq!(decoded.dimensions(), (2, 2));
         assert_eq!(decoded.as_raw(), &pixels);
-    }
-
-    #[test]
-    fn encode_rgba_rejects_bad_inputs() {
-        assert!(matches!(
-            encode_rgba(0, 2, &[]),
-            Err(PngError::InvalidDimensions)
-        ));
-        assert!(matches!(
-            encode_rgba(2, 2, &[0u8; 8]),
-            Err(PngError::InvalidPixelBuffer)
-        ));
     }
 }

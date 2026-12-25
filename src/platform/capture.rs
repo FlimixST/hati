@@ -671,7 +671,7 @@ pub struct ToplevelCapture {
     slots: Vec<CaptureSlot>,
     streaming: bool,
     next_frame_seq: u64,
-    pub ready_revision: u64,
+    ready_revision: u64,
     pub dirty: bool,
 }
 
@@ -778,10 +778,8 @@ impl ToplevelCapture {
             && self.capture_mgr.is_some()
     }
 
-    pub fn take_dirty(&mut self) -> bool {
-        let d = self.dirty;
-        self.dirty = false;
-        d
+    pub fn take_changed_revision(&mut self) -> Option<u64> {
+        std::mem::take(&mut self.dirty).then_some(self.ready_revision)
     }
 
     pub fn start_streaming(&mut self, qh: &QueueHandle<WaylandState>) -> u32 {

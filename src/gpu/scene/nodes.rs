@@ -96,7 +96,6 @@ pub(super) fn lua_node_set(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -125,32 +124,13 @@ pub(super) fn lua_node_set(
         .get(&node_id)
         .is_some_and(|n| scene.is_shared_model(n));
 
-    let Some(node) = scene.nodes.get_mut(&node_id) else {
+    let pos = tbl_vec3(opts, "pos").map(Vec3::from_array);
+    let rot = tbl_vec3(opts, "rot");
+    let scale = tbl_scale(opts, "scale");
+    let Some(node) = scene.update_transform(node_id, pos, rot, scale) else {
         return vm::nil_err(lua, "invalid node");
     };
     let world_node = node.world_node;
-
-    if let Some(wn) = scene.world.get_node(world_node) {
-        let mut tf = wn.transform;
-        let mut changed = false;
-        if let Some(p) = tbl_vec3(opts, "pos") {
-            tf.position = Vec3::from_array(p);
-            changed = true;
-        }
-        if let Some(r) = tbl_vec3(opts, "rot") {
-            node.euler_deg = r;
-            tf.set_euler(r[0].to_radians(), r[1].to_radians(), r[2].to_radians());
-            changed = true;
-        }
-        if let Some(s) = tbl_scale(opts, "scale") {
-            tf.scale = s;
-            changed = true;
-        }
-        if changed {
-            scene.world.set_transform(world_node, tf);
-            scene.physics.sync_node_transform(node_id, tf);
-        }
-    }
 
     let mut mat_update: Option<(ModelId, Vec<Material>, Option<bool>, u8)> = None;
     if shared_model {
@@ -199,101 +179,98 @@ pub(super) fn lua_node_set(
     ok_bool(true)
 }
 
-pub(super) fn lua_node_pos(
-    mgr_rc: &Rc<RefCell<SceneManager>>,
-    lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let (Some(scene_id), Some(node_id), Some(x), Some(y), Some(z)) = (
-        arg_u32(&args, 0),
-        arg_u32(&args, 1),
-        arg_f32(&args, 2),
-        arg_f32(&args, 3),
-        arg_f32(&args, 4),
-    ) else {
-        return vm::nil_err(lua, "invalid arguments");
-    };
-    let mut mgr = mgr_rc.borrow_mut();
-    let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
-        return vm::nil_err(lua, "invalid scene");
-    };
-    let Some(node) = scene.nodes.get(&node_id) else {
-        return vm::nil_err(lua, "invalid node");
-    };
-    let wn_id = node.world_node;
-    if let Some(wn) = scene.world.get_node(wn_id) {
-        let mut tf = wn.transform;
-        tf.position = Vec3::new(x, y, z);
-        scene.world.set_transform(wn_id, tf);
-        scene.physics.sync_node_transform(node_id, tf);
-        scene.bump();
+impl super::SceneInstance {
+    fn update_transform(
+        &mut self,
+        id: u32,
+        pos: Option<Vec3>,
+        rot: Option<[f32; 3]>,
+        scale: Option<Vec3>,
+    ) -> Option<&mut SceneNode> {
+        let node = self.nodes.get_mut(&id)?;
+        if pos.is_none() && rot.is_none() && scale.is_none() {
+            return Some(node);
+        }
+        let Some(world_node) = self.world.get_node(node.world_node) else {
+            return Some(node);
+        };
+        let mut tf = world_node.transform;
+        if let Some(pos) = pos {
+            tf.position = pos;
+        }
+        if let Some(r) = rot {
+            node.euler_deg = r;
+            tf.set_euler(r[0].to_radians(), r[1].to_radians(), r[2].to_radians());
+        }
+        if let Some(scale) = scale {
+            tf.scale = scale;
+        }
+        self.world.set_transform(node.world_node, tf);
+        self.physics.sync_node_transform(id, tf);
+        Some(node)
     }
-    ok_bool(true)
 }
 
-pub(super) fn lua_node_rot(
-    mgr_rc: &Rc<RefCell<SceneManager>>,
-    lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let (Some(scene_id), Some(node_id), Some(p), Some(y), Some(r)) = (
-        arg_u32(&args, 0),
-        arg_u32(&args, 1),
-        arg_f32(&args, 2),
-        arg_f32(&args, 3),
-        arg_f32(&args, 4),
-    ) else {
-        return vm::nil_err(lua, "invalid arguments");
-    };
-    let mut mgr = mgr_rc.borrow_mut();
-    let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
-        return vm::nil_err(lua, "invalid scene");
-    };
-    let Some(node) = scene.nodes.get_mut(&node_id) else {
-        return vm::nil_err(lua, "invalid node");
-    };
-    node.euler_deg = [p, y, r];
-    let wn_id = node.world_node;
-    if let Some(wn) = scene.world.get_node(wn_id) {
-        let mut tf = wn.transform;
-        tf.set_euler(p.to_radians(), y.to_radians(), r.to_radians());
-        scene.world.set_transform(wn_id, tf);
-        scene.physics.sync_node_transform(node_id, tf);
-        scene.bump();
-    }
-    ok_bool(true)
+#[derive(Clone, Copy)]
+pub(super) enum Component {
+    Position,
+    Rotation,
+    Scale,
 }
 
-pub(super) fn lua_node_scale(
-    mgr_rc: &Rc<RefCell<SceneManager>>,
-    lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let (Some(scene_id), Some(node_id), Some(sx)) =
-        (arg_u32(&args, 0), arg_u32(&args, 1), arg_f32(&args, 2))
-    else {
-        return vm::nil_err(lua, "invalid arguments");
-    };
-    let sy = arg_f32(&args, 3).unwrap_or(sx);
-    let sz = arg_f32(&args, 4).unwrap_or(sy);
-    let mut mgr = mgr_rc.borrow_mut();
-    let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
-        return vm::nil_err(lua, "invalid scene");
-    };
-    let Some(node) = scene.nodes.get(&node_id) else {
-        return vm::nil_err(lua, "invalid node");
-    };
-    let wn_id = node.world_node;
-    if let Some(wn) = scene.world.get_node(wn_id) {
-        let mut tf = wn.transform;
-        tf.scale = Vec3::new(sx, sy, sz);
-        scene.world.set_transform(wn_id, tf);
+impl Component {
+    pub(super) fn set(
+        self,
+        mgr: &RefCell<SceneManager>,
+        lua: &Lua,
+        args: MultiValue,
+    ) -> LuaResult<MultiValue> {
+        let (Some(scene_id), Some(id), Some(x)) =
+            (arg_u32(&args, 0), arg_u32(&args, 1), arg_f32(&args, 2))
+        else {
+            return vm::nil_err(lua, "invalid arguments");
+        };
+        let (y, z) = match (arg_f32(&args, 3), arg_f32(&args, 4)) {
+            (Some(y), Some(z)) => (y, z),
+            (y, z) if matches!(self, Self::Scale) => (y.unwrap_or(x), z.or(y).unwrap_or(x)),
+            _ => return vm::nil_err(lua, "invalid arguments"),
+        };
+        let mut mgr = mgr.borrow_mut();
+        let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
+            return vm::nil_err(lua, "invalid scene");
+        };
+        let updated = match self {
+            Self::Position => scene.update_transform(id, Some(Vec3::new(x, y, z)), None, None),
+            Self::Rotation => scene.update_transform(id, None, Some([x, y, z]), None),
+            Self::Scale => scene.update_transform(id, None, None, Some(Vec3::new(x, y, z))),
+        };
+        if updated.is_none() {
+            return vm::nil_err(lua, "invalid node");
+        }
         scene.bump();
+        ok_bool(true)
     }
-    ok_bool(true)
+
+    pub(super) fn get(self, mgr: &SceneManager, args: &MultiValue) -> Option<(f32, f32, f32)> {
+        let scene = mgr.scenes.get(&arg_u32(args, 0)?)?;
+        let node = scene.nodes.get(&arg_u32(args, 1)?)?;
+        let [x, y, z] = match self {
+            Self::Rotation => node.euler_deg,
+            Self::Position => scene
+                .world
+                .get_node(node.world_node)?
+                .transform
+                .position
+                .to_array(),
+            Self::Scale => scene
+                .world
+                .get_node(node.world_node)?
+                .transform
+                .scale
+                .to_array(),
+        };
+        Some((x, y, z))
+    }
 }
 
 pub(super) fn lua_node_visible(
@@ -301,7 +278,6 @@ pub(super) fn lua_node_visible(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(node_id), Some(vis)) =
         (arg_u32(&args, 0), arg_u32(&args, 1), arg_bool(&args, 2))
     else {
@@ -324,7 +300,6 @@ pub(super) fn lua_node_look_at(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(node_id), Some(tx), Some(ty), Some(tz)) = (
         arg_u32(&args, 0),
         arg_u32(&args, 1),
@@ -343,103 +318,17 @@ pub(super) fn lua_node_look_at(
     };
     let wn_id = node.world_node;
     if let Some(wn) = scene.world.get_node(wn_id) {
-        let mut tf = wn.transform;
-        let dir = Vec3::new(tx, ty, tz) - tf.position;
+        let dir = Vec3::new(tx, ty, tz) - wn.transform.position;
         if dir.length_squared() > 1e-8 {
             let d = dir.normalize();
             let yaw = d.x.atan2(d.z);
             let pitch = (-d.y).clamp(-1.0, 1.0).asin();
-            node.euler_deg = [pitch.to_degrees(), yaw.to_degrees(), 0.0];
-            tf.set_euler(pitch, yaw, 0.0);
-            scene.world.set_transform(wn_id, tf);
-            scene.physics.sync_node_transform(node_id, tf);
+            let rot = [pitch.to_degrees(), yaw.to_degrees(), 0.0];
+            scene.update_transform(node_id, None, Some(rot), None);
             scene.bump();
         }
     }
     ok_bool(true)
-}
-
-pub(super) fn lua_node_get_pos(
-    mgr_rc: &Rc<RefCell<SceneManager>>,
-    _lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let (Some(scene_id), Some(node_id)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
-        return Ok(MultiValue::new());
-    };
-    let mgr = mgr_rc.borrow();
-    let Some(p) = mgr
-        .scenes
-        .get(&scene_id)
-        .and_then(|s| {
-            s.nodes
-                .get(&node_id)
-                .and_then(|n| s.world.get_node(n.world_node))
-        })
-        .map(|wn| wn.transform.position)
-    else {
-        return Ok(MultiValue::new());
-    };
-    Ok(MultiValue::from_vec(vec![
-        Value::Number(f64::from(p.x)),
-        Value::Number(f64::from(p.y)),
-        Value::Number(f64::from(p.z)),
-    ]))
-}
-
-pub(super) fn lua_node_get_rot(
-    mgr_rc: &Rc<RefCell<SceneManager>>,
-    _lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let (Some(scene_id), Some(node_id)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
-        return Ok(MultiValue::new());
-    };
-    let mgr = mgr_rc.borrow();
-    let Some(r) = mgr
-        .scenes
-        .get(&scene_id)
-        .and_then(|s| s.nodes.get(&node_id))
-        .map(|n| n.euler_deg)
-    else {
-        return Ok(MultiValue::new());
-    };
-    Ok(MultiValue::from_vec(vec![
-        Value::Number(f64::from(r[0])),
-        Value::Number(f64::from(r[1])),
-        Value::Number(f64::from(r[2])),
-    ]))
-}
-
-pub(super) fn lua_node_get_scale(
-    mgr_rc: &Rc<RefCell<SceneManager>>,
-    _lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let (Some(scene_id), Some(node_id)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
-        return Ok(MultiValue::new());
-    };
-    let mgr = mgr_rc.borrow();
-    let Some(sc) = mgr
-        .scenes
-        .get(&scene_id)
-        .and_then(|s| {
-            s.nodes
-                .get(&node_id)
-                .and_then(|n| s.world.get_node(n.world_node))
-        })
-        .map(|wn| wn.transform.scale)
-    else {
-        return Ok(MultiValue::new());
-    };
-    Ok(MultiValue::from_vec(vec![
-        Value::Number(f64::from(sc.x)),
-        Value::Number(f64::from(sc.y)),
-        Value::Number(f64::from(sc.z)),
-    ]))
 }
 
 pub(super) fn lua_node_bounds(
@@ -447,7 +336,6 @@ pub(super) fn lua_node_bounds(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(node_id)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
         return Ok(MultiValue::from_vec(vec![Value::Nil]));
     };
@@ -479,7 +367,6 @@ pub(super) fn lua_node_materials(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(node_id)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
         return vm::nil_err(lua, "invalid arguments");
     };
@@ -500,7 +387,6 @@ pub(super) fn lua_node_material(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(node_id)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
         return vm::nil_err(lua, "invalid arguments");
     };
@@ -597,7 +483,6 @@ pub(super) fn lua_node_remove(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -660,7 +545,6 @@ pub(super) fn lua_node_tint(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -721,7 +605,6 @@ pub(super) fn lua_node_clone(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -757,7 +640,6 @@ pub(super) fn lua_add_instances(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };

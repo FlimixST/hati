@@ -1,4 +1,4 @@
-use mlua::{Lua, MultiValue, Result as LuaResult, Table, Value};
+use mlua::{Lua, LuaSerdeExt, MultiValue, Result as LuaResult, SerializeOptions, Table, Value};
 use serde_json::Value as JsonValue;
 
 use crate::runtime::vm;
@@ -20,45 +20,25 @@ fn lua_decode(lua: &Lua, value: Value) -> LuaResult<MultiValue> {
         Ok(v) => v,
         Err(err) => return vm::nil_err(lua, err.to_string()),
     };
-    match json_to_lua(lua, &parsed, 0) {
+    if !within_depth(&parsed, 0) {
+        return vm::nil_err(lua, "JsonTooDeep");
+    }
+    let opts = SerializeOptions::new()
+        .set_array_metatable(false)
+        .serialize_unit_to_null(false);
+    match lua.to_value_with(&parsed, opts) {
         Ok(v) => Ok(MultiValue::from_vec(vec![v])),
-        Err(msg) => vm::nil_err(lua, msg),
+        Err(err) => vm::nil_err(lua, err.to_string()),
     }
 }
 
-fn json_to_lua(lua: &Lua, value: &JsonValue, depth: u32) -> Result<Value, String> {
-    if depth >= MAX_DEPTH {
-        return Err("JsonTooDeep".to_string());
-    }
-    match value {
-        JsonValue::Null => Ok(Value::Nil),
-        JsonValue::Bool(b) => Ok(Value::Boolean(*b)),
-        JsonValue::Number(n) => Ok(Value::Number(n.as_f64().unwrap_or(0.0))),
-        JsonValue::String(s) => lua
-            .create_string(s.as_bytes())
-            .map(Value::String)
-            .map_err(|e| e.to_string()),
-        JsonValue::Array(arr) => {
-            let tbl = lua
-                .create_table_with_capacity(arr.len(), 0)
-                .map_err(|e| e.to_string())?;
-            for (i, item) in arr.iter().enumerate() {
-                let v = json_to_lua(lua, item, depth + 1)?;
-                tbl.raw_set(i + 1, v).map_err(|e| e.to_string())?;
-            }
-            Ok(Value::Table(tbl))
+fn within_depth(value: &JsonValue, depth: u32) -> bool {
+    depth < MAX_DEPTH
+        && match value {
+            JsonValue::Array(items) => items.iter().all(|v| within_depth(v, depth + 1)),
+            JsonValue::Object(map) => map.values().all(|v| within_depth(v, depth + 1)),
+            _ => true,
         }
-        JsonValue::Object(map) => {
-            let tbl = lua
-                .create_table_with_capacity(0, map.len())
-                .map_err(|e| e.to_string())?;
-            for (k, v) in map {
-                let lv = json_to_lua(lua, v, depth + 1)?;
-                tbl.raw_set(k.as_str(), lv).map_err(|e| e.to_string())?;
-            }
-            Ok(Value::Table(tbl))
-        }
-    }
 }
 
 fn lua_encode(lua: &Lua, value: Value) -> LuaResult<MultiValue> {
@@ -75,27 +55,7 @@ fn write_lua_value(out: &mut Vec<u8>, value: &Value, depth: u32) -> Result<(), &
         return Err("JsonTooDeep");
     }
     match value {
-        Value::Nil => out.extend_from_slice(b"null"),
-        Value::Boolean(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-        Value::Integer(n) => {
-            use std::io::Write;
-            let _ = write!(out, "{n}");
-        }
-        Value::Number(val) => {
-            use std::io::Write;
-            if !val.is_finite() {
-                out.extend_from_slice(b"null");
-                return Ok(());
-            }
-            if val.fract() == 0.0 && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(val)
-            {
-                let n = *val as i64;
-                let _ = write!(out, "{n}");
-            } else {
-                let _ = write!(out, "{val}");
-            }
-        }
-        Value::String(s) => write_json_string(out, &s.as_bytes()),
+        Value::String(s) => write_json_string(out, s)?,
         Value::Table(tbl) => {
             if let Some(len) = lua_array_len(tbl) {
                 out.push(b'[');
@@ -117,13 +77,16 @@ fn write_lua_value(out: &mut Vec<u8>, value: &Value, depth: u32) -> Result<(), &
                             out.push(b',');
                         }
                         first = false;
-                        write_json_string(out, &ks.as_bytes());
+                        write_json_string(out, &ks)?;
                         out.push(b':');
                         write_lua_value(out, &v, depth + 1)?;
                     }
                 }
                 out.push(b'}');
             }
+        }
+        Value::Boolean(_) | Value::Integer(_) | Value::Number(_) => {
+            serde_json::to_writer(out, value).map_err(|_| "JsonEncodeFailed")?;
         }
         _ => out.extend_from_slice(b"null"),
     }
@@ -156,23 +119,7 @@ fn lua_array_len(tbl: &Table) -> Option<usize> {
     }
 }
 
-fn write_json_string(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.push(b'"');
-    for &ch in bytes {
-        match ch {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            0x08 => out.extend_from_slice(b"\\b"),
-            0x0c => out.extend_from_slice(b"\\f"),
-            0x00..=0x1f => {
-                use std::io::Write;
-                let _ = write!(out, "\\u{ch:04x}");
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push(b'"');
+fn write_json_string(out: &mut Vec<u8>, value: &mlua::String) -> Result<(), &'static str> {
+    let text = value.to_str().map_err(|_| "InvalidUtf8")?;
+    serde_json::to_writer(out, &*text).map_err(|_| "JsonEncodeFailed")
 }

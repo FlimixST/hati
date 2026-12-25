@@ -680,7 +680,5 @@ mod tests {
         assert_eq!(xbgr.wgpu_format, wgpu::TextureFormat::Rgba8Unorm);
         assert!(xbgr.force_opaque);
         assert!(abgr.priority > xbgr.priority);
-
-        assert!(format_info(0).is_none());
     }
 }

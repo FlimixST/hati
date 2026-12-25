@@ -500,7 +500,9 @@ impl ProcessService {
                 deliver_pipe_chunks(lua, cb.as_deref(), &chunks);
             }
             WatchKind::Pidfd => {
-                if let Some(dispatch) = self.inner.borrow_mut().cleanup_and_reap(id) {
+                // Release the borrow before callbacks can spawn the next process.
+                let dispatch = self.inner.borrow_mut().cleanup_and_reap(id);
+                if let Some(dispatch) = dispatch {
                     deliver_pipe_chunks(lua, dispatch.out_cb.as_deref(), &dispatch.out_chunks);
                     deliver_pipe_chunks(lua, dispatch.err_cb.as_deref(), &dispatch.err_chunks);
                     deliver_exit(lua, dispatch);

@@ -302,7 +302,6 @@ pub(super) fn lua_node_morphs(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(node_id)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
         return vm::nil_err(lua, "invalid arguments");
     };
@@ -330,7 +329,6 @@ pub(super) fn lua_node_play(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -433,7 +431,6 @@ pub(super) fn lua_node_stop(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -466,7 +463,6 @@ pub(super) fn lua_node_clips(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -491,7 +487,6 @@ pub(super) fn lua_node_morph(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };

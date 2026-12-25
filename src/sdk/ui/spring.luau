@@ -17,6 +17,7 @@ export type SpringEntry = {
 
 local spring = {}
 
+-- Analytical damped harmonic oscillator, based on AndroidX SpringSimulation.kt.
 function spring.step(
     value: number,
     velocity: number,

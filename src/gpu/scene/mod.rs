@@ -36,9 +36,8 @@ use camera::{
 use geometry::{lua_add_group, lua_add_mesh, lua_add_primitive};
 use loader::{AsyncLoader, lua_add_model, lua_add_model_async, pump_async_loads};
 use nodes::{
-    SceneNode, lua_add_instances, lua_node_bounds, lua_node_clone, lua_node_get_pos,
-    lua_node_get_rot, lua_node_get_scale, lua_node_look_at, lua_node_material, lua_node_materials,
-    lua_node_pos, lua_node_remove, lua_node_rot, lua_node_scale, lua_node_set, lua_node_tint,
+    SceneNode, lua_add_instances, lua_node_bounds, lua_node_clone, lua_node_look_at,
+    lua_node_material, lua_node_materials, lua_node_remove, lua_node_set, lua_node_tint,
     lua_node_visible,
 };
 use particles::{
@@ -760,14 +759,29 @@ impl SceneManager {
         bind!("node_get_velocity", lua_node_get_velocity);
         bind!("raycast", lua_raycast);
         bind!("node_set", lua_node_set);
-        bind!("node_pos", lua_node_pos);
-        bind!("node_rot", lua_node_rot);
-        bind!("node_scale", lua_node_scale);
+        for (name, component) in [
+            ("pos", nodes::Component::Position),
+            ("rot", nodes::Component::Rotation),
+            ("scale", nodes::Component::Scale),
+        ] {
+            let mgr = Rc::clone(&this);
+            tbl.set(
+                format!("node_{name}"),
+                lua.create_function(move |lua, args| component.set(&mgr, lua, args))?,
+            )?;
+            let mgr = Rc::clone(&this);
+            tbl.set(
+                format!("node_get_{name}"),
+                lua.create_function(move |lua, args: MultiValue| {
+                    match component.get(&mgr.borrow(), &args) {
+                        Some(xyz) => lua.pack_multi(xyz),
+                        None => Ok(MultiValue::new()),
+                    }
+                })?,
+            )?;
+        }
         bind!("node_visible", lua_node_visible);
         bind!("node_look_at", lua_node_look_at);
-        bind!("node_get_pos", lua_node_get_pos);
-        bind!("node_get_rot", lua_node_get_rot);
-        bind!("node_get_scale", lua_node_get_scale);
         bind!("node_bounds", lua_node_bounds);
         bind!("node_morphs", lua_node_morphs);
         bind!("node_materials", lua_node_materials);

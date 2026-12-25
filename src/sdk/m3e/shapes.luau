@@ -3,6 +3,8 @@
 -- Pure Luau port of androidx.graphics.shapes (RoundedPolygon + Cubic + Morph)
 -- and all 35 official Material 3 Expressive shapes from MaterialShapes.kt.
 
+local _, req = ...
+local paths = req("@hati/ui/paths")
 local shapes = {}
 
 export type Point = { x: number, y: number }
@@ -50,24 +52,6 @@ local function cubic_eval(c: Cubic, t: number): (number, number)
     local x = uuu * c[1] + 3 * uu * t * c[3] + 3 * u * tt * c[5] + ttt * c[7]
     local y = uuu * c[2] + 3 * uu * t * c[4] + 3 * u * tt * c[6] + ttt * c[8]
     return x, y
-end
-
-local function cubic_split(c: Cubic, t: number): (Cubic, Cubic)
-    local u = 1.0 - t
-    local x01 = u * c[1] + t * c[3]
-    local y01 = u * c[2] + t * c[4]
-    local x12 = u * c[3] + t * c[5]
-    local y12 = u * c[4] + t * c[6]
-    local x23 = u * c[5] + t * c[7]
-    local y23 = u * c[6] + t * c[8]
-    local x012 = u * x01 + t * x12
-    local y012 = u * y01 + t * y12
-    local x123 = u * x12 + t * x23
-    local y123 = u * y12 + t * y23
-    local mx = u * x012 + t * x123
-    local my = u * y012 + t * y123
-    return { c[1], c[2], x01, y01, x012, y012, mx, my },
-        { mx, my, x123, y123, x23, y23, c[7], c[8] }
 end
 
 local function cubic_length(c: Cubic): number
@@ -149,10 +133,8 @@ local function compute_flanking_curve(
     local ce_x = center_x + dir_x * actual_r
     local ce_y = center_y + dir_y * actual_r
     local tan_x, tan_y = -(ce_y - center_y), (ce_x - center_x)
-    local ae_x, ae_y = line_intersection(side_start_x, side_start_y, sdx, sdy, ce_x, ce_y, tan_x, tan_y)
-    if ae_x == nil or ae_y == nil then
-        ae_x, ae_y = ci0_x, ci0_y
-    end
+    local ix, iy = line_intersection(side_start_x, side_start_y, sdx, sdy, ce_x, ce_y, tan_x, tan_y)
+    local ae_x, ae_y = ix or ci0_x, iy or ci0_y
     local as_x = (cs_x + ae_x * 2.0) / 3.0
     local as_y = (cs_y + ae_y * 2.0) / 3.0
     return { cs_x, cs_y, as_x, as_y, ae_x, ae_y, ce_x, ce_y }
@@ -168,7 +150,7 @@ local function build_polygon(verts: { Vertex }): Polygon
         d1x: number, d1y: number, d2x: number, d2y: number,
         r: number, s: number, expected_round_cut: number, expected_cut: number,
     }
-    local corners: { CornerInfo } = table.create(n)
+    local corners: { CornerInfo } = table.create(n) :: { CornerInfo }
     local allowed_prev: { number } = table.create(n, 0)
     local allowed_next: { number } = table.create(n, 0)
 
@@ -210,7 +192,7 @@ local function build_polygon(verts: { Vertex }): Polygon
         end
     end
 
-    local corner_cubics: { { Cubic } } = table.create(n)
+    local corner_cubics: { { Cubic } } = table.create(n) :: { { Cubic } }
     for i = 1, n do
         local c = corners[i]
         local cut0 = allowed_prev[i]
@@ -270,7 +252,7 @@ local function build_polygon(verts: { Vertex }): Polygon
 end
 
 local function transform_polygon(poly: Polygon, fn: (number, number) -> (number, number)): Polygon
-    local out: { Cubic } = table.create(#poly.cubics)
+    local out: { Cubic } = table.create(#poly.cubics) :: { Cubic }
     for i, c in ipairs(poly.cubics) do
         local x1, y1 = fn(c[1], c[2])
         local x2, y2 = fn(c[3], c[4])
@@ -410,7 +392,7 @@ local function resample_polygon(poly: Polygon, target_count: number): { Cubic }
     if total < 1e-6 then
         return poly.cubics
     end
-    local out: { Cubic } = table.create(target_count)
+    local out: { Cubic } = table.create(target_count) :: { Cubic }
     local step = total / target_count
 
     local function point_at(s: number): (number, number)
@@ -621,7 +603,7 @@ function shapes.morph_svg(from_name: string, to_name: string, progress: number, 
         align_cache[pair_key] = shift
     end
     local inv = 1.0 - t
-    local blended: { Cubic } = table.create(24)
+    local blended: { Cubic } = table.create(24) :: { Cubic }
     for i = 1, 24 do
         local ca = a[i]
         local cb = b[((i - 1 + shift) % 24) + 1]
@@ -653,20 +635,7 @@ function shapes.wavy_line_svg(
 ): string
     local w = math.max(1, width)
     local h = math.max(1, height)
-    local cy = h * 0.5
-    local steps = math.clamp(math.floor(w / 3), 8, 96)
-    local parts = table.create(steps + 3)
-    local x0 = thickness * 0.5
-    local x1 = math.max(x0 + 1, w - thickness * 0.5)
-    for i = 0, steps do
-        local frac = i / steps
-        local x = x0 + (x1 - x0) * frac
-        local y = cy + math.sin((x / math.max(4, wavelength)) * TWO_PI + phase) * amplitude
-        parts[i + 2] = string.format("%s%.2f %.2f", if i == 0 then "M" else "L", x, y)
-    end
-    parts[1] = string.format('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %.1f %.1f"><path d="', w, h)
-    parts[steps + 3] = string.format('" fill="none" stroke="#ffffff" stroke-width="%.2f" stroke-linecap="round" stroke-linejoin="round"/></svg>', thickness)
-    return table.concat(parts)
+    return paths.wave(w, h, amplitude, math.max(4, wavelength), phase, thickness, true)
 end
 
 -- Circular / Wavy Circular progress SVG path (M3 Expressive CircularProgressIndicator).
@@ -680,26 +649,10 @@ function shapes.arc_svg(
     phase: number?
 ): string
     local s = math.max(8, size)
-    local cx, cy = s * 0.5, s * 0.5
-    local amp = wave_amp or 0
-    local r_base = s * 0.5 - thickness * 0.5 - amp
     local sweep = math.clamp(sweep_deg, 1, 359.5)
     local steps = math.clamp(math.floor(sweep / 5), 8, 96)
-    local wc = wave_count or 8
-    local ph = phase or 0
-    local parts = table.create(steps + 3)
-    for i = 0, steps do
-        local frac = i / steps
-        local deg = start_deg + sweep * frac
-        local rad = deg * PI / 180.0
-        local r = r_base + (if amp > 0 then math.sin(rad * wc + ph) * amp else 0)
-        local x = cx + math.cos(rad) * r
-        local y = cy + math.sin(rad) * r
-        parts[i + 2] = string.format("%s%.2f %.2f", if i == 0 then "M" else "L", x, y)
-    end
-    parts[1] = string.format('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %.1f %.1f"><path d="', s, s)
-    parts[steps + 3] = string.format('" fill="none" stroke="#ffffff" stroke-width="%.2f" stroke-linecap="round" stroke-linejoin="round"/></svg>', thickness)
-    return table.concat(parts)
+    return paths.arc(s, thickness, math.rad(start_deg), math.rad(sweep),
+        wave_amp or 0, wave_count or 8, phase or 0, steps, true)
 end
 
 -- Official M3E LoadingIndicator default morph sequence (7 expressive shapes).

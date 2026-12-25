@@ -1,12 +1,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::rc::Rc;
 
 use mlua::{Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
 use rustix::event::epoll::EventFlags;
 use rustix::io::Errno;
+use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 
 use crate::runtime::{FdToken, Reactor, ReactorEvent, vm};
 
@@ -80,35 +81,17 @@ impl IpcInner {
         Ok(id)
     }
 
-    fn connect_unix(&mut self, lua: &Lua, path: &str, handlers: Option<&Table>) -> Result<u32, String> {
-        let (addr, addr_len) = make_unix_addr(path)?;
-        // SAFETY: socket returns a new fd or -1.
-        let raw_fd = unsafe {
-            libc::socket(
-                libc::AF_UNIX,
-                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-                0,
-            )
-        };
-        if raw_fd < 0 {
-            return Err("SocketFailed".to_string());
-        }
-        // SAFETY: raw_fd is newly created and owned by us.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-
-        // SAFETY: addr is a valid sockaddr_un initialized with addr_len bytes.
-        let rc = unsafe {
-            libc::connect(
-                fd.as_raw_fd(),
-                (&addr as *const libc::sockaddr_un).cast(),
-                addr_len,
-            )
-        };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error().raw_os_error();
-            if err != Some(libc::EINPROGRESS) && err != Some(libc::EAGAIN) {
-                return Err("ConnectFailed".to_string());
-            }
+    fn connect_unix(
+        &mut self,
+        lua: &Lua,
+        path: &str,
+        handlers: Option<&Table>,
+    ) -> Result<u32, String> {
+        let addr = make_unix_addr(path)?;
+        let fd = unix_socket()?;
+        match net::connect(&fd, &addr) {
+            Ok(()) | Err(Errno::INPROGRESS | Errno::AGAIN) => {}
+            Err(_) => return Err("ConnectFailed".to_string()),
         }
 
         let on_data = read_hook(lua, handlers, "data");
@@ -122,7 +105,7 @@ impl IpcInner {
         path: &str,
         on_connect: mlua::Function,
     ) -> Result<u32, String> {
-        let (addr, addr_len) = make_unix_addr(path)?;
+        let addr = make_unix_addr(path)?;
 
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if !meta.file_type().is_socket() {
@@ -131,35 +114,9 @@ impl IpcInner {
             let _ = std::fs::remove_file(path);
         }
 
-        // SAFETY: socket returns a new fd or -1.
-        let raw_fd = unsafe {
-            libc::socket(
-                libc::AF_UNIX,
-                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-                0,
-            )
-        };
-        if raw_fd < 0 {
-            return Err("SocketFailed".to_string());
-        }
-        // SAFETY: raw_fd is newly created and owned by us.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-
-        // SAFETY: addr is a valid sockaddr_un.
-        if unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                (&addr as *const libc::sockaddr_un).cast(),
-                addr_len,
-            )
-        } < 0
-        {
-            return Err("BindFailed".to_string());
-        }
-        // SAFETY: fd is bound and valid.
-        if unsafe { libc::listen(fd.as_raw_fd(), 32) } < 0 {
-            return Err("ListenFailed".to_string());
-        }
+        let fd = unix_socket()?;
+        net::bind(&fd, &addr).map_err(|_| "BindFailed")?;
+        net::listen(&fd, 32).map_err(|_| "ListenFailed")?;
 
         let key = Rc::new(
             lua.create_registry_value(on_connect)
@@ -373,34 +330,20 @@ impl IpcService {
     fn handle_server_accept(&mut self, lua: &Lua, server_id: u32) {
         let (accepted_ids, on_connect) = {
             let mut inner = self.inner.borrow_mut();
-            let Some((raw_fd, on_connect)) = inner
-                .servers
-                .get(&server_id)
-                .map(|s| (s.fd.as_raw_fd(), Rc::clone(&s.on_connect)))
-            else {
+            let Some(server) = inner.servers.get(&server_id) else {
                 return;
             };
-
+            let on_connect = Rc::clone(&server.on_connect);
             let mut ids = Vec::new();
             for _ in 0..MAX_ACCEPT_ITERS {
-                // SAFETY: raw_fd is a valid listening socket fd.
-                let client_raw = unsafe {
-                    libc::accept4(
-                        raw_fd,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                    )
+                let client_fd = match net::accept_with(
+                    &inner.servers[&server_id].fd,
+                    SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+                ) {
+                    Ok(fd) => fd,
+                    Err(Errno::INTR) => continue,
+                    Err(_) => break,
                 };
-                if client_raw < 0 {
-                    let err = std::io::Error::last_os_error().raw_os_error();
-                    if err == Some(libc::EINTR) {
-                        continue;
-                    }
-                    break;
-                }
-                // SAFETY: client_raw is a newly accepted fd owned by us.
-                let client_fd = unsafe { OwnedFd::from_raw_fd(client_raw) };
                 match inner.adopt_fd(client_fd, None, None) {
                     Ok(cid) => ids.push(cid),
                     Err(_) => break,
@@ -590,21 +533,21 @@ fn create_server_handle(inner: &Rc<RefCell<IpcInner>>, lua: &Lua, id: u32) -> Lu
     Ok(handle)
 }
 
-fn make_unix_addr(path: &str) -> Result<(libc::sockaddr_un, libc::socklen_t), String> {
-    let bytes = path.as_bytes();
-    if bytes.contains(&0) {
+fn unix_socket() -> Result<OwnedFd, String> {
+    net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|_| "SocketFailed".to_string())
+}
+
+fn make_unix_addr(path: &str) -> Result<SocketAddrUnix, String> {
+    if path.as_bytes().contains(&0) {
         return Err("InvalidPath".to_string());
     }
-    // SAFETY: zeroed sockaddr_un is valid.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if bytes.len() + 1 > addr.sun_path.len() {
-        return Err("PathTooLong".to_string());
-    }
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    for (i, &b) in bytes.iter().enumerate() {
-        addr.sun_path[i] = b as libc::c_char;
-    }
-    Ok((addr, std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t))
+    SocketAddrUnix::new(path).map_err(|_| "PathTooLong".to_string())
 }
 
 fn read_hook(lua: &Lua, opts: Option<&Table>, name: &str) -> Option<Rc<RegistryKey>> {

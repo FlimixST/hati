@@ -67,7 +67,6 @@ pub(super) fn lua_set_camera(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -154,7 +153,6 @@ pub(super) fn lua_set_camera_vmd(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -224,7 +222,6 @@ pub(super) fn lua_pick(
     _lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(x), Some(y), Some(w), Some(h)) = (
         arg_u32(&args, 0),
         arg_f32(&args, 1),
@@ -305,7 +302,6 @@ pub(super) fn lua_project(
     _lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(x), Some(y), Some(z), Some(w), Some(h)) = (
         arg_u32(&args, 0),
         arg_f32(&args, 1),

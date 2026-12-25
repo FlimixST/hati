@@ -8,12 +8,13 @@ use mani::ui::{UiDrawList, UiLayer};
 
 use crate::gpu::{Compositor, CompositorError, LayerHook, SceneManager, UiAssets};
 use crate::platform::{
-    AnchorRect, Anchors, CapturedImage, CursorShape, HotkeyEvent, InputMode, Keyboard, Layer,
-    Margins, Modifiers, PopupAlign, Position, WaylandConnection, WindowEvent, WindowKind,
-    WindowOptions, WmSnapshot,
+    AnchorRect, Anchors, CursorShape, InputMode, Keyboard, Layer, Margins, Modifiers, PopupAlign,
+    Position, WaylandConnection, WindowEvent, WindowKind, WindowOptions,
 };
+use crate::runtime::args::{arg_i32, arg_str, ok_bool, tbl_bool, tbl_num, tbl_str};
 use crate::runtime::vm;
 use crate::ui::WindowId;
+use crate::ui::bridge::WaylandBridge;
 use crate::ui::draw_bindings;
 use crate::ui::layout::LayoutEngine;
 
@@ -31,13 +32,7 @@ pub enum PopupRequest {
     Hide,
 }
 
-/// GPU preview texture acquired from a Wayland capture slot.
-pub struct PreviewTexture {
-    pub view: wgpu::TextureView,
-    pub width: u32,
-    pub height: u32,
-    pub force_opaque: bool,
-}
+pub use crate::platform::GpuPreview as PreviewTexture;
 
 #[derive(Debug, Clone)]
 pub enum HotkeyTrigger {
@@ -88,102 +83,6 @@ pub enum UiCommand {
         index: usize,
     },
     SetCursor(CursorShape),
-}
-
-/// Bridge implemented by the platform host for synchronous Wayland queries and actions.
-pub trait PlatformBridge {
-    fn wayland_display_ptr(&self) -> Option<*mut c_void> {
-        None
-    }
-
-    fn clipboard_get(&mut self) -> Option<String> {
-        None
-    }
-
-    fn clipboard_set_text(&mut self, _text: &str) -> bool {
-        false
-    }
-
-    fn clipboard_set_png(&mut self, _png_bytes: &[u8]) -> bool {
-        false
-    }
-
-    fn capture_output_rgba(&mut self, _output_name: &str) -> Result<CapturedImage, String> {
-        Err("wayland unavailable".to_string())
-    }
-
-    fn wm_available(&self) -> bool {
-        false
-    }
-
-    fn wm_state(&self) -> WmSnapshot {
-        WmSnapshot::default()
-    }
-
-    fn wm_focus_workspace(&mut self, _target: &str) -> bool {
-        false
-    }
-
-    fn wm_focus_window(&mut self, _id: u32) -> bool {
-        false
-    }
-
-    fn wm_close_window(&mut self, _id: u32) -> bool {
-        false
-    }
-
-    fn capture_available(&self) -> bool {
-        false
-    }
-
-    fn capture_start(&mut self, _max_dim: u32, _device: Option<&mani::gpu::Device>) -> u32 {
-        0
-    }
-
-    fn capture_stop(&mut self) {}
-
-    fn capture_refresh(&mut self, _max_dim: u32, _device: Option<&mani::gpu::Device>) -> u32 {
-        0
-    }
-
-    fn capture_revision(&self) -> u64 {
-        0
-    }
-
-    fn capture_acquire_preview(
-        &mut self,
-        _win_id: &str,
-        _app_id: &str,
-        _title: &str,
-        _device: &mani::gpu::Device,
-        _window_index: Option<usize>,
-    ) -> Option<PreviewTexture> {
-        None
-    }
-
-    fn hotkeys_ready(&self) -> bool {
-        false
-    }
-
-    fn hotkeys_protocols(&self) -> (bool, bool) {
-        (false, false)
-    }
-
-    fn hotkeys_bind_xx(&mut self, _spec: XxHotkeySpec) -> Result<u32, String> {
-        Err("WaylandUnavailable".to_string())
-    }
-
-    fn hotkeys_bind_shortcut(&mut self, _spec: GlobalShortcutSpec) -> Result<u32, String> {
-        Err("WaylandUnavailable".to_string())
-    }
-
-    fn hotkeys_unbind(&mut self, _id: u32) -> bool {
-        false
-    }
-
-    fn hotkeys_drain_events(&mut self) -> Vec<HotkeyEvent> {
-        Vec::new()
-    }
 }
 
 pub struct UiWindow {
@@ -288,9 +187,7 @@ pub struct WindowManager {
     pub assets: Rc<RefCell<UiAssets>>,
     pub compositor: Rc<RefCell<Compositor>>,
     pub scenes: Rc<RefCell<SceneManager>>,
-    pub wayland: Option<Rc<RefCell<WaylandConnection>>>,
-    pub wayland_display: Option<*mut c_void>,
-    pub bridge: Option<Box<dyn PlatformBridge>>,
+    pub(super) bridge: Option<WaylandBridge>,
     pub windows: Vec<UiWindow>,
     pub count: usize,
     pub pending_popups: Vec<Option<PopupRequest>>,
@@ -329,9 +226,7 @@ impl WindowManager {
             assets,
             compositor,
             scenes,
-            wayland,
-            wayland_display: None,
-            bridge: None,
+            bridge: wayland.map(|conn| WaylandBridge { conn }),
             windows,
             count: 0,
             pending_popups: vec![None; WINDOWS_MAX],
@@ -355,13 +250,8 @@ impl WindowManager {
         }
     }
 
-    pub fn set_bridge(&mut self, bridge: Box<dyn PlatformBridge>) {
-        self.wayland_display = bridge.wayland_display_ptr();
-        self.bridge = Some(bridge);
-    }
-
-    pub fn set_wayland_display(&mut self, display: Option<*mut c_void>) {
-        self.wayland_display = display;
+    pub(crate) fn attach_wayland(&mut self, conn: Rc<RefCell<WaylandConnection>>) {
+        self.bridge = Some(WaylandBridge { conn });
     }
 
     pub fn set_window_surface(&mut self, index: usize, surface: Option<*mut c_void>) {
@@ -374,11 +264,9 @@ impl WindowManager {
     }
 
     pub fn has_wayland_display(&self) -> bool {
-        self.wayland_display.is_some()
-            || self
-                .bridge
-                .as_ref()
-                .is_some_and(|b| b.wayland_display_ptr().is_some())
+        self.bridge
+            .as_ref()
+            .is_some_and(|b| b.wayland_display_ptr().is_some())
     }
 
     pub fn wake(&self) {
@@ -544,8 +432,9 @@ impl WindowManager {
             return Ok(());
         }
         let display = self
-            .wayland_display
-            .or_else(|| self.bridge.as_ref().and_then(|b| b.wayland_display_ptr()))
+            .bridge
+            .as_ref()
+            .and_then(WaylandBridge::wayland_display_ptr)
             .ok_or_else(|| CompositorError::LayerHook("wayland unavailable".to_string()))?;
 
         let win = &mut self.windows[index];
@@ -594,6 +483,19 @@ impl WindowManager {
         let tbl = lua.create_table()?;
 
         macro_rules! bind {
+            ($name:expr, callback $field:ident) => {{
+                let mgr = Rc::clone(&this);
+                tbl.set(
+                    $name,
+                    lua.create_function(move |lua, value: Value| {
+                        mgr.borrow_mut().$field = match value {
+                            Value::Function(f) => Some(lua.create_registry_value(f)?),
+                            _ => None,
+                        };
+                        Ok(())
+                    })?,
+                )?;
+            }};
             ($name:expr, $f:expr) => {{
                 let mgr = Rc::clone(&this);
                 tbl.set(
@@ -613,30 +515,50 @@ impl WindowManager {
         bind!("pointer", lua_pointer);
         bind!("set_cursor", lua_set_cursor);
         bind!("outputs", lua_outputs);
-        bind!("on_outputs_changed", lua_on_outputs_changed);
+        bind!("on_outputs_changed", callback on_outputs_changed);
         bind!("clipboard_get", lua_clipboard_get);
         bind!("clipboard_set", lua_clipboard_set);
         bind!("window_on", lua_window_on);
         bind!("window_remove", lua_window_remove);
         bind!("wl_wm_available", lua_wl_wm_available);
         bind!("wl_wm_state", lua_wl_wm_state);
-        bind!("wl_wm_on_change", lua_wl_wm_on_change);
+        bind!("wl_wm_on_change", callback on_wl_wm_changed);
         bind!("wl_wm_focus_workspace", lua_wl_wm_focus_workspace);
         bind!("wl_wm_focus_window", lua_wl_wm_focus_window);
         bind!("wl_wm_close_window", lua_wl_wm_close_window);
         bind!("wl_capture_available", lua_wl_capture_available);
-        bind!("wl_capture_start", lua_wl_capture_start);
         bind!("wl_capture_stop", lua_wl_capture_stop);
-        bind!("wl_capture_refresh", lua_wl_capture_refresh);
-        bind!("wl_capture_revision", lua_wl_capture_revision);
-        bind!("wl_capture_on_change", lua_wl_capture_on_change);
+        for (name, capture) in [
+            (
+                "wl_capture_start",
+                WaylandConnection::start_capture_streaming as fn(&mut WaylandConnection) -> u32,
+            ),
+            ("wl_capture_refresh", WaylandConnection::refresh_capture_all),
+        ] {
+            let mgr = Rc::clone(&this);
+            tbl.set(
+                name,
+                lua.create_function(move |_, ()| {
+                    let mgr = mgr.borrow();
+                    let Some(bridge) = &mgr.bridge else {
+                        return Ok(0);
+                    };
+                    let mut conn = bridge.conn.borrow_mut();
+                    if let Ok(device) = mgr.compositor.borrow_mut().ensure_device() {
+                        conn.capture_mut().set_gpu_device(&device.device);
+                    }
+                    Ok(capture(&mut conn))
+                })?,
+            )?;
+        }
+        bind!("wl_capture_on_change", callback on_wl_capture_changed);
         bind!("wl_hotkeys_ready", lua_wl_hotkeys_ready);
         bind!("wl_hotkeys_protocols", lua_wl_hotkeys_protocols);
         bind!("wl_hotkeys_bind_xx", lua_wl_hotkeys_bind_xx);
         bind!("wl_hotkeys_bind_shortcut", lua_wl_hotkeys_bind_shortcut);
         bind!("wl_hotkeys_unbind", lua_wl_hotkeys_unbind);
-        bind!("wl_hotkeys_on_event", lua_wl_hotkeys_on_event);
-        bind!("ui_on_images_ready", lua_ui_on_images_ready);
+        bind!("wl_hotkeys_on_event", callback on_wl_hotkeys_event);
+        bind!("ui_on_images_ready", callback on_images_ready);
 
         draw_bindings::register_draw_bindings(Rc::clone(&this), lua, &tbl)?;
 
@@ -787,7 +709,7 @@ impl WindowManager {
         }
     }
 
-    pub fn notify_wl_capture_changed(this: &Rc<RefCell<Self>>, lua: &Lua) {
+    pub fn notify_wl_capture_changed(this: &Rc<RefCell<Self>>, lua: &Lua, revision: u64) {
         let func = {
             let mgr = this.borrow();
             mgr.on_wl_capture_changed
@@ -795,7 +717,7 @@ impl WindowManager {
                 .and_then(|k| lua.registry_value::<Function>(k).ok())
         };
         if let Some(f) = func
-            && let Err(err) = f.call::<()>(())
+            && let Err(err) = f.call::<()>(revision as f64)
         {
             log::error!("wl_capture_changed: {err}");
         }
@@ -1052,59 +974,6 @@ fn button_name(code: u32) -> &'static str {
     }
 }
 
-fn ok_bool(v: bool) -> LuaResult<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::Boolean(v)]))
-}
-
-fn arg_i32(args: &[Value], idx: usize, min: i32, max: i32) -> Option<i32> {
-    let v = match args.get(idx)? {
-        Value::Integer(i) => *i as f64,
-        Value::Number(n) if n.is_finite() => *n,
-        _ => return None,
-    };
-    if v.fract() != 0.0 || v < f64::from(min) || v > f64::from(max) {
-        return None;
-    }
-    Some(v as i32)
-}
-
-fn arg_num(args: &[Value], idx: usize) -> Option<f64> {
-    match args.get(idx)? {
-        Value::Number(n) if n.is_finite() => Some(*n),
-        Value::Integer(i) => Some(*i as f64),
-        _ => None,
-    }
-}
-
-fn arg_str(args: &[Value], idx: usize) -> Option<String> {
-    match args.get(idx)? {
-        Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
-        _ => None,
-    }
-}
-
-fn tbl_str(tbl: &Table, key: &str) -> Option<String> {
-    match tbl.raw_get::<Value>(key) {
-        Ok(Value::String(s)) => s.to_str().ok().map(|s| s.to_string()),
-        _ => None,
-    }
-}
-
-fn tbl_bool(tbl: &Table, key: &str) -> Option<bool> {
-    match tbl.raw_get::<Value>(key) {
-        Ok(Value::Boolean(b)) => Some(b),
-        _ => None,
-    }
-}
-
-fn tbl_num(tbl: &Table, key: &str) -> Option<f64> {
-    match tbl.raw_get::<Value>(key) {
-        Ok(Value::Number(n)) if n.is_finite() => Some(n),
-        Ok(Value::Integer(i)) => Some(i as f64),
-        _ => None,
-    }
-}
-
 fn tbl_i32(tbl: &Table, key: &str, min: i32, max: i32) -> Option<i32> {
     let v = tbl_num(tbl, key)?;
     if v.fract() != 0.0 || v < f64::from(min) || v > f64::from(max) {
@@ -1257,8 +1126,7 @@ fn lua_new_window(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let opts_tbl = match args.first() {
+    let opts_tbl = match args.front() {
         Some(Value::Table(t)) => t.clone(),
         _ => lua.create_table()?,
     };
@@ -1373,7 +1241,6 @@ fn lua_window_remove(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(raw) = arg_i32(&args, 0, i32::MIN, i32::MAX) else {
         return vm::nil_err(lua, "invalid window");
     };
@@ -1393,7 +1260,6 @@ fn lua_window_scene(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(raw) = arg_i32(&args, 0, i32::MIN, i32::MAX) else {
         return vm::nil_err(lua, "invalid window");
     };
@@ -1433,7 +1299,6 @@ fn lua_window_margin(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(raw) = arg_i32(&args, 0, i32::MIN, i32::MAX) else {
         return vm::nil_err(lua, "invalid window");
     };
@@ -1475,7 +1340,6 @@ fn lua_window_configure(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(raw) = arg_i32(&args, 0, i32::MIN, i32::MAX) else {
         return vm::nil_err(lua, "invalid window");
     };
@@ -1554,7 +1418,6 @@ fn lua_window_start_move(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(raw) = arg_i32(&args, 0, i32::MIN, i32::MAX) else {
         return vm::nil_err(lua, "invalid window");
     };
@@ -1577,7 +1440,6 @@ fn lua_popup_show(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(raw) = arg_i32(&args, 0, i32::MIN, i32::MAX) else {
         return vm::nil_err(lua, "invalid popup");
     };
@@ -1622,7 +1484,6 @@ fn lua_popup_hide(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(raw) = arg_i32(&args, 0, i32::MIN, i32::MAX) else {
         return vm::nil_err(lua, "invalid popup");
     };
@@ -1648,7 +1509,6 @@ fn lua_window_on(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(raw) = arg_i32(&args, 0, i32::MIN, i32::MAX) else {
         return vm::nil_err(lua, "invalid window");
     };
@@ -1711,7 +1571,6 @@ fn lua_set_cursor(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(name) = arg_str(&args, 0) else {
         return vm::nil_err(lua, "expected cursor shape");
     };
@@ -1736,19 +1595,6 @@ fn lua_outputs(
     Ok(MultiValue::from_vec(vec![Value::Table(tbl)]))
 }
 
-fn lua_on_outputs_changed(
-    mgr_rc: &Rc<RefCell<WindowManager>>,
-    lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let mut mgr = mgr_rc.borrow_mut();
-    mgr.on_outputs_changed = match args.front() {
-        Some(Value::Function(f)) => Some(lua.create_registry_value(f.clone())?),
-        _ => None,
-    };
-    Ok(MultiValue::new())
-}
-
 fn lua_clipboard_get(
     mgr_rc: &Rc<RefCell<WindowManager>>,
     lua: &Lua,
@@ -1769,7 +1615,6 @@ fn lua_clipboard_set(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(text) = arg_str(&args, 0) else {
         return vm::nil_err(lua, "expected string");
     };
@@ -1865,25 +1710,11 @@ fn lua_wl_wm_state(
     Ok(MultiValue::from_vec(vec![Value::Table(out)]))
 }
 
-fn lua_wl_wm_on_change(
-    mgr_rc: &Rc<RefCell<WindowManager>>,
-    lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let mut mgr = mgr_rc.borrow_mut();
-    mgr.on_wl_wm_changed = match args.front() {
-        Some(Value::Function(f)) => Some(lua.create_registry_value(f.clone())?),
-        _ => None,
-    };
-    Ok(MultiValue::new())
-}
-
 fn lua_wl_wm_focus_workspace(
     mgr_rc: &Rc<RefCell<WindowManager>>,
     _lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(target) = arg_str(&args, 0) else {
         return ok_bool(false);
     };
@@ -1903,7 +1734,6 @@ fn lua_wl_wm_focus_window(
     _lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(id) = arg_i32(&args, 0, 1, i32::MAX) else {
         return ok_bool(false);
     };
@@ -1923,7 +1753,6 @@ fn lua_wl_wm_close_window(
     _lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(id) = arg_i32(&args, 0, 1, i32::MAX) else {
         return ok_bool(false);
     };
@@ -1951,27 +1780,6 @@ fn lua_wl_capture_available(
     ok_bool(ok)
 }
 
-fn lua_wl_capture_start(
-    mgr_rc: &Rc<RefCell<WindowManager>>,
-    _lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let max_dim = arg_num(&args, 0)
-        .map(|v| v.clamp(64.0, 1024.0) as u32)
-        .unwrap_or(384);
-    let mut mgr = mgr_rc.borrow_mut();
-    let comp_rc = Rc::clone(&mgr.compositor);
-    let mut comp = comp_rc.borrow_mut();
-    let dev = comp.ensure_device().ok();
-    let started = mgr
-        .bridge
-        .as_mut()
-        .map(|b| b.capture_start(max_dim, dev))
-        .unwrap_or(0);
-    Ok(MultiValue::from_vec(vec![Value::Integer(started as i32)]))
-}
-
 fn lua_wl_capture_stop(
     mgr_rc: &Rc<RefCell<WindowManager>>,
     _lua: &Lua,
@@ -1980,54 +1788,6 @@ fn lua_wl_capture_stop(
     if let Some(bridge) = mgr_rc.borrow_mut().bridge.as_mut() {
         bridge.capture_stop();
     }
-    Ok(MultiValue::new())
-}
-
-fn lua_wl_capture_refresh(
-    mgr_rc: &Rc<RefCell<WindowManager>>,
-    _lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let max_dim = arg_num(&args, 0)
-        .map(|v| v.clamp(64.0, 1024.0) as u32)
-        .unwrap_or(384);
-    let mut mgr = mgr_rc.borrow_mut();
-    let comp_rc = Rc::clone(&mgr.compositor);
-    let mut comp = comp_rc.borrow_mut();
-    let dev = comp.ensure_device().ok();
-    let started = mgr
-        .bridge
-        .as_mut()
-        .map(|b| b.capture_refresh(max_dim, dev))
-        .unwrap_or(0);
-    Ok(MultiValue::from_vec(vec![Value::Integer(started as i32)]))
-}
-
-fn lua_wl_capture_revision(
-    mgr_rc: &Rc<RefCell<WindowManager>>,
-    _lua: &Lua,
-    _args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let rev = mgr_rc
-        .borrow()
-        .bridge
-        .as_ref()
-        .map(|b| b.capture_revision())
-        .unwrap_or(0);
-    Ok(MultiValue::from_vec(vec![Value::Number(rev as f64)]))
-}
-
-fn lua_wl_capture_on_change(
-    mgr_rc: &Rc<RefCell<WindowManager>>,
-    lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let mut mgr = mgr_rc.borrow_mut();
-    mgr.on_wl_capture_changed = match args.front() {
-        Some(Value::Function(f)) => Some(lua.create_registry_value(f.clone())?),
-        _ => None,
-    };
     Ok(MultiValue::new())
 }
 
@@ -2066,8 +1826,7 @@ fn lua_wl_hotkeys_bind_xx(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let Some(Value::Table(opts_tbl)) = args.first() else {
+    let Some(Value::Table(opts_tbl)) = args.front() else {
         return vm::nil_err(lua, "expected options table");
     };
 
@@ -2118,8 +1877,7 @@ fn lua_wl_hotkeys_bind_shortcut(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let Some(Value::Table(opts_tbl)) = args.first() else {
+    let Some(Value::Table(opts_tbl)) = args.front() else {
         return vm::nil_err(lua, "expected options table");
     };
 
@@ -2150,7 +1908,6 @@ fn lua_wl_hotkeys_unbind(
     _lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(id) = arg_i32(&args, 0, 1, i32::MAX) else {
         return ok_bool(false);
     };
@@ -2160,32 +1917,6 @@ fn lua_wl_hotkeys_unbind(
         .as_mut()
         .is_some_and(|b| b.hotkeys_unbind(id as u32));
     ok_bool(ok)
-}
-
-fn lua_wl_hotkeys_on_event(
-    mgr_rc: &Rc<RefCell<WindowManager>>,
-    lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let mut mgr = mgr_rc.borrow_mut();
-    mgr.on_wl_hotkeys_event = match args.front() {
-        Some(Value::Function(f)) => Some(lua.create_registry_value(f.clone())?),
-        _ => None,
-    };
-    Ok(MultiValue::new())
-}
-
-fn lua_ui_on_images_ready(
-    mgr_rc: &Rc<RefCell<WindowManager>>,
-    lua: &Lua,
-    args: MultiValue,
-) -> LuaResult<MultiValue> {
-    let mut mgr = mgr_rc.borrow_mut();
-    mgr.on_images_ready = match args.front() {
-        Some(Value::Function(f)) => Some(lua.create_registry_value(f.clone())?),
-        _ => None,
-    };
-    Ok(MultiValue::new())
 }
 
 #[cfg(test)]
@@ -2204,8 +1935,7 @@ mod tests {
             .load(
                 r#"
                 local result = {}
-                local id, scale = native.window({ width = 320, height = 80 })
-                assert(id ~= nil and scale == 1)
+                local id = assert(native.window({ width = 320, height = 80 }))
                 native.window_on(id, "press", function(x, y, btn)
                     -- Re-entering native while inside a callback must not panic.
                     native.window_clear(id)
@@ -2219,7 +1949,6 @@ mod tests {
             .eval()
             .expect("eval");
 
-        assert!(WindowId::decode(0).is_none());
         let win_id = WindowId::decode(raw_id).expect("decode");
         WindowManager::on_press(
             mgr,

@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -8,18 +7,10 @@ use std::time::{Duration, Instant};
 use rustix::event::epoll::EventFlags;
 use thiserror::Error;
 
-use crate::platform::{
-    CapturedImage, HotkeyEvent, Modifiers, PopupPlacement, WaylandConnection, WaylandError,
-    WindowEvent, WindowKind, WmSnapshot, XxModifiers,
-};
-use crate::runtime::{
-    FdToken, Host, Reactor, ReactorEvent, ReactorOptions, Runtime, RuntimeError,
-};
+use crate::platform::{PopupPlacement, WaylandConnection, WaylandError, WindowEvent, WindowKind};
+use crate::runtime::{FdToken, Host, Reactor, ReactorEvent, ReactorOptions, Runtime, RuntimeError};
 use crate::sys::Inotify;
-use crate::ui::{
-    GlobalShortcutSpec, HotkeyTrigger, PlatformBridge, PreviewTexture, UiCommand, WindowManager,
-    XxHotkeySpec,
-};
+use crate::ui::{UiCommand, WindowManager};
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -74,7 +65,9 @@ pub fn run(options: RunOptions) -> Result<(), AppError> {
         Some(Rc::clone(&conn)),
         default_scale,
     )?;
-    attach_bridge(&rt, Rc::clone(&conn), &output_names, &output_scales);
+    rt.windows
+        .borrow_mut()
+        .set_outputs(&output_names, &output_scales);
     rt.load_file(&options.script_path)?;
 
     let mut app = App {
@@ -101,193 +94,6 @@ pub fn run(options: RunOptions) -> Result<(), AppError> {
     let run_result = app.event_loop();
     app.teardown();
     run_result
-}
-
-fn attach_bridge(
-    rt: &Runtime,
-    conn: Rc<RefCell<WaylandConnection>>,
-    output_names: &[String],
-    output_scales: &[u32],
-) {
-    let display_ptr = conn.borrow().raw_display_ptr();
-    let mut wm = rt.windows.borrow_mut();
-    wm.set_wayland_display(if display_ptr.is_null() {
-        None
-    } else {
-        Some(display_ptr)
-    });
-    wm.set_outputs(output_names, output_scales);
-    wm.set_bridge(Box::new(WaylandBridge { conn }));
-}
-
-fn modifiers_to_xx(mods: Modifiers) -> XxModifiers {
-    let mut bits = 0u32;
-    if mods.shift {
-        bits |= XxModifiers::Shift.bits();
-    }
-    if mods.ctrl {
-        bits |= XxModifiers::Ctrl.bits();
-    }
-    if mods.alt {
-        bits |= XxModifiers::Alt.bits();
-    }
-    if mods.super_key {
-        bits |= XxModifiers::Super.bits();
-    }
-    XxModifiers::from_bits_truncate(bits)
-}
-
-struct WaylandBridge {
-    conn: Rc<RefCell<WaylandConnection>>,
-}
-
-impl PlatformBridge for WaylandBridge {
-    fn wayland_display_ptr(&self) -> Option<*mut c_void> {
-        let ptr = self.conn.borrow().raw_display_ptr();
-        if ptr.is_null() { None } else { Some(ptr) }
-    }
-
-    fn clipboard_get(&mut self) -> Option<String> {
-        self.conn.borrow().get_clipboard()
-    }
-
-    fn clipboard_set_text(&mut self, text: &str) -> bool {
-        self.conn.borrow_mut().set_clipboard(text)
-    }
-
-    fn clipboard_set_png(&mut self, png_bytes: &[u8]) -> bool {
-        self.conn.borrow_mut().set_clipboard_png(png_bytes)
-    }
-
-    fn capture_output_rgba(&mut self, output_name: &str) -> Result<CapturedImage, String> {
-        self.conn
-            .borrow_mut()
-            .capture_output_rgba(output_name)
-            .map_err(|e| e.to_string())
-    }
-
-    fn wm_available(&self) -> bool {
-        self.conn.borrow().wm_available()
-    }
-
-    fn wm_state(&self) -> WmSnapshot {
-        self.conn.borrow().wm_snapshot()
-    }
-
-    fn wm_focus_workspace(&mut self, target: &str) -> bool {
-        self.conn.borrow().wm_activate_workspace(target)
-    }
-
-    fn wm_focus_window(&mut self, id: u32) -> bool {
-        let id_str = id.to_string();
-        self.conn.borrow().wm_activate_window(&id_str)
-    }
-
-    fn wm_close_window(&mut self, id: u32) -> bool {
-        let id_str = id.to_string();
-        self.conn.borrow().wm_close_window(&id_str)
-    }
-
-    fn capture_available(&self) -> bool {
-        self.conn.borrow().capture().available()
-    }
-
-    fn capture_start(&mut self, _max_dim: u32, device: Option<&mani::gpu::Device>) -> u32 {
-        let mut conn = self.conn.borrow_mut();
-        if let Some(dev) = device {
-            conn.capture_mut().set_gpu_device(&dev.device);
-        }
-        conn.start_capture_streaming()
-    }
-
-    fn capture_stop(&mut self) {
-        self.conn.borrow_mut().stop_capture_streaming();
-    }
-
-    fn capture_refresh(&mut self, _max_dim: u32, device: Option<&mani::gpu::Device>) -> u32 {
-        let mut conn = self.conn.borrow_mut();
-        if let Some(dev) = device {
-            conn.capture_mut().set_gpu_device(&dev.device);
-        }
-        conn.refresh_capture_all()
-    }
-
-    fn capture_revision(&self) -> u64 {
-        self.conn.borrow().capture().ready_revision
-    }
-
-    fn capture_acquire_preview(
-        &mut self,
-        win_id: &str,
-        app_id: &str,
-        title: &str,
-        device: &mani::gpu::Device,
-        window_index: Option<usize>,
-    ) -> Option<PreviewTexture> {
-        let mut conn = self.conn.borrow_mut();
-        let cap = conn.capture_mut();
-        let slot = cap.find_slot(win_id, app_id, title)?;
-        let gpu = slot.acquire_gpu_preview(&device.device, &device.queue)?;
-        slot.mark_drawn_by_window(window_index);
-        Some(PreviewTexture {
-            view: gpu.view,
-            width: gpu.width,
-            height: gpu.height,
-            force_opaque: gpu.force_opaque,
-        })
-    }
-
-    fn hotkeys_ready(&self) -> bool {
-        self.conn.borrow().hotkeys().available()
-    }
-
-    fn hotkeys_protocols(&self) -> (bool, bool) {
-        let conn = self.conn.borrow();
-        let hk = conn.hotkeys();
-        (hk.has_xx(), hk.has_hyprland())
-    }
-
-    fn hotkeys_bind_xx(&mut self, spec: XxHotkeySpec) -> Result<u32, String> {
-        let mut conn = self.conn.borrow_mut();
-        let res = match spec.trigger {
-            HotkeyTrigger::KeyCombo(combo) => {
-                conn.register_hotkey_combo(&combo, &spec.description, &spec.app_id)
-            }
-            HotkeyTrigger::Keysym(keysym) => conn.register_hotkey_xx_key(
-                keysym,
-                modifiers_to_xx(spec.modifiers),
-                &spec.description,
-                &spec.app_id,
-            ),
-            HotkeyTrigger::Button(button) => conn.register_hotkey_xx_button(
-                button,
-                modifiers_to_xx(spec.modifiers),
-                &spec.description,
-                &spec.app_id,
-            ),
-        };
-        res.map_err(|e| e.to_string())
-    }
-
-    fn hotkeys_bind_shortcut(&mut self, spec: GlobalShortcutSpec) -> Result<u32, String> {
-        self.conn
-            .borrow_mut()
-            .register_hyprland_shortcut(
-                &spec.id,
-                &spec.app_id,
-                &spec.description,
-                &spec.trigger_description,
-            )
-            .map_err(|e| e.to_string())
-    }
-
-    fn hotkeys_unbind(&mut self, id: u32) -> bool {
-        self.conn.borrow_mut().hotkeys_mut().unregister(id)
-    }
-
-    fn hotkeys_drain_events(&mut self) -> Vec<HotkeyEvent> {
-        self.conn.borrow_mut().hotkeys_mut().drain_events()
-    }
 }
 
 struct App {
@@ -366,12 +172,8 @@ impl App {
         };
 
         // Build and validate the new session on the same Host before touching live windows.
-        let mut next = match Runtime::new(
-            Rc::clone(&self.reactor),
-            &self.host,
-            Some(Rc::clone(&self.conn)),
-            default_scale,
-        ) {
+        let mut next = match Runtime::new(Rc::clone(&self.reactor), &self.host, None, default_scale)
+        {
             Ok(rt) => rt,
             Err(err) => {
                 log::warn!("script reload rejected: {err}");
@@ -392,7 +194,11 @@ impl App {
         let old = std::mem::replace(&mut self.rt, next);
         drop(old);
 
-        attach_bridge(&self.rt, Rc::clone(&self.conn), &output_names, &output_scales);
+        // Only expose the live connection after the replacement script succeeds.
+        self.rt
+            .windows
+            .borrow_mut()
+            .attach_wayland(Rc::clone(&self.conn));
         self.flush_commands();
         self.add_script_watches();
         log::info!("reloaded {}", self.script_path);
@@ -680,8 +486,9 @@ impl App {
         if self.conn.borrow_mut().take_wm_dirty() {
             WindowManager::notify_wl_wm_changed(&self.rt.windows, &self.rt.lua);
         }
-        if self.conn.borrow_mut().capture_mut().take_dirty() {
-            WindowManager::notify_wl_capture_changed(&self.rt.windows, &self.rt.lua);
+        let revision = self.conn.borrow_mut().capture_mut().take_changed_revision();
+        if let Some(revision) = revision {
+            WindowManager::notify_wl_capture_changed(&self.rt.windows, &self.rt.lua, revision);
         }
 
         WindowManager::pump_hotkeys(&self.rt.windows, &self.rt.lua);

@@ -6,6 +6,7 @@ pub const BUILTIN_MODULES: &[(&str, &str)] = &[
     ("ui", include_str!("../sdk/ui/init.luau")),
     ("ui/color", include_str!("../sdk/ui/color.luau")),
     ("ui/spring", include_str!("../sdk/ui/spring.luau")),
+    ("ui/paths", include_str!("../sdk/ui/paths.luau")),
     ("ui/draw", include_str!("../sdk/ui/draw.luau")),
     ("ui/tree", include_str!("../sdk/ui/tree.luau")),
     ("ui/window", include_str!("../sdk/ui/window.luau")),

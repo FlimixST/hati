@@ -147,7 +147,6 @@ fn add_model(
     args: MultiValue,
     asynchronous: bool,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };

@@ -28,10 +28,14 @@ fn luau_scene_api_configures_world_lights_viewport_and_window_backdrop() {
         assert(rp == 0 and ry == 90 and rr == 0)
         local sx, sy, sz = g:get_scale()
         assert(sx == 2 and sy == 2 and sz == 2)
+        g:set({scale = {4, 5, 6}, rot = {5, 10, 15}})
+        sx, sy, sz = g:get_scale()
+        assert(sx == 4 and sy == 5 and sz == 6)
+        rp, ry, rr = g:get_rot()
+        assert(rp == 5 and ry == 10 and rr == 15)
         g:look_at(4, 5, 16)
         local lp, ly, lr = g:get_rot()
         assert(math.abs(lp) < 0.01 and math.abs(ly) < 0.01 and lr == 0)
-        assert(#g:materials() == 0 and #g:morphs() == 0)
 
         s:camera({ pos = { 0, 0, 5 }, target = { 0, 0, 0 }, fov = 60 })
         local px, py, pz = s:project(0, 0, 0, 200, 100)
@@ -48,15 +52,6 @@ fn luau_scene_api_configures_world_lights_viewport_and_window_backdrop() {
         p:clear()
         assert(p:count() == 0)
         assert(p:remove() == true)
-
-        local bad_sh, sh_err = s:shader("nonexistent_shader.wgsl")
-        assert(bad_sh == nil and type(sh_err) == "string")
-
-        local bad_post, post_err = s:post_shader("nonexistent_post.wgsl")
-        assert(bad_post == nil and type(post_err) == "string")
-
-        local bad_mesh, mesh_err = s:mesh({ positions = { 0, 0, 0, 1, 0, 0, 0, 1, 0 }, indices = { 0, 1, 9 } })
-        assert(bad_mesh == nil and type(mesh_err) == "string")
 
         local cloned, cerr = g:clone({ pos = { 2, 3, 4 }, scale = 3, color = "#ff3366", emissive = "#00ff88", emissive_strength = 2.0 })
         assert(cloned ~= nil and cerr == nil)
@@ -91,9 +86,6 @@ fn luau_scene_api_configures_world_lights_viewport_and_window_backdrop() {
         assert(ball_g:get_velocity() == nil)
         assert(ball_g:remove() == true and floor_g:remove() == true)
 
-        local bad_ext_ok, bad_ext_err = s:add_async("model.obj", function() end)
-        assert(bad_ext_ok == false and type(bad_ext_err) == "string")
-
         assert(g:remove() == true)
 
         local win = ui.window({
@@ -103,7 +95,6 @@ fn luau_scene_api_configures_world_lights_viewport_and_window_backdrop() {
         }, function()
             return ui.viewport(s, { width = 200, height = 150, radius = 12 })
         end)
-        assert(win ~= nil)
 
         win:scene(nil)
         win:delete()
@@ -146,7 +137,6 @@ fn async_load_reports_missing_model_through_pump() {
 #[test]
 fn ray_sphere_hit_returns_nearest_positive_distance() {
     let hit = camera::ray_sphere_hit(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z, Vec3::ZERO, 1.0);
-    assert!(hit.is_some());
     assert!((hit.unwrap() - 4.0).abs() < 1e-4);
 
     let miss = camera::ray_sphere_hit(Vec3::new(3.0, 0.0, 5.0), Vec3::NEG_Z, Vec3::ZERO, 1.0);

@@ -2,13 +2,14 @@ use std::cell::RefCell;
 use std::fs;
 use std::rc::Rc;
 
-use mlua::{Lua, MultiValue, Result as LuaResult, Table, Value};
 use mani::ui::{
     AtlasRegion, ClipRect, GradientDesc, IconDesc, RectDesc, ShadowDesc, SvgCache, SvgError,
     UiDrawList, UiLayer,
 };
+use mlua::{Lua, MultiValue, Result as LuaResult, Table, Value};
 
 use crate::gpu::{AcquireImageResult, PIXMAP_URI_PREFIX, PixmapFormat, png};
+use crate::runtime::args::{arg_i32, arg_num, arg_str, ok_bool};
 use crate::runtime::vm;
 use crate::ui::WindowId;
 use crate::ui::manager::WindowManager;
@@ -56,45 +57,14 @@ pub fn register_draw_bindings(
     Ok(())
 }
 
-fn ok_bool(v: bool) -> LuaResult<MultiValue> {
-    Ok(MultiValue::from_vec(vec![Value::Boolean(v)]))
-}
-
-fn arg_num(args: &[Value], idx: usize) -> Option<f64> {
-    match args.get(idx)? {
-        Value::Number(n) if n.is_finite() => Some(*n),
-        Value::Integer(i) => Some(*i as f64),
-        _ => None,
-    }
-}
-
-fn arg_i32(args: &[Value], idx: usize, min: i32, max: i32) -> Option<i32> {
-    let v = match args.get(idx)? {
-        Value::Integer(i) => *i as f64,
-        Value::Number(n) if n.is_finite() => *n,
-        _ => return None,
-    };
-    if v.fract() != 0.0 || v < f64::from(min) || v > f64::from(max) {
-        return None;
-    }
-    Some(v as i32)
-}
-
-fn arg_bytes(args: &[Value], idx: usize) -> Option<Vec<u8>> {
+fn arg_bytes(args: &MultiValue, idx: usize) -> Option<Vec<u8>> {
     match args.get(idx)? {
         Value::String(s) => Some(s.as_bytes().to_vec()),
         _ => None,
     }
 }
 
-fn arg_str(args: &[Value], idx: usize) -> Option<String> {
-    match args.get(idx)? {
-        Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
-        _ => None,
-    }
-}
-
-fn arg_bool(args: &[Value], idx: usize) -> bool {
+fn arg_bool(args: &MultiValue, idx: usize) -> bool {
     match args.get(idx) {
         Some(Value::Boolean(b)) => *b,
         Some(Value::Nil) | None => false,
@@ -111,7 +81,20 @@ fn rgba_norm(r: f64, g: f64, b: f64, a: f64) -> [f32; 4] {
     ]
 }
 
-fn read_radii(args: &[Value], idx: usize, scale: f32) -> [f32; 4] {
+fn read_rect(args: &MultiValue) -> Result<(f64, f64, f64, f64), &'static str> {
+    Ok((
+        arg_num(args, 1).ok_or("invalid x")?,
+        arg_num(args, 2).ok_or("invalid y")?,
+        arg_num(args, 3).ok_or("invalid width")?,
+        arg_num(args, 4).ok_or("invalid height")?,
+    ))
+}
+
+fn read_tint(args: &MultiValue, start: usize) -> [f64; 4] {
+    std::array::from_fn(|i| arg_num(args, start + i).unwrap_or(255.0))
+}
+
+fn read_radii(args: &MultiValue, idx: usize, scale: f32) -> [f32; 4] {
     if let Some(Value::Table(tbl)) = args.get(idx) {
         let mut out = [0.0f32; 4];
         for (i, slot) in out.iter_mut().enumerate() {
@@ -130,7 +113,7 @@ fn read_radii(args: &[Value], idx: usize, scale: f32) -> [f32; 4] {
 
 fn resolve_target<'a>(
     mgr: &'a mut WindowManager,
-    args: &[Value],
+    args: &MultiValue,
 ) -> Option<(&'a mut UiDrawList, f32, Option<usize>)> {
     let raw = arg_i32(args, 0, i32::MIN, i32::MAX)?;
     if raw == OFFSCREEN_HANDLE {
@@ -151,18 +134,9 @@ fn lua_window_rect(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let Some(x) = arg_num(&args, 1) else {
-        return vm::nil_err(lua, "invalid x");
-    };
-    let Some(y) = arg_num(&args, 2) else {
-        return vm::nil_err(lua, "invalid y");
-    };
-    let Some(w) = arg_num(&args, 3) else {
-        return vm::nil_err(lua, "invalid width");
-    };
-    let Some(h) = arg_num(&args, 4) else {
-        return vm::nil_err(lua, "invalid height");
+    let (x, y, w, h) = match read_rect(&args) {
+        Ok(rect) => rect,
+        Err(err) => return vm::nil_err(lua, err),
     };
     let (Some(r), Some(g), Some(b)) = (arg_num(&args, 5), arg_num(&args, 6), arg_num(&args, 7))
     else {
@@ -198,18 +172,9 @@ fn lua_window_shadow(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let Some(x) = arg_num(&args, 1) else {
-        return vm::nil_err(lua, "invalid x");
-    };
-    let Some(y) = arg_num(&args, 2) else {
-        return vm::nil_err(lua, "invalid y");
-    };
-    let Some(w) = arg_num(&args, 3) else {
-        return vm::nil_err(lua, "invalid width");
-    };
-    let Some(h) = arg_num(&args, 4) else {
-        return vm::nil_err(lua, "invalid height");
+    let (x, y, w, h) = match read_rect(&args) {
+        Ok(rect) => rect,
+        Err(err) => return vm::nil_err(lua, err),
     };
     let blur = arg_num(&args, 6).unwrap_or(12.0) as f32;
     let spread = arg_num(&args, 7).unwrap_or(0.0) as f32;
@@ -241,18 +206,9 @@ fn lua_window_gradient(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let Some(x) = arg_num(&args, 1) else {
-        return vm::nil_err(lua, "invalid x");
-    };
-    let Some(y) = arg_num(&args, 2) else {
-        return vm::nil_err(lua, "invalid y");
-    };
-    let Some(w) = arg_num(&args, 3) else {
-        return vm::nil_err(lua, "invalid width");
-    };
-    let Some(h) = arg_num(&args, 4) else {
-        return vm::nil_err(lua, "invalid height");
+    let (x, y, w, h) = match read_rect(&args) {
+        Ok(rect) => rect,
+        Err(err) => return vm::nil_err(lua, err),
     };
     let r0 = arg_num(&args, 5).unwrap_or(0.0);
     let g0 = arg_num(&args, 6).unwrap_or(0.0);
@@ -289,7 +245,6 @@ fn lua_window_text(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(x) = arg_num(&args, 1) else {
         return vm::nil_err(lua, "invalid x");
     };
@@ -391,26 +346,14 @@ fn lua_window_svg(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let Some(x) = arg_num(&args, 1) else {
-        return vm::nil_err(lua, "invalid x");
-    };
-    let Some(y) = arg_num(&args, 2) else {
-        return vm::nil_err(lua, "invalid y");
-    };
-    let Some(w) = arg_num(&args, 3) else {
-        return vm::nil_err(lua, "invalid width");
-    };
-    let Some(h) = arg_num(&args, 4) else {
-        return vm::nil_err(lua, "invalid height");
+    let (x, y, w, h) = match read_rect(&args) {
+        Ok(rect) => rect,
+        Err(err) => return vm::nil_err(lua, err),
     };
     let Some(src) = arg_str(&args, 5) else {
         return vm::nil_err(lua, "expected svg source");
     };
-    let r = arg_num(&args, 6).unwrap_or(255.0);
-    let g = arg_num(&args, 7).unwrap_or(255.0);
-    let b = arg_num(&args, 8).unwrap_or(255.0);
-    let a = arg_num(&args, 9).unwrap_or(255.0);
+    let [r, g, b, a] = read_tint(&args, 6);
 
     let assets_rc = Rc::clone(&mgr_rc.borrow().assets);
     let mut assets = assets_rc.borrow_mut();
@@ -459,26 +402,14 @@ fn lua_window_image(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let Some(x) = arg_num(&args, 1) else {
-        return vm::nil_err(lua, "invalid x");
-    };
-    let Some(y) = arg_num(&args, 2) else {
-        return vm::nil_err(lua, "invalid y");
-    };
-    let Some(w) = arg_num(&args, 3) else {
-        return vm::nil_err(lua, "invalid width");
-    };
-    let Some(h) = arg_num(&args, 4) else {
-        return vm::nil_err(lua, "invalid height");
+    let (x, y, w, h) = match read_rect(&args) {
+        Ok(rect) => rect,
+        Err(err) => return vm::nil_err(lua, err),
     };
     let Some(path) = arg_str(&args, 5) else {
         return vm::nil_err(lua, "expected image path");
     };
-    let r = arg_num(&args, 7).unwrap_or(255.0);
-    let g = arg_num(&args, 8).unwrap_or(255.0);
-    let b = arg_num(&args, 9).unwrap_or(255.0);
-    let a = arg_num(&args, 10).unwrap_or(255.0);
+    let [r, g, b, a] = read_tint(&args, 7);
     let fit_opt = arg_str(&args, 11);
 
     let (assets_rc, comp_rc, has_wayland) = {
@@ -572,26 +503,14 @@ fn lua_window_preview(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let Some(x) = arg_num(&args, 1) else {
-        return vm::nil_err(lua, "invalid x");
-    };
-    let Some(y) = arg_num(&args, 2) else {
-        return vm::nil_err(lua, "invalid y");
-    };
-    let Some(w) = arg_num(&args, 3) else {
-        return vm::nil_err(lua, "invalid width");
-    };
-    let Some(h) = arg_num(&args, 4) else {
-        return vm::nil_err(lua, "invalid height");
+    let (x, y, w, h) = match read_rect(&args) {
+        Ok(rect) => rect,
+        Err(err) => return vm::nil_err(lua, err),
     };
     let win_id = arg_str(&args, 5).unwrap_or_default();
     let app_id = arg_str(&args, 6).unwrap_or_default();
     let title = arg_str(&args, 7).unwrap_or_default();
-    let r = arg_num(&args, 9).unwrap_or(255.0);
-    let g = arg_num(&args, 10).unwrap_or(255.0);
-    let b = arg_num(&args, 11).unwrap_or(255.0);
-    let a = arg_num(&args, 12).unwrap_or(255.0);
+    let [r, g, b, a] = read_tint(&args, 9);
     let fit_opt = arg_str(&args, 13);
 
     let comp_rc = Rc::clone(&mgr_rc.borrow().compositor);
@@ -651,26 +570,14 @@ fn lua_window_viewport(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let Some(x) = arg_num(&args, 1) else {
-        return vm::nil_err(lua, "invalid x");
-    };
-    let Some(y) = arg_num(&args, 2) else {
-        return vm::nil_err(lua, "invalid y");
-    };
-    let Some(w) = arg_num(&args, 3) else {
-        return vm::nil_err(lua, "invalid width");
-    };
-    let Some(h) = arg_num(&args, 4) else {
-        return vm::nil_err(lua, "invalid height");
+    let (x, y, w, h) = match read_rect(&args) {
+        Ok(rect) => rect,
+        Err(err) => return vm::nil_err(lua, err),
     };
     let Some(scene_id) = arg_i32(&args, 5, 1, i32::MAX) else {
         return vm::nil_err(lua, "invalid scene");
     };
-    let r = arg_num(&args, 7).unwrap_or(255.0);
-    let g = arg_num(&args, 8).unwrap_or(255.0);
-    let b = arg_num(&args, 9).unwrap_or(255.0);
-    let a = arg_num(&args, 10).unwrap_or(255.0);
+    let [r, g, b, a] = read_tint(&args, 7);
 
     let (scenes_rc, has_wayland) = {
         let mgr = mgr_rc.borrow();
@@ -790,18 +697,9 @@ fn lua_window_push_clip(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let Some(x) = arg_num(&args, 1) else {
-        return vm::nil_err(lua, "invalid x");
-    };
-    let Some(y) = arg_num(&args, 2) else {
-        return vm::nil_err(lua, "invalid y");
-    };
-    let Some(w) = arg_num(&args, 3) else {
-        return vm::nil_err(lua, "invalid width");
-    };
-    let Some(h) = arg_num(&args, 4) else {
-        return vm::nil_err(lua, "invalid height");
+    let (x, y, w, h) = match read_rect(&args) {
+        Ok(rect) => rect,
+        Err(err) => return vm::nil_err(lua, err),
     };
 
     let mut mgr = mgr_rc.borrow_mut();
@@ -824,7 +722,6 @@ fn lua_window_pop_clip(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let mut mgr = mgr_rc.borrow_mut();
     let Some((dl, _, _)) = resolve_target(&mut mgr, &args) else {
         return vm::nil_err(lua, "invalid window");
@@ -838,7 +735,6 @@ fn lua_window_clear(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(raw) = arg_i32(&args, 0, i32::MIN, i32::MAX) else {
         return vm::nil_err(lua, "invalid window");
     };
@@ -863,7 +759,6 @@ fn lua_window_paint(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(raw) = arg_i32(&args, 0, i32::MIN, i32::MAX) else {
         return vm::nil_err(lua, "invalid window");
     };
@@ -886,7 +781,6 @@ fn lua_load_font(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(path) = arg_str(&args, 0) else {
         return vm::nil_err(lua, "expected font path");
     };
@@ -903,7 +797,6 @@ fn lua_measure_text(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(value) = arg_str(&args, 0) else {
         return vm::nil_err(lua, "expected text");
     };
@@ -936,7 +829,6 @@ fn lua_extract_seed(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(path) = arg_str(&args, 0) else {
         return vm::nil_err(lua, "expected image path");
     };
@@ -955,7 +847,6 @@ fn lua_register_pixmap(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(key) = arg_str(&args, 0) else {
         return vm::nil_err(lua, "expected pixmap key");
     };
@@ -990,7 +881,6 @@ fn lua_unregister_pixmap(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(key) = arg_str(&args, 0) else {
         return vm::nil_err(lua, "expected pixmap key");
     };
@@ -1004,7 +894,6 @@ fn lua_capture_output(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(output_name) = arg_str(&args, 0) else {
         return vm::nil_err(lua, "expected output name");
     };
@@ -1042,7 +931,6 @@ fn lua_mosaic_pixmap(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(src_uri) = arg_str(&args, 0) else {
         return vm::nil_err(lua, "expected source uri");
     };
@@ -1083,7 +971,6 @@ fn lua_offscreen_begin(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let scale = arg_num(&args, 0).unwrap_or(1.0) as f32;
     if scale <= 0.0 || scale > 8.0 {
         return vm::nil_err(lua, "invalid scale");
@@ -1109,7 +996,6 @@ fn lua_offscreen_export(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let mut mgr = mgr_rc.borrow_mut();
     let Some(dl) = mgr.offscreen_dl.take() else {
         return vm::nil_err(lua, "no offscreen draw pass");

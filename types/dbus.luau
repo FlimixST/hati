@@ -18,7 +18,6 @@ export type DbusBus = {
     on: (self: DbusBus, sender: string?, path: string?, iface: string?, member: string?, cb: (args: { any }) -> ()) -> () -> (),
     own: (self: DbusBus, name: string) -> (boolean?, string?),
     export: (self: DbusBus, path: string, iface: string, methods: { [string]: DbusMethodSpec }, properties: { [string]: DbusPropertySpec }?) -> (boolean?, string?),
-    add_object: (self: DbusBus, path: string, iface: string, methods: { [string]: DbusMethodSpec }, properties: { [string]: DbusPropertySpec }?) -> (boolean?, string?),
     emit: (self: DbusBus, path: string, iface: string, member: string, signature: string, args: { any }) -> (boolean?, string?),
     emit_properties_changed: (self: DbusBus, path: string, iface: string, names: { string }) -> (boolean?, string?),
 }

@@ -7,8 +7,8 @@ local tree = req("@hati/ui/tree")
 local draw_mod = req("@hati/ui/draw")
 local window_mod = req("@hati/ui/window")
 
-export type Color = color.Color
-export type Box = tree.Box
+export type Color = { number }
+export type Box = { x: number, y: number, w: number, h: number, rx: number, ry: number }
 
 local ui = {}
 
@@ -220,6 +220,22 @@ local function boost_scrollbar_color(color: any, active: boolean): any
     return { color[1], color[2], color[3], math.min(255, math.floor(a * 1.9 + 0.5)) }
 end
 
+local function scroll_states(key: string): (any, any)
+    local scroll = ui.local_state(key .. ":scroll", { offset = 0 })
+    local bar = ui.local_state(key .. ":sb:drag", { active = false, grab = 0, scrollable = false })
+    return scroll, bar
+end
+
+local function animated_offset(key: string, scroll: any, bar: any): number
+    local offset = ui.spring(key .. ":so", scroll.offset, { damping = 1.0, stiffness = 900.0 })
+    return if bar.active then scroll.offset else offset
+end
+
+local function scroll_by(scroll: any, delta: number, limit: number, callback: ((number) -> ())?)
+    scroll.offset = math.clamp(scroll.offset - delta * 36, 0, limit)
+    if callback then callback(scroll.offset) end
+end
+
 local function make_scrollbar(
     sb_key: string,
     horizontal: boolean,
@@ -301,14 +317,11 @@ local function make_scrollbar(
             if content_len <= view_len + 1 then return end
             local max_s = content_len - view_len
             local delta = if horizontal and dx ~= 0 then dx else dy
-            scroll_state.offset = math.clamp(scroll_state.offset - delta * 36, 0, max_s)
-            if on_scroll_cb then
-                on_scroll_cb(scroll_state.offset)
-            end
+            scroll_by(scroll_state, delta, max_s, on_scroll_cb)
         end
     end
 
-    return ui.canvas(props, function(ctx, box)
+    return ui.canvas(props, function(ctx, box: Box)
         local view_len, content_len = get_metrics(box)
         sb_state.scrollable = content_len > view_len + 1
         if not sb_state.scrollable then return end
@@ -335,17 +348,54 @@ local function make_scrollbar(
     end)
 end
 
+local function scroll_frame(
+    p: any, outer: any, inner: any, scroll: any, bar: any,
+    offset: number, horizontal: boolean, content_h: number?
+): any
+    -- Virtual lists know their full height before layout. Other containers measure the child.
+    local function metrics(box: any): (number, number)
+        if content_h ~= nil then return box.h, content_h end
+        local child = inner._box
+        if not child then return 0, 0 end
+        if horizontal then return box.w, child.w end
+        return box.h, child.h
+    end
+
+    outer.clip = true
+    outer.overflow = "hidden"
+    outer.interactive = true
+    outer.on_scroll = function(dy: number, dx: number, node: any)
+        local delta = if horizontal and dx ~= 0 then dx else dy
+        local limit = 0
+        if content_h ~= nil then
+            limit = content_h - outer.height
+        elseif node._box then
+            local view, content = metrics(node._box)
+            limit = content - view
+        end
+        scroll_by(scroll, delta, math.max(0, limit), p.on_scroll)
+    end
+
+    local children: { any } = { inner }
+    if p.scrollbar ~= false and (content_h == nil or content_h > outer.height + 1) then
+        children[2] = make_scrollbar(
+            outer.key .. ":sb", horizontal, scroll, bar, offset,
+            p.scrollbar_color or { 255, 255, 255, 72 },
+            content_h ~= nil or bar.scrollable or bar.active, metrics, p.on_scroll
+        )
+    end
+    return ui.box(outer, children)
+end
+
 function ui.scroll(props: any?, children: any?): any
     local p = props or {}
     local key = p.key or ui.next_key("scroll")
     local horizontal = p.horizontal == true
-    local scroll_state = ui.local_state(key .. ":scroll", { offset = 0 })
-    local sb_state = ui.local_state(key .. ":sb:drag", { active = false, grab = 0, scrollable = false })
+    local scroll_state, sb_state = scroll_states(key)
     if type(p.scroll_to) == "number" then
         scroll_state.offset = math.max(0, p.scroll_to)
     end
-    local spring_offset = ui.spring(key .. ":so", scroll_state.offset, { damping = 1.0, stiffness = 900.0 })
-    local offset = if sb_state.active then scroll_state.offset else spring_offset
+    local offset = animated_offset(key, scroll_state, sb_state)
 
     local inner_style: { [string]: any } = {
         direction = if horizontal then "row" else "column",
@@ -366,7 +416,7 @@ function ui.scroll(props: any?, children: any?): any
 
     local outer_props: { [string]: any } = {}
     for k, v in pairs(p) do
-        if k ~= "gap"
+        if type(k) == "string" and k ~= "gap"
             and k ~= "padding"
             and k ~= "padding_x"
             and k ~= "padding_y"
@@ -377,48 +427,9 @@ function ui.scroll(props: any?, children: any?): any
         end
     end
     outer_props.key = key
-    outer_props.clip = true
-    outer_props.overflow = "hidden"
-    outer_props.interactive = true
-    outer_props.on_scroll = function(dy: number, dx: number, node: any)
-        local delta = if horizontal and dx ~= 0 then dx else dy
-        local box = node._box
-        local child_box = if node.children and node.children[1] then node.children[1]._box else nil
-        local max_scroll = 0
-        if box and child_box then
-            max_scroll = if horizontal
-                then math.max(0, child_box.w - box.w)
-                else math.max(0, child_box.h - box.h)
-        end
-        scroll_state.offset = math.clamp(scroll_state.offset - delta * 36, 0, max_scroll)
-        if p.on_scroll then
-            p.on_scroll(scroll_state.offset)
-        end
-    end
-
-    local scroll_children: { any } = { inner }
-    if p.scrollbar ~= false then
-        local bar_color = p.scrollbar_color or { 255, 255, 255, 72 }
-        scroll_children[2] = make_scrollbar(
-            key .. ":sb",
-            horizontal,
-            scroll_state,
-            sb_state,
-            offset,
-            bar_color,
-            sb_state.scrollable or sb_state.active,
-            function(box: any)
-                local child_box = inner._box
-                if not child_box then return 0, 0 end
-                if horizontal then
-                    return box.w, child_box.w
-                end
-                return box.h, child_box.h
-            end,
-            p.on_scroll
-        )
-    end
-    return ui.box(outer_props, scroll_children)
+    -- Keep the content on the main flex axis so it can exceed the viewport.
+    if horizontal then outer_props.direction = "row" end
+    return scroll_frame(p, outer_props, inner, scroll_state, sb_state, offset, horizontal, nil)
 end
 
 function ui.virtual_list(props: any): any
@@ -426,7 +437,7 @@ function ui.virtual_list(props: any): any
     local key = p.key or ui.next_key("vlist")
     local items = p.items or {}
     local count = #items
-    local height_fn = if type(p.item_height) == "function" then p.item_height else nil
+    local height_fn: ((any, number) -> number?)? = if type(p.item_height) == "function" then p.item_height else nil
     local item_h = if height_fn == nil then math.max(1, p.item_height or 48) else 48
     local gap = p.gap or 0
     local stride = item_h + gap
@@ -473,8 +484,7 @@ function ui.virtual_list(props: any): any
         view_h = p.empty_height or 64
     end
 
-    local scroll_state = ui.local_state(key .. ":scroll", { offset = 0 })
-    local sb_state = ui.local_state(key .. ":sb:drag", { active = false, grab = 0, scrollable = false })
+    local scroll_state, sb_state = scroll_states(key)
     local max_scroll = math.max(0, content_h - view_h)
     scroll_state.offset = math.clamp(scroll_state.offset, 0, max_scroll)
 
@@ -491,8 +501,7 @@ function ui.virtual_list(props: any): any
         track_sel.last = 0
     end
 
-    local spring_offset = ui.spring(key .. ":so", scroll_state.offset, { damping = 1.0, stiffness = 900.0 })
-    local offset = if sb_state.active then scroll_state.offset else spring_offset
+    local offset = animated_offset(key, scroll_state, sb_state)
 
     local visible_children: { any } = {}
     if count == 0 then
@@ -585,35 +594,8 @@ function ui.virtual_list(props: any): any
         bg = p.bg,
         radius = p.radius,
         radii = p.radii,
-        clip = true,
-        overflow = "hidden",
-        interactive = true,
-        on_scroll = function(dy: number)
-            scroll_state.offset = math.clamp(scroll_state.offset - dy * 36, 0, max_scroll)
-            if p.on_scroll then
-                p.on_scroll(scroll_state.offset)
-            end
-        end,
     }
-
-    local scroll_children: { any } = { inner }
-    if p.scrollbar ~= false and content_h > view_h + 1 then
-        local bar_color = p.scrollbar_color or { 255, 255, 255, 72 }
-        scroll_children[2] = make_scrollbar(
-            key .. ":sb",
-            false,
-            scroll_state,
-            sb_state,
-            offset,
-            bar_color,
-            true,
-            function(box: any)
-                return box.h, content_h
-            end,
-            p.on_scroll
-        )
-    end
-    return ui.box(outer_props, scroll_children)
+    return scroll_frame(p, outer_props, inner, scroll_state, sb_state, offset, false, content_h)
 end
 
 function ui.load_font(path: string): (number?, string?)
@@ -687,7 +669,8 @@ local function make_pixmap(uri: string, width: number, height: number): Pixmap
     return setmetatable(handle, PixmapMt) :: any
 end
 
-function PixmapMt:mosaic(
+function PixmapMt.mosaic(
+    self: Pixmap & { _released: boolean },
     x: number,
     y: number,
     w: number,
@@ -732,7 +715,7 @@ function capture.export(
     draw_fn: (draw: any) -> (),
     opts: ExportCanvasOpts?
 ): (boolean, string?)
-    local o = opts or {}
+    local o: ExportCanvasOpts = opts or {}
     local scale = o.scale or 1.0
     local ok_begin, err_begin = native.ui_offscreen_begin(scale)
     if not ok_begin then

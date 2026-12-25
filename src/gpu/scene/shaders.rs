@@ -47,7 +47,6 @@ pub(super) fn lua_register_shader(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -122,7 +121,6 @@ pub(super) fn lua_unregister_shader(
     _lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(shader_id)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
         return ok_bool(false);
     };
@@ -144,7 +142,6 @@ pub(super) fn lua_register_post_shader(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let Some(scene_id) = arg_u32(&args, 0) else {
         return vm::nil_err(lua, "invalid scene");
     };
@@ -196,7 +193,6 @@ pub(super) fn lua_unregister_post_shader(
     _lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(shader_id)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
         return ok_bool(false);
     };
@@ -221,7 +217,6 @@ pub(super) fn lua_node_shader(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     let (Some(scene_id), Some(node_id)) = (arg_u32(&args, 0), arg_u32(&args, 1)) else {
         return vm::nil_err(lua, "invalid arguments");
     };
