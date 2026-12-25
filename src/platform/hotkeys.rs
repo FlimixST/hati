@@ -41,9 +41,29 @@ enum HotkeyHandle {
     Xx(XxHotkeyV1),
 }
 
+enum HotkeySpec {
+    Hyprland {
+        shortcut_id: String,
+        app_id: String,
+        description: String,
+        trigger_description: String,
+    },
+    Xx {
+        trigger: XxTrigger,
+        description: String,
+        app_id: String,
+    },
+}
+
 struct HotkeySlot {
     id: u32,
     handle: HotkeyHandle,
+    spec: HotkeySpec,
+}
+
+/// Snapshot of active hotkey registrations used to roll back a failed script reload.
+pub struct HotkeyBackup {
+    entries: Vec<(u32, HotkeySpec)>,
 }
 
 /// Client-side manager for global hotkeys over `xx-hotkey-v1` and
@@ -110,6 +130,49 @@ impl Hotkeys {
         self.events.clear();
     }
 
+    pub fn take_backup_and_clear(&mut self) -> HotkeyBackup {
+        let mut entries = Vec::with_capacity(self.slots.len());
+        for slot in self.slots.drain(..) {
+            match slot.handle {
+                HotkeyHandle::Hyprland(h) => h.destroy(),
+                HotkeyHandle::Xx(h) => h.destroy(),
+            }
+            entries.push((slot.id, slot.spec));
+        }
+        self.events.clear();
+        HotkeyBackup { entries }
+    }
+
+    pub fn restore_backup(&mut self, backup: HotkeyBackup, qh: &QueueHandle<WaylandState>) {
+        // Drop any partial bindings created by the rejected reload before restoring.
+        self.clear_all();
+        for (id, spec) in backup.entries {
+            let res = match spec {
+                HotkeySpec::Hyprland {
+                    shortcut_id,
+                    app_id,
+                    description,
+                    trigger_description,
+                } => self.register_hyprland_with_id(
+                    id,
+                    &shortcut_id,
+                    &app_id,
+                    &description,
+                    &trigger_description,
+                    qh,
+                ),
+                HotkeySpec::Xx {
+                    trigger,
+                    description,
+                    app_id,
+                } => self.register_xx_with_id(id, trigger, &description, &app_id, qh),
+            };
+            if let Err(err) = res {
+                log::warn!("hotkeys: failed to restore binding {id}: {err}");
+            }
+        }
+    }
+
     pub fn drain_events(&mut self) -> Vec<HotkeyEvent> {
         std::mem::take(&mut self.events)
     }
@@ -122,13 +185,33 @@ impl Hotkeys {
         trigger_description: &str,
         qh: &QueueHandle<WaylandState>,
     ) -> Result<u32, HotkeyError> {
-        let Some(mgr) = self.hypr_mgr.clone() else {
-            return Err(HotkeyError::ProtocolUnavailable);
-        };
         if shortcut_id.is_empty() || app_id.is_empty() {
             return Err(HotkeyError::InvalidArguments);
         }
         let uid = self.alloc_id();
+        self.register_hyprland_with_id(
+            uid,
+            shortcut_id,
+            app_id,
+            description,
+            trigger_description,
+            qh,
+        )?;
+        Ok(uid)
+    }
+
+    fn register_hyprland_with_id(
+        &mut self,
+        uid: u32,
+        shortcut_id: &str,
+        app_id: &str,
+        description: &str,
+        trigger_description: &str,
+        qh: &QueueHandle<WaylandState>,
+    ) -> Result<(), HotkeyError> {
+        let Some(mgr) = self.hypr_mgr.clone() else {
+            return Err(HotkeyError::ProtocolUnavailable);
+        };
         let handle = mgr.register_shortcut(
             shortcut_id.to_string(),
             app_id.to_string(),
@@ -140,8 +223,14 @@ impl Hotkeys {
         self.slots.push(HotkeySlot {
             id: uid,
             handle: HotkeyHandle::Hyprland(handle),
+            spec: HotkeySpec::Hyprland {
+                shortcut_id: shortcut_id.to_string(),
+                app_id: app_id.to_string(),
+                description: description.to_string(),
+                trigger_description: trigger_description.to_string(),
+            },
         });
-        Ok(uid)
+        Ok(())
     }
 
     pub fn register_xx_key(
@@ -294,6 +383,19 @@ impl Hotkeys {
         app_id: &str,
         qh: &QueueHandle<WaylandState>,
     ) -> Result<u32, HotkeyError> {
+        let uid = self.alloc_id();
+        self.register_xx_with_id(uid, trigger, description, app_id, qh)?;
+        Ok(uid)
+    }
+
+    fn register_xx_with_id(
+        &mut self,
+        uid: u32,
+        trigger: XxTrigger,
+        description: &str,
+        app_id: &str,
+        qh: &QueueHandle<WaylandState>,
+    ) -> Result<(), HotkeyError> {
         let Some(mgr) = self.xx_mgr.clone() else {
             return Err(HotkeyError::ProtocolUnavailable);
         };
@@ -304,7 +406,6 @@ impl Hotkeys {
             self.xx_app_id_sent = true;
         }
 
-        let uid = self.alloc_id();
         let handle = mgr.create_hotkey(qh, HotkeySlotData(uid));
         if !description.is_empty() {
             handle.set_description(description.to_string());
@@ -319,8 +420,13 @@ impl Hotkeys {
         self.slots.push(HotkeySlot {
             id: uid,
             handle: HotkeyHandle::Xx(handle),
+            spec: HotkeySpec::Xx {
+                trigger,
+                description: description.to_string(),
+                app_id: app_id.to_string(),
+            },
         });
-        Ok(uid)
+        Ok(())
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -354,6 +460,7 @@ impl Drop for Hotkeys {
     }
 }
 
+#[derive(Clone, Copy)]
 enum XxTrigger {
     Key { keysym: u32, modifiers: XxModifiers },
     Button { button: u32, modifiers: XxModifiers },

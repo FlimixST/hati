@@ -859,6 +859,10 @@ impl ToplevelCapture {
             && self.capture_mgr.is_some()
     }
 
+    pub fn is_streaming(&self) -> bool {
+        self.streaming
+    }
+
     pub fn take_changed_revision(&mut self) -> Option<u64> {
         std::mem::take(&mut self.dirty).then_some(self.ready_revision)
     }

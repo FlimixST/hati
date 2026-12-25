@@ -1028,6 +1028,11 @@ impl WaylandConnection {
         )
     }
 
+    pub fn restore_hotkeys(&mut self, backup: crate::platform::hotkeys::HotkeyBackup) {
+        let qh = self.event_queue.handle();
+        self.state.hotkeys.restore_backup(backup, &qh);
+    }
+
     pub fn capture(&self) -> &ToplevelCapture {
         &self.state.capture
     }

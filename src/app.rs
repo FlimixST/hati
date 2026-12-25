@@ -244,11 +244,25 @@ impl App {
             }
         };
 
-        self.conn.borrow_mut().hotkeys_mut().clear_all();
-        self.conn.borrow_mut().stop_capture_streaming();
+        // Clear live bindings before running the new script so identical combos do not
+        // collide on Wayland, but keep a snapshot to restore if the script fails at runtime.
+        let (hotkey_backup, was_streaming) = {
+            let mut conn = self.conn.borrow_mut();
+            let backup = conn.hotkeys_mut().take_backup_and_clear();
+            let streaming = conn.capture().is_streaming();
+            conn.stop_capture_streaming();
+            (backup, streaming)
+        };
 
         if let Err(err) = next.run_compiled_file(&self.script_path, entry_fn) {
             log::warn!("script reload rejected: {err}");
+            let mut conn = self.conn.borrow_mut();
+            conn.restore_hotkeys(hotkey_backup);
+            if was_streaming {
+                conn.start_capture_streaming();
+            } else {
+                conn.stop_capture_streaming();
+            }
             return;
         }
 
