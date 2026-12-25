@@ -4,27 +4,32 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
+use mani::core::asset::Material;
 use mani::gpu::Device;
 use mani::render3d::{BlendKind, CustomShaderOptions, Renderer};
 use mlua::{Lua, MultiValue, Result as LuaResult, Value};
 
 use crate::runtime::vm;
 
-use super::SceneManager;
 use super::lua_args::*;
+use super::nodes::NodeMaterial;
+use super::{MAX_SHADER_FILE_BYTES, SceneManager, read_to_string_bounded};
 
-fn poll_wgpu_error_scope(device: &wgpu::Device) -> Option<wgpu::Error> {
+const POLL_ITERS_MAX: u32 = 1024;
+
+fn poll_wgpu_error_scope(device: &wgpu::Device) -> Result<Option<wgpu::Error>, &'static str> {
     let mut fut = pin!(device.pop_error_scope());
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    loop {
+    for _ in 0..POLL_ITERS_MAX {
         match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(err) => return err,
+            Poll::Ready(err) => return Ok(err),
             Poll::Pending => {
                 device.poll(wgpu::Maintain::Wait);
             }
         }
     }
+    Err("wgpu error scope did not resolve")
 }
 
 fn shader_source(mgr: &SceneManager, scene_id: u32, raw: String) -> Result<(u8, String), String> {
@@ -36,7 +41,7 @@ fn shader_source(mgr: &SceneManager, scene_id: u32, raw: String) -> Result<(u8, 
     {
         raw
     } else {
-        std::fs::read_to_string(mgr.resolve_path(&raw))
+        read_to_string_bounded(&mgr.resolve_path(&raw), MAX_SHADER_FILE_BYTES)
             .map_err(|err| format!("failed to read shader: {err}"))?
     };
     Ok((scene.msaa_samples, source))
@@ -52,13 +57,21 @@ fn register_validated_shader(
     mgr.with_renderer(msaa, |dev, renderer| {
         dev.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let res = register(dev, renderer);
-        if let Some(err) = poll_wgpu_error_scope(&dev.device) {
-            if let Ok(id) = res {
-                unregister(renderer, id);
+        match poll_wgpu_error_scope(&dev.device) {
+            Ok(Some(err)) => {
+                if let Ok(id) = res {
+                    unregister(renderer, id);
+                }
+                Err(format!("{kind} validation failed: {err}"))
             }
-            return Err(format!("{kind} validation failed: {err}"));
+            Ok(None) => res,
+            Err(timeout_err) => {
+                if let Ok(id) = res {
+                    unregister(renderer, id);
+                }
+                Err(format!("{kind} validation failed: {timeout_err}"))
+            }
         }
-        res
     })?
 }
 
@@ -275,9 +288,17 @@ pub(super) fn lua_node_shader(
         if let Err(err) = mgr.make_model_private(scene_id, node_id) {
             return vm::nil_err(lua, err);
         }
-        let scene = mgr.scenes.get_mut(&scene_id).unwrap();
-        let node = scene.nodes.get_mut(&node_id).unwrap();
+        let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
+            return vm::nil_err(lua, "invalid scene");
+        };
+        let Some(node) = scene.nodes.get_mut(&node_id) else {
+            return vm::nil_err(lua, "invalid node");
+        };
         let mats = Rc::make_mut(&mut node.materials);
+        if mats.is_empty() {
+            // Track slot 0 so has_active_mesh_shader and unregister_shader stay in sync.
+            mats.push(NodeMaterial::from_material(Material::default()));
+        }
         let range = match mat_idx_opt {
             Some(idx) => (idx - 1) as usize..idx as usize,
             None => 0..mats.len(),

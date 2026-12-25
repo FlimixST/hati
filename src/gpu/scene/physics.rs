@@ -40,7 +40,11 @@ impl PhysicsStore {
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.enabled && self.bodies.values().any(|body| body.motion == MotionType::Dynamic)
+        self.enabled
+            && self
+                .bodies
+                .values()
+                .any(|body| body.motion == MotionType::Dynamic)
     }
 
     fn ensure_world(&mut self) -> &mut WorldPhysics {
@@ -202,7 +206,11 @@ fn parse_shape(opts: Option<&Table>, bounds: Bounds, scale: Vec3) -> ShapeDesc {
         "sphere" => {
             let radius = opts
                 .and_then(|t| tbl_f32(t, "radius"))
-                .unwrap_or_else(|| half_from_bounds[0].max(half_from_bounds[1]).max(half_from_bounds[2]))
+                .unwrap_or_else(|| {
+                    half_from_bounds[0]
+                        .max(half_from_bounds[1])
+                        .max(half_from_bounds[2])
+                })
                 .max(0.01);
             ShapeDesc::Sphere { radius }
         }
@@ -354,11 +362,11 @@ pub(super) fn lua_node_body(
         if let Some(lt) = tbl_bool(opts, "lock_tilt") {
             desc.lock_tilt = lt;
         }
-        if let Some(g) = tbl_f32(opts, "group") {
-            desc.collision_group = (g as u32).min(u32::from(u16::MAX)) as u16;
+        if let Some(g) = tbl_u32(opts, "group") {
+            desc.collision_group = g.min(u32::from(u16::MAX)) as u16;
         }
-        if let Some(m) = tbl_f32(opts, "mask") {
-            desc.collision_mask = (m as u32).min(u32::from(u16::MAX)) as u16;
+        if let Some(m) = tbl_u32(opts, "mask") {
+            desc.collision_mask = m.min(u32::from(u16::MAX)) as u16;
         }
     }
 

@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustix::event::epoll::{self, CreateFlags as EpollCreateFlags, EventData, EventFlags};
-use rustix::event::{eventfd, EventfdFlags};
+use rustix::event::{EventfdFlags, eventfd};
 use rustix::io::Errno;
 use rustix::time::{
-    timerfd_create, timerfd_settime, Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags,
-    Timespec,
+    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
+    timerfd_settime,
 };
-use slotmap::{new_key_type, Key, KeyData, SlotMap};
+use slotmap::{Key, KeyData, SlotMap, new_key_type};
 
 new_key_type! {
     pub struct FdToken;
@@ -40,13 +40,8 @@ pub struct ReactorOptions {
 /// Event emitted by the reactor for a registered file descriptor or timer.
 #[derive(Debug, Clone, Copy)]
 pub enum ReactorEvent {
-    Fd {
-        token: FdToken,
-        flags: EventFlags,
-    },
-    Timer {
-        token: TimerToken,
-    },
+    Fd { token: FdToken, flags: EventFlags },
+    Timer { token: TimerToken },
     Wake,
     Signal,
 }
@@ -87,6 +82,8 @@ const SPECIAL_WAKE: u64 = u64::MAX;
 const SPECIAL_TIMER: u64 = u64::MAX - 1;
 const SPECIAL_SIGNAL: u64 = u64::MAX - 2;
 const MAX_TIMER_DELAY: Duration = Duration::from_secs(100 * 365 * 86_400);
+const TIMERS_PER_TICK_MAX: usize = 4096;
+const DRAIN_INTR_MAX: usize = 16;
 
 /// Single-threaded epoll reactor with one multiplexed timerfd and a thread-safe eventfd waker.
 pub struct Reactor {
@@ -133,13 +130,18 @@ impl Reactor {
 
         let (signal_fd, prev_sigmask) = if options.handle_signals {
             let (sfd, prev_mask) = create_signal_fd()?;
-            epoll::add(
+            if let Err(err) = epoll::add(
                 &epoll_fd,
                 &sfd,
                 EventData::new_u64(SPECIAL_SIGNAL),
                 EventFlags::IN,
-            )
-            .map_err(io::Error::from)?;
+            ) {
+                // SAFETY: prev_mask was initialized by pthread_sigmask in create_signal_fd.
+                unsafe {
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
+                }
+                return Err(io::Error::from(err));
+            }
             (Some(sfd), Some(prev_mask))
         } else {
             (None, None)
@@ -174,8 +176,13 @@ impl Reactor {
         self.running = running;
     }
 
-    /// Registers a raw fd with epoll. The caller keeps ownership and must remove it before closing.
-    pub fn add_fd(&mut self, fd: RawFd, flags: EventFlags) -> io::Result<FdToken> {
+    /// Registers a raw fd with epoll.
+    ///
+    /// # Safety
+    /// `fd` must be a valid, open file descriptor that remains open until [`Self::remove_fd`] is
+    /// called for the returned token or this reactor is dropped.
+    pub unsafe fn add_fd(&mut self, fd: RawFd, flags: EventFlags) -> io::Result<FdToken> {
+        assert!(fd >= 0);
         let token = self.fds.insert(FdEntry { fd, flags });
         let data = EventData::new_u64(token.data().as_ffi());
         // SAFETY: caller guarantees fd stays valid until remove_fd.
@@ -215,6 +222,7 @@ impl Reactor {
         let deadline = now
             .checked_add(delay)
             .unwrap_or_else(|| now + MAX_TIMER_DELAY);
+        let interval = interval.map(|d| d.max(Duration::from_nanos(1)));
         let generation = self.next_timer_gen;
         self.next_timer_gen = self.next_timer_gen.wrapping_add(1);
         let token = self.timers.insert(TimerEntry {
@@ -265,8 +273,8 @@ impl Reactor {
         }
 
         let timeout = timeout.map(|d| Timespec {
-            tv_sec: d.as_secs() as i64,
-            tv_nsec: d.subsec_nanos() as i64,
+            tv_sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(d.subsec_nanos()),
         });
 
         let mut buf = [std::mem::MaybeUninit::<epoll::Event>::uninit(); 64];
@@ -318,7 +326,11 @@ impl Reactor {
 
     fn collect_expired_timers(&mut self, out: &mut Vec<ReactorEvent>) {
         let now = Instant::now();
-        while let Some(Reverse(top)) = self.timer_heap.peek().copied() {
+        let mut fired_count = 0usize;
+        while fired_count < TIMERS_PER_TICK_MAX {
+            let Some(Reverse(top)) = self.timer_heap.peek().copied() else {
+                break;
+            };
             let Some(entry) = self.timers.get(top.token) else {
                 self.timer_heap.pop();
                 continue;
@@ -357,6 +369,7 @@ impl Reactor {
                 self.timers.remove(top.token);
             }
             out.push(ReactorEvent::Timer { token: top.token });
+            fired_count += 1;
         }
     }
 
@@ -397,8 +410,8 @@ impl Reactor {
                         tv_nsec: 0,
                     },
                     it_value: Timespec {
-                        tv_sec: rem.as_secs() as i64,
-                        tv_nsec: rem.subsec_nanos() as i64,
+                        tv_sec: i64::try_from(rem.as_secs()).unwrap_or(i64::MAX),
+                        tv_nsec: i64::from(rem.subsec_nanos()),
                     },
                 }
             }
@@ -413,26 +426,26 @@ impl Reactor {
 impl Drop for Reactor {
     fn drop(&mut self) {
         if let Some(prev_mask) = self.prev_sigmask.take() {
-            // SAFETY: prev_mask was initialized by sigprocmask when this reactor blocked signals.
+            // SAFETY: prev_mask was initialized by pthread_sigmask when this reactor blocked signals.
             unsafe {
-                libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
+                libc::pthread_sigmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
             }
         }
     }
 }
 
 fn drain_u64(fd: impl AsFd) -> u64 {
-    let mut total = 0u64;
     let mut buf = [0u8; 8];
     let borrowed = fd.as_fd();
-    loop {
+    // eventfd and timerfd reset their counter on a single 8-byte read.
+    for _ in 0..DRAIN_INTR_MAX {
         match rustix::io::read(borrowed, &mut buf) {
-            Ok(8) => total = total.saturating_add(u64::from_ne_bytes(buf)),
+            Ok(8) => return u64::from_ne_bytes(buf),
             Err(Errno::INTR) => continue,
-            _ => break,
+            _ => return 0,
         }
     }
-    total
+    0
 }
 
 fn create_signal_fd() -> io::Result<(OwnedFd, libc::sigset_t)> {
@@ -445,13 +458,13 @@ fn create_signal_fd() -> io::Result<(OwnedFd, libc::sigset_t)> {
         libc::sigemptyset(&mut mask);
         libc::sigaddset(&mut mask, libc::SIGINT);
         libc::sigaddset(&mut mask, libc::SIGTERM);
-        if libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut prev_mask) != 0 {
+        if libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut prev_mask) != 0 {
             return Err(io::Error::last_os_error());
         }
         let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
         if fd < 0 {
             let err = io::Error::last_os_error();
-            libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
+            libc::pthread_sigmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
             return Err(err);
         }
         Ok((OwnedFd::from_raw_fd(fd), prev_mask))
@@ -503,6 +516,29 @@ mod tests {
         }
         assert!(saw_wake);
         assert_eq!(fired, vec![t1, t2]);
+        assert_eq!(reactor.timer_count(), 0);
+    }
+
+    #[test]
+    fn zero_interval_repeating_timer_is_bounded() {
+        let mut reactor = Reactor::new(ReactorOptions {
+            handle_signals: false,
+        })
+        .expect("reactor init");
+        let token = reactor.add_timer(Duration::ZERO, Some(Duration::ZERO));
+
+        let mut events = Vec::new();
+        reactor
+            .poll(Some(Duration::from_millis(50)), &mut events)
+            .expect("poll");
+
+        let fired = events
+            .iter()
+            .filter(|ev| matches!(ev, ReactorEvent::Timer { token: t } if *t == token))
+            .count();
+        assert!(fired >= 1);
+        assert!(fired <= TIMERS_PER_TICK_MAX);
+        assert!(reactor.cancel_timer(token));
         assert_eq!(reactor.timer_count(), 0);
     }
 }

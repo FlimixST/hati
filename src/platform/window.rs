@@ -1,11 +1,11 @@
 use std::ffi::c_void;
 
+use wayland_client::QueueHandle;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_pointer;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::QueueHandle;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup;
@@ -18,7 +18,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, ZwlrLayerSurfaceV1,
 };
 
-use crate::platform::surface::{Surface, SCALE_BASE};
+use crate::platform::surface::{SCALE_BASE, Surface};
 use crate::platform::types::{
     InputMode, Keyboard, Layer, PopupAlign, PopupPlacement, Position, WindowKind, WindowOptions,
 };
@@ -112,14 +112,18 @@ impl PlatformWindow {
             id,
             kind: WindowKind::Layer,
             output,
-            scale_num: if scale_num == 0 { SCALE_BASE } else { scale_num },
+            scale_num: if scale_num == 0 {
+                SCALE_BASE
+            } else {
+                scale_num
+            },
             surface: Some(surface),
             layer_surface: Some(layer),
             xdg_surface: None,
             xdg_popup: None,
             xdg_toplevel: None,
-            requested_width: options.width as i32,
-            requested_height: options.height as i32,
+            requested_width: i32::try_from(options.width).unwrap_or(i32::MAX),
+            requested_height: i32::try_from(options.height).unwrap_or(i32::MAX),
             width: 0,
             height: 0,
             mapped: true,
@@ -139,16 +143,14 @@ impl PlatformWindow {
         scale_num: u32,
         options: &WindowOptions,
     ) -> Self {
-        let init_w = if options.width > 0 {
-            options.width as i32
-        } else {
-            960
-        };
-        let init_h = if options.height > 0 {
-            options.height as i32
-        } else {
-            640
-        };
+        let init_w = i32::try_from(options.width)
+            .ok()
+            .filter(|&w| w > 0)
+            .unwrap_or(960);
+        let init_h = i32::try_from(options.height)
+            .ok()
+            .filter(|&h| h > 0)
+            .unwrap_or(640);
         let surface = Surface::new(
             id,
             env.compositor,
@@ -173,7 +175,11 @@ impl PlatformWindow {
             id,
             kind: WindowKind::Toplevel,
             output,
-            scale_num: if scale_num == 0 { SCALE_BASE } else { scale_num },
+            scale_num: if scale_num == 0 {
+                SCALE_BASE
+            } else {
+                scale_num
+            },
             surface: Some(surface),
             layer_surface: None,
             xdg_surface: Some(xdg_surface),
@@ -190,9 +196,17 @@ impl PlatformWindow {
         }
     }
 
-    pub fn new_popup(id: usize, scale_num: u32, options: &WindowOptions) -> Result<Self, &'static str> {
-        let req_w = options.width as i32;
-        let req_h = options.height as i32;
+    pub fn new_popup(
+        id: usize,
+        scale_num: u32,
+        options: &WindowOptions,
+    ) -> Result<Self, &'static str> {
+        let Ok(req_w) = i32::try_from(options.width) else {
+            return Err("invalid popup window size");
+        };
+        let Ok(req_h) = i32::try_from(options.height) else {
+            return Err("invalid popup window size");
+        };
         if req_w <= 0 || req_h <= 0 {
             return Err("invalid popup window size");
         }
@@ -200,7 +214,11 @@ impl PlatformWindow {
             id,
             kind: WindowKind::Popup,
             output: None,
-            scale_num: if scale_num == 0 { SCALE_BASE } else { scale_num },
+            scale_num: if scale_num == 0 {
+                SCALE_BASE
+            } else {
+                scale_num
+            },
             surface: None,
             layer_surface: None,
             xdg_surface: None,
@@ -311,11 +329,15 @@ impl PlatformWindow {
     ) {
         match self.kind {
             WindowKind::Popup => {
-                if options.width > 0 {
-                    self.requested_width = options.width as i32;
+                if let Ok(w) = i32::try_from(options.width)
+                    && w > 0
+                {
+                    self.requested_width = w;
                 }
-                if options.height > 0 {
-                    self.requested_height = options.height as i32;
+                if let Ok(h) = i32::try_from(options.height)
+                    && h > 0
+                {
+                    self.requested_height = h;
                 }
             }
             WindowKind::Toplevel => {
@@ -332,8 +354,8 @@ impl PlatformWindow {
                 let Some(layer) = &self.layer_surface else {
                     return;
                 };
-                self.requested_width = options.width as i32;
-                self.requested_height = options.height as i32;
+                self.requested_width = i32::try_from(options.width).unwrap_or(i32::MAX);
+                self.requested_height = i32::try_from(options.height).unwrap_or(i32::MAX);
 
                 let mut anchor = zwlr_layer_surface_v1::Anchor::empty();
                 if options.anchor.top {
@@ -432,6 +454,12 @@ impl PlatformWindow {
         }
     }
 
+    pub fn cancel_frame(&mut self) {
+        if let Some(surface) = &mut self.surface {
+            surface.cancel_frame();
+        }
+    }
+
     pub fn set_pointer_position(&mut self, position: Option<Position>) {
         self.position = position;
         if position.is_none() {
@@ -474,6 +502,12 @@ impl PlatformWindow {
         }
         self.mapped = false;
         self.configured = false;
+    }
+}
+
+impl Drop for PlatformWindow {
+    fn drop(&mut self) {
+        self.destroy();
     }
 }
 

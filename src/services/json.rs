@@ -5,6 +5,7 @@ use crate::runtime::vm;
 use crate::services::lua_to_f64;
 
 const MAX_DEPTH: u32 = 64;
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn create_module(lua: &Lua) -> LuaResult<Table> {
     let table = lua.create_table()?;
@@ -55,6 +56,9 @@ fn write_lua_value(out: &mut Vec<u8>, value: &Value, depth: u32) -> Result<(), &
     if depth >= MAX_DEPTH {
         return Err("JsonTooDeep");
     }
+    if out.len() > MAX_JSON_BYTES {
+        return Err("JsonTooLarge");
+    }
     match value {
         Value::String(s) => write_json_string(out, s)?,
         Value::Table(tbl) => {
@@ -87,9 +91,12 @@ fn write_lua_value(out: &mut Vec<u8>, value: &Value, depth: u32) -> Result<(), &
             }
         }
         Value::Boolean(_) | Value::Integer(_) | Value::Number(_) => {
-            serde_json::to_writer(out, value).map_err(|_| "JsonEncodeFailed")?;
+            serde_json::to_writer(&mut *out, value).map_err(|_| "JsonEncodeFailed")?;
         }
         _ => out.extend_from_slice(b"null"),
+    }
+    if out.len() > MAX_JSON_BYTES {
+        return Err("JsonTooLarge");
     }
     Ok(())
 }
@@ -118,5 +125,33 @@ fn lua_array_len(tbl: &Table) -> Option<usize> {
 
 fn write_json_string(out: &mut Vec<u8>, value: &mlua::String) -> Result<(), &'static str> {
     let text = value.to_str().map_err(|_| "InvalidUtf8")?;
-    serde_json::to_writer(out, &*text).map_err(|_| "JsonEncodeFailed")
+    if out.len().saturating_add(text.len()).saturating_add(2) > MAX_JSON_BYTES {
+        return Err("JsonTooLarge");
+    }
+    serde_json::to_writer(&mut *out, &*text).map_err(|_| "JsonEncodeFailed")?;
+    if out.len() > MAX_JSON_BYTES {
+        return Err("JsonTooLarge");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_rejects_output_over_max_bytes() -> LuaResult<()> {
+        let lua = Lua::new();
+        let chunk = lua.create_string("a".repeat(1024 * 1024))?;
+        let tbl = lua.create_table()?;
+        for i in 1..=17 {
+            tbl.raw_set(i, chunk.clone())?;
+        }
+        let mut out = Vec::new();
+        assert_eq!(
+            write_lua_value(&mut out, &Value::Table(tbl), 0),
+            Err("JsonTooLarge")
+        );
+        Ok(())
+    }
 }

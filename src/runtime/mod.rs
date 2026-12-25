@@ -191,10 +191,7 @@ impl Runtime {
                         }
                     }
                     let mut source = String::new();
-                    if let Err(err) = file
-                        .take(MAX_MODULE_BYTES + 1)
-                        .read_to_string(&mut source)
-                    {
+                    if let Err(err) = file.take(MAX_MODULE_BYTES + 1).read_to_string(&mut source) {
                         return vm::nil_err(lua, module_io_error(&err));
                     }
                     if source.len() as u64 > MAX_MODULE_BYTES {
@@ -248,7 +245,13 @@ impl Runtime {
         })
     }
 
-    pub fn load_file(&mut self, path: &str) -> Result<(), RuntimeError> {
+    pub fn compile_file(&self, path: &str) -> Result<Function, RuntimeError> {
+        let source = std::fs::read_to_string(path)?;
+        let chunk_name = format!("@{path}");
+        Ok(vm::load_chunk(&self.lua, &source, &chunk_name)?)
+    }
+
+    pub fn run_compiled_file(&mut self, path: &str, func: Function) -> Result<(), RuntimeError> {
         let dir = Path::new(path)
             .parent()
             .and_then(|p| p.to_str())
@@ -257,11 +260,13 @@ impl Runtime {
         *self.entry_dir.borrow_mut() = dir.to_string();
         self.assets.borrow_mut().set_base_dir(dir);
 
-        let source = std::fs::read_to_string(path)?;
-        let chunk_name = format!("@{path}");
-        let func = vm::load_chunk(&self.lua, &source, &chunk_name)?;
         let _: Value = func.call(())?;
         Ok(())
+    }
+
+    pub fn load_file(&mut self, path: &str) -> Result<(), RuntimeError> {
+        let func = self.compile_file(path)?;
+        self.run_compiled_file(path, func)
     }
 
     #[cfg(test)]
@@ -289,6 +294,7 @@ impl Runtime {
         self.dbus.pump(&self.lua);
         self.audio.pump(&self.lua);
         SceneManager::pump(&self.scenes, &self.lua);
+        self.lua.expire_registry_values();
     }
 
     pub fn module_paths(&self) -> Vec<String> {
@@ -308,6 +314,7 @@ impl Runtime {
         self.net.shutdown();
         self.fs.shutdown();
         self.windows.borrow_mut().shutdown();
+        self.scenes.borrow_mut().shutdown();
     }
 }
 

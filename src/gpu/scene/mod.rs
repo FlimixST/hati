@@ -36,9 +36,9 @@ use geometry::{lua_add_group, lua_add_mesh, lua_add_primitive};
 use loader::{AsyncLoader, lua_add_model, lua_add_model_async, pump_async_loads};
 use nodes::{
     SceneNode, lua_add_instances, lua_node_bounds, lua_node_clone, lua_node_get_pos,
-    lua_node_get_rot, lua_node_get_scale, lua_node_look_at, lua_node_material,
-    lua_node_materials, lua_node_pos, lua_node_remove, lua_node_rot, lua_node_scale,
-    lua_node_set, lua_node_tint, lua_node_visible,
+    lua_node_get_rot, lua_node_get_scale, lua_node_look_at, lua_node_material, lua_node_materials,
+    lua_node_pos, lua_node_remove, lua_node_rot, lua_node_scale, lua_node_set, lua_node_tint,
+    lua_node_visible,
 };
 use particles::{
     ParticleStore, lua_add_particles, lua_particles_burst, lua_particles_clear,
@@ -60,6 +60,26 @@ use world::{
 
 const MIN_BACKDROP_STEP_SECONDS: f64 = 1.0 / 180.0;
 const MAX_STATIC_MODELS: usize = 16;
+pub(super) const MAX_ASSET_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_SHADER_FILE_BYTES: u64 = 1024 * 1024;
+
+pub(super) fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("failed to stat {}: {err}", path.display()))?;
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "file {} exceeds {} byte limit",
+            path.display(),
+            max_bytes
+        ));
+    }
+    std::fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))
+}
+
+pub(super) fn read_to_string_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let bytes = read_file_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|err| format!("invalid utf-8 in {}: {err}", path.display()))
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct ModelKey {
@@ -145,12 +165,12 @@ impl SceneGpu {
         device: &Device,
         msaa_samples: u8,
     ) -> Result<&mut Renderer, String> {
-        if self.renderer.is_none() {
-            let rt = RenderTarget::new(device, 1, 1, msaa_samples);
-            let renderer = Renderer::new(device, &rt).map_err(|e| e.to_string())?;
-            self.renderer = Some(renderer);
+        if let Some(ref mut renderer) = self.renderer {
+            return Ok(renderer);
         }
-        Ok(self.renderer.as_mut().unwrap())
+        let rt = RenderTarget::new(device, 1, 1, msaa_samples);
+        let renderer = Renderer::new(device, &rt).map_err(|e| e.to_string())?;
+        Ok(self.renderer.insert(renderer))
     }
 
     fn unload_model(&mut self, id: ModelId) {
@@ -413,27 +433,32 @@ pub struct SceneManager {
 
 impl Drop for SceneManager {
     fn drop(&mut self) {
-        let mut gpu = self.gpu.borrow_mut();
-        for scene in self.scenes.values() {
-            scene.release_gpu(&mut gpu);
-        }
+        self.shutdown();
     }
 }
 
 impl SceneInstance {
-    fn release_gpu(&self, gpu: &mut SceneGpu) {
+    pub(super) fn release_gpu(&mut self, gpu: &mut SceneGpu) {
+        if let Some(mut clock) = self.music.take() {
+            clock.unload();
+        }
         for &id in self.owned_model_refs.keys() {
             gpu.unload_model(id);
         }
+        self.owned_model_refs.clear();
         for &id in &self.mesh_shaders {
             gpu.unregister_custom_shader(id);
         }
+        self.mesh_shaders.clear();
         for &id in &self.post_shaders {
             gpu.unregister_post_shader(id);
         }
-        if let Some(id) = self.ibl_id {
+        self.post_shaders.clear();
+        if let Some(id) = self.ibl_id.take() {
             gpu.destroy_ibl(id);
         }
+        self.viewports.clear();
+        self.backdrop_rt = None;
     }
 }
 
@@ -455,6 +480,17 @@ impl SceneManager {
             next_node_id: 1,
             next_light_id: 1,
         }
+    }
+
+    /// Releases all scene GPU resources, audio clocks, async loader state, and the audio engine.
+    pub fn shutdown(&mut self) {
+        let mut gpu = self.gpu.borrow_mut();
+        for scene in self.scenes.values_mut() {
+            scene.release_gpu(&mut gpu);
+        }
+        self.scenes.clear();
+        self.loader.clear();
+        self.audio = None;
     }
 
     pub fn pump(this: &Rc<RefCell<Self>>, lua: &Lua) {
@@ -514,11 +550,11 @@ impl SceneManager {
     }
 
     fn ensure_audio(&mut self) -> Result<&mut AudioEngine, String> {
-        if self.audio.is_none() {
-            let engine = AudioEngine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
-            self.audio = Some(engine);
+        if let Some(ref mut engine) = self.audio {
+            return Ok(engine);
         }
-        Ok(self.audio.as_mut().unwrap())
+        let engine = AudioEngine::new(EngineConfig::default()).map_err(|e| e.to_string())?;
+        Ok(self.audio.insert(engine))
     }
 
     fn resolve_path(&self, raw: &str) -> PathBuf {
@@ -591,8 +627,9 @@ impl SceneManager {
 
         let opaque = scene.clear_color_is_opaque();
         let msaa_samples = scene.msaa_samples;
-        let w = width_px.max(1);
-        let h = height_px.max(1);
+        let max_dim = dev.device.limits().max_texture_dimension_2d.max(1);
+        let w = width_px.clamp(1, max_dim);
+        let h = height_px.clamp(1, max_dim);
 
         let vt_idx = if let Some(idx) = scene
             .viewports
@@ -670,8 +707,9 @@ impl SceneManager {
             SurfaceAlphaMode::Opaque
         };
 
-        let w = size_px[0].max(1);
-        let h = size_px[1].max(1);
+        let max_dim = dev.device.limits().max_texture_dimension_2d.max(1);
+        let w = size_px[0].clamp(1, max_dim);
+        let h = size_px[1].clamp(1, max_dim);
         let mut rt_changed = false;
         let rt = match scene.backdrop_rt.as_mut() {
             Some(rt) => {
@@ -687,9 +725,8 @@ impl SceneManager {
             None => {
                 let mut rt = RenderTarget::new(dev, w, h, msaa_samples);
                 rt.generation = gpu.next_rt_generation();
-                scene.backdrop_rt = Some(rt);
                 rt_changed = true;
-                scene.backdrop_rt.as_mut().unwrap()
+                scene.backdrop_rt.insert(rt)
             }
         };
 
@@ -719,9 +756,11 @@ impl SceneManager {
             }
             scene.last_render_frame = frame_id;
         }
+        let Some(rt) = scene.backdrop_rt.as_ref() else {
+            return Ok(());
+        };
         if rt_changed || scene.backdrop_last_rev != scene.revision {
             renderer.shadows_enabled = scene.shadows_enabled;
-            let rt = scene.backdrop_rt.as_ref().unwrap();
             renderer.render_offscreen(
                 dev,
                 rt,
@@ -732,7 +771,6 @@ impl SceneManager {
             scene.backdrop_last_rev = scene.revision;
         }
 
-        let rt = scene.backdrop_rt.as_ref().unwrap();
         renderer.encode_post_to_view(dev, rt, encoder, back_view, &scene.world, alpha_mode);
         Ok(())
     }
@@ -826,19 +864,24 @@ fn sync_scene_env(
     scene: &mut SceneInstance,
 ) -> Result<(), String> {
     if scene.env_dirty {
+        scene.env_dirty = false;
+        scene.sky_dirty = false;
         if let Some(path) = scene.env_hdr.as_deref() {
+            let had_ibl = scene.ibl_id.is_some();
             let ibl_id = *scene.ibl_id.get_or_insert_with(|| renderer.create_ibl(dev));
-            renderer
-                .load_hdr_ibl(dev, ibl_id, Path::new(path))
-                .map_err(|e| e.to_string())?;
+            if let Err(err) = renderer.load_hdr_ibl(dev, ibl_id, Path::new(path)) {
+                scene.env_hdr = None;
+                if !had_ibl && let Some(new_id) = scene.ibl_id.take() {
+                    renderer.destroy_ibl(new_id);
+                }
+                return Err(err.to_string());
+            }
         } else if scene.world.sky.enabled {
             let ibl_id = *scene.ibl_id.get_or_insert_with(|| renderer.create_ibl(dev));
             renderer.bake_sky_ibl(dev, ibl_id, &scene.world.sky);
         } else if let Some(ibl_id) = scene.ibl_id.take() {
             renderer.destroy_ibl(ibl_id);
         }
-        scene.env_dirty = false;
-        scene.sky_dirty = false;
     } else if scene.sky_dirty {
         scene.sky_dirty = false;
         if scene.env_hdr.is_none() {

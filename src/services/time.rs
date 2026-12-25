@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use mlua::{Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
+use rustix::time::{ClockId, clock_gettime};
 
 use crate::runtime::{Reactor, ReactorEvent, TimerToken, vm};
 use crate::services::{lua_to_f64, next_id, remove_rc_key};
@@ -22,7 +23,13 @@ struct TimeInner {
 }
 
 impl TimeInner {
-    fn schedule(&mut self, lua: &Lua, ms: u32, one_shot: bool, cb: mlua::Function) -> LuaResult<u32> {
+    fn schedule(
+        &mut self,
+        lua: &Lua,
+        ms: u32,
+        one_shot: bool,
+        cb: mlua::Function,
+    ) -> LuaResult<u32> {
         let key = Rc::new(lua.create_registry_value(cb)?);
         let delay = Duration::from_millis(ms as u64);
         let interval = if one_shot { None } else { Some(delay) };
@@ -114,8 +121,8 @@ impl TimeService {
             table.set(
                 "cancel",
                 lua.create_function(move |lua, id: Value| {
-                    if let Some(id) = parse_positive_i32(&id) {
-                        inner_c.borrow_mut().cancel_by_id(lua, id as u32);
+                    if let Some(id) = parse_positive_u32(&id) {
+                        inner_c.borrow_mut().cancel_by_id(lua, id);
                     }
                     Ok(())
                 })?,
@@ -175,7 +182,9 @@ fn lua_schedule(
     let Value::Function(func) = cb else {
         return vm::nil_err(lua, "expected a callback function");
     };
-    let id = inner.borrow_mut().schedule(lua, ms as u32, one_shot, func)?;
+    let id = inner
+        .borrow_mut()
+        .schedule(lua, ms as u32, one_shot, func)?;
     Ok(MultiValue::from_vec(vec![Value::Number(id as f64)]))
 }
 
@@ -187,14 +196,15 @@ fn parse_positive_i32(value: &Value) -> Option<i32> {
     Some(n as i32)
 }
 
-fn monotonic_ms() -> f64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: ts is a valid stack-allocated timespec.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-        return 0.0;
+fn parse_positive_u32(value: &Value) -> Option<u32> {
+    let n = lua_to_f64(value)?;
+    if !n.is_finite() || n.fract() != 0.0 || n < 1.0 || n > u32::MAX as f64 {
+        return None;
     }
+    Some(n as u32)
+}
+
+fn monotonic_ms() -> f64 {
+    let ts = clock_gettime(ClockId::Monotonic);
     (ts.tv_sec as f64) * 1000.0 + (ts.tv_nsec as f64) / 1_000_000.0
 }

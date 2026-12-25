@@ -16,7 +16,10 @@ use crate::runtime::{Waker, vm};
 use super::anim::NodeAnim;
 use super::lua_args::*;
 use super::nodes::{NodeMaterial, NodeTransform, SceneNode};
-use super::{CachedStaticModel, ModelKey, SceneManager};
+use super::{CachedStaticModel, MAX_ASSET_FILE_BYTES, ModelKey, SceneManager, read_file_bounded};
+
+const UPLOAD_BATCH_MAX: usize = 2;
+const PENDING_MAX: usize = 128;
 
 enum LoadedPayload {
     Gltf(Box<mani_gltf::LoadedGltf>),
@@ -78,44 +81,49 @@ impl AsyncLoader {
         }
     }
 
+    pub(super) fn clear(&mut self) {
+        self.pending.clear();
+        self.requests = None;
+        while self.rx.try_recv().is_ok() {}
+    }
+
     fn enqueue(&mut self, request: LoadRequest) -> Result<(), String> {
-        if self.requests.is_none() {
-            let (tx, rx) = bounded::<LoadRequest>(64);
-            for _ in 0..2 {
-                let rx = rx.clone();
-                let results = self.tx.clone();
-                let waker = self.waker.clone();
-                std::thread::Builder::new()
-                    .name("hati-model-load".into())
-                    .spawn(move || {
-                        for req in rx {
-                            if req.active.strong_count() == 0 {
-                                continue;
-                            }
-                            let payload = load_model_cpu(req.path, req.ext, req.physics);
-                            if req.active.strong_count() > 0 {
-                                if results
-                                    .send(LoadResult {
-                                        job_id: req.job_id,
-                                        payload,
-                                    })
-                                    .is_err()
-                                {
-                                    break;
+        let tx = match self.requests.as_ref() {
+            Some(tx) => tx,
+            None => {
+                let (tx, rx) = bounded::<LoadRequest>(64);
+                for _ in 0..2 {
+                    let rx = rx.clone();
+                    let results = self.tx.clone();
+                    let waker = self.waker.clone();
+                    std::thread::Builder::new()
+                        .name("hati-model-load".into())
+                        .spawn(move || {
+                            for req in rx {
+                                if req.active.strong_count() == 0 {
+                                    continue;
                                 }
-                                waker.wake();
+                                let payload = load_model_cpu(req.path, req.ext, req.physics);
+                                if req.active.strong_count() > 0 {
+                                    if results
+                                        .send(LoadResult {
+                                            job_id: req.job_id,
+                                            payload,
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    waker.wake();
+                                }
                             }
-                        }
-                    })
-                    .map_err(|err| err.to_string())?;
+                        })
+                        .map_err(|err| err.to_string())?;
+                }
+                self.requests.insert(tx)
             }
-            self.requests = Some(tx);
-        }
-        self.requests
-            .as_ref()
-            .unwrap()
-            .try_send(request)
-            .map_err(|err| err.to_string())
+        };
+        tx.try_send(request).map_err(|err| err.to_string())
     }
 
     fn alloc_job_id(&mut self) -> u64 {
@@ -204,6 +212,9 @@ fn add_model(
 
     let mut mgr = mgr_rc.borrow_mut();
     let loader = &mut mgr.loader;
+    if loader.pending.len() >= PENDING_MAX {
+        return vm::nil_err(lua, "too many pending async model loads");
+    }
     let job_id = loader.alloc_job_id();
     let job = PendingJob {
         scene_id,
@@ -238,8 +249,7 @@ fn load_model_cpu(
     enable_physics: bool,
 ) -> Result<LoadedPayload, String> {
     if ext == "pmx" {
-        let bytes = std::fs::read(&resolved)
-            .map_err(|err| format!("failed to read {}: {err}", resolved.display()))?;
+        let bytes = read_file_bounded(&resolved, MAX_ASSET_FILE_BYTES)?;
         let pmx = rmmd_pmx::parse(&bytes).map_err(|err| format!("pmx parse failed: {err}"))?;
         let res_dir = resolved
             .parent()
@@ -265,19 +275,34 @@ fn load_model_cpu(
             physics,
         })
     } else {
+        let meta = std::fs::metadata(&resolved)
+            .map_err(|err| format!("failed to stat {}: {err}", resolved.display()))?;
+        if meta.len() > MAX_ASSET_FILE_BYTES {
+            return Err(format!(
+                "file {} exceeds {} byte limit",
+                resolved.display(),
+                MAX_ASSET_FILE_BYTES
+            ));
+        }
         let loaded = mani_gltf::load_file(&resolved).map_err(|err| err.to_string())?;
         Ok(LoadedPayload::Gltf(Box::new(loaded)))
     }
 }
 
 pub(super) fn pump_async_loads(mgr_rc: &Rc<RefCell<SceneManager>>, lua: &Lua) {
-    let mut ready = Vec::new();
+    let mut ready = Vec::with_capacity(UPLOAD_BATCH_MAX);
     {
         let mut mgr = mgr_rc.borrow_mut();
-        while let Ok(res) = mgr.loader.rx.try_recv() {
+        while ready.len() < UPLOAD_BATCH_MAX {
+            let Ok(res) = mgr.loader.rx.try_recv() else {
+                break;
+            };
             if let Some(job) = mgr.loader.pending.remove(&res.job_id) {
                 ready.push((job, res.payload));
             }
+        }
+        if ready.len() == UPLOAD_BATCH_MAX && !mgr.loader.rx.is_empty() {
+            mgr.loader.waker.wake();
         }
     }
 

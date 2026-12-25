@@ -10,6 +10,10 @@ use crate::runtime::vm;
 use super::SceneManager;
 use super::lua_args::*;
 
+const PARTICLES_CAPACITY_MAX: u32 = 100_000;
+const PARTICLES_RATE_MAX: f32 = 100_000.0;
+const PARTICLES_SYSTEMS_MAX: usize = 256;
+
 struct ParticleEntry {
     id: ParticleSystemId,
     rate: f32,
@@ -34,6 +38,10 @@ impl ParticleStore {
 
     pub(super) fn pool(&self) -> &ParticlePool {
         &self.pool
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.handles.len()
     }
 
     pub(super) fn is_active(&self) -> bool {
@@ -93,7 +101,7 @@ impl ParticleStore {
             apply_emitter_opts(&mut cfg, opts);
         }
         if let Some(sys) = self.pool.get_mut(entry.id) {
-            sys.burst(count, cfg);
+            sys.burst(count.min(PARTICLES_CAPACITY_MAX), cfg);
         }
         true
     }
@@ -103,7 +111,7 @@ impl ParticleStore {
             return false;
         };
         if let Some(r) = tbl_f32(opts, "rate") {
-            entry.rate = r.max(0.0);
+            entry.rate = r.clamp(0.0, PARTICLES_RATE_MAX);
         }
         apply_emitter_opts(&mut entry.emitter, opts);
         if let Some(sys) = self.pool.get_mut(entry.id) {
@@ -232,11 +240,14 @@ pub(super) fn lua_add_particles(
 
     let capacity = opts
         .and_then(|t| tbl_f32(t, "capacity"))
-        .map(|v| v.max(1.0) as u32)
+        .map(|v| v.clamp(1.0, PARTICLES_CAPACITY_MAX as f32) as u32)
         .unwrap_or(1024);
     let additive = opts.and_then(|t| tbl_bool(t, "additive")).unwrap_or(true);
     let visible = opts.and_then(|t| tbl_bool(t, "visible")).unwrap_or(true);
-    let rate = opts.and_then(|t| tbl_f32(t, "rate")).unwrap_or(0.0).max(0.0);
+    let rate = opts
+        .and_then(|t| tbl_f32(t, "rate"))
+        .unwrap_or(0.0)
+        .clamp(0.0, PARTICLES_RATE_MAX);
     let mut emitter = EmitterConfig::default();
     if let Some(opts) = opts {
         apply_emitter_opts(&mut emitter, opts);
@@ -246,6 +257,9 @@ pub(super) fn lua_add_particles(
     let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
         return vm::nil_err(lua, "invalid scene");
     };
+    if scene.particles.len() >= PARTICLES_SYSTEMS_MAX {
+        return vm::nil_err(lua, "max particle systems reached");
+    }
     let seed = opts
         .and_then(|t| tbl_num(t, "seed"))
         .filter(|&v| v >= 0.0)
@@ -262,11 +276,9 @@ pub(super) fn lua_particles_burst(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let (Some(scene_id), Some(handle), Some(count)) = (
-        arg_u32(&args, 0),
-        arg_u32(&args, 1),
-        arg_u32(&args, 2),
-    ) else {
+    let (Some(scene_id), Some(handle), Some(count)) =
+        (arg_u32(&args, 0), arg_u32(&args, 1), arg_u32(&args, 2))
+    else {
         return vm::nil_err(lua, "invalid arguments");
     };
     let opts = arg_table(&args, 3);
@@ -287,11 +299,9 @@ pub(super) fn lua_particles_set(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let (Some(scene_id), Some(handle), Some(opts)) = (
-        arg_u32(&args, 0),
-        arg_u32(&args, 1),
-        arg_table(&args, 2),
-    ) else {
+    let (Some(scene_id), Some(handle), Some(opts)) =
+        (arg_u32(&args, 0), arg_u32(&args, 1), arg_table(&args, 2))
+    else {
         return vm::nil_err(lua, "invalid arguments");
     };
     let mut mgr = mgr_rc.borrow_mut();
@@ -359,4 +369,3 @@ pub(super) fn lua_particles_remove(
     scene.bump();
     ok_bool(true)
 }
-

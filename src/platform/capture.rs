@@ -3,7 +3,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use rustix::fs::{ftruncate, memfd_create, MemfdFlags};
+use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
@@ -28,7 +28,7 @@ use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_captu
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 
 use crate::platform::dmabuf::{
-    self, DmaBufBuffer, GbmDevice, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, MAX_MODIFIERS,
+    self, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DmaBufBuffer, GbmDevice, MAX_MODIFIERS,
 };
 use crate::platform::wayland::WaylandState;
 
@@ -133,8 +133,11 @@ impl MappedShm {
         if byte_len == 0 {
             return None;
         }
-        let fd = memfd_create(name, MemfdFlags::CLOEXEC).ok()?;
-        ftruncate(&fd, byte_len as u64).ok()?;
+        let len_u64 = u64::try_from(byte_len).ok()?;
+        let fd = memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).ok()?;
+        ftruncate(&fd, len_u64).ok()?;
+        // Seal against shrinking so a peer cannot trigger SIGBUS on our mmap.
+        fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::SEAL).ok()?;
         // SAFETY: fd is a freshly sized memfd and byte_len > 0.
         let ptr = unsafe {
             libc::mmap(
@@ -256,14 +259,26 @@ impl ShmBuffer {
         };
         self.deinit();
 
-        let stride = width * u32::from(info.bpp);
-        let byte_len = (stride as usize) * (height as usize);
+        let Some(stride) = width.checked_mul(u32::from(info.bpp)) else {
+            return false;
+        };
+        let Some(byte_len) = (stride as usize).checked_mul(height as usize) else {
+            return false;
+        };
+        let (Ok(byte_len_i32), Ok(width_i32), Ok(height_i32), Ok(stride_i32)) = (
+            i32::try_from(byte_len),
+            i32::try_from(width),
+            i32::try_from(height),
+            i32::try_from(stride),
+        ) else {
+            return false;
+        };
         let Some(mapped) = MappedShm::create(c"hati-preview", byte_len) else {
             return false;
         };
 
-        let pool = shm.create_pool(mapped.fd().as_fd(), byte_len as i32, qh, ());
-        let wl_buf = pool.create_buffer(0, width as i32, height as i32, stride as i32, fmt, qh, ());
+        let pool = shm.create_pool(mapped.fd().as_fd(), byte_len_i32, qh, ());
+        let wl_buf = pool.create_buffer(0, width_i32, height_i32, stride_i32, fmt, qh, ());
 
         self.mapped = Some(mapped);
         self.pool = Some(pool);
@@ -282,6 +297,37 @@ impl ShmBuffer {
 impl Drop for ShmBuffer {
     fn drop(&mut self) {
         self.deinit();
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct WindowBitset([u64; 4]);
+
+impl WindowBitset {
+    const MAX_WINDOWS: usize = 256;
+
+    fn set(&mut self, idx: usize) {
+        if idx < Self::MAX_WINDOWS {
+            self.0[idx / 64] |= 1u64 << (idx % 64);
+        }
+    }
+
+    fn contains(&self, idx: usize) -> bool {
+        idx < Self::MAX_WINDOWS && (self.0[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    fn clear(&mut self, idx: usize) {
+        if idx < Self::MAX_WINDOWS {
+            self.0[idx / 64] &= !(1u64 << (idx % 64));
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0 == [0; 4]
+    }
+
+    fn clear_all(&mut self) {
+        self.0 = [0; 4];
     }
 }
 
@@ -322,7 +368,7 @@ pub struct CaptureSlot {
     has_front: bool,
 
     pub consumed: bool,
-    drawn_windows: u64,
+    drawn_windows: WindowBitset,
     dmabuf_formats_in_batch: bool,
     shm_formats_in_batch: bool,
     constraints_dirty: bool,
@@ -379,7 +425,7 @@ impl Default for CaptureSlot {
             capture_idx: 0,
             has_front: false,
             consumed: false,
-            drawn_windows: 0,
+            drawn_windows: WindowBitset::default(),
             dmabuf_formats_in_batch: false,
             shm_formats_in_batch: false,
             constraints_dirty: false,
@@ -482,7 +528,7 @@ impl CaptureSlot {
             if front.width == 0 || front.height == 0 {
                 return None;
             }
-            let byte_len = (front.stride as usize) * (front.height as usize);
+            let byte_len = (front.stride as usize).checked_mul(front.height as usize)?;
             if mapped.len() < byte_len {
                 return None;
             }
@@ -529,12 +575,13 @@ impl CaptureSlot {
         }
 
         if self.gpu_dirty {
-            let byte_len = (front_stride as usize) * (front_h as usize);
+            let byte_len = (front_stride as usize).checked_mul(front_h as usize)?;
             let mapped = self.shm_buffers[self.front_idx].mapped_slice()?;
             let tex = self.gpu_tex.as_ref()?;
             let (upload_slice, upload_stride) = if front_bpp == 3 {
-                let pixel_count = (front_w as usize) * (front_h as usize);
-                let dst_len = pixel_count * 4;
+                let pixel_count = (front_w as usize).checked_mul(front_h as usize)?;
+                let dst_len = pixel_count.checked_mul(4)?;
+                let upload_stride = front_w.checked_mul(4)?;
                 if self.upload_buf.len() < dst_len {
                     self.upload_buf.resize(dst_len, 255);
                 }
@@ -547,7 +594,7 @@ impl CaptureSlot {
                     dst[d + 2] = mapped[s + 2];
                     dst[d + 3] = 255;
                 }
-                (&self.upload_buf[..dst_len], front_w * 4)
+                (&self.upload_buf[..dst_len], upload_stride)
             } else {
                 (&mapped[..byte_len], front_stride)
             };
@@ -586,10 +633,7 @@ impl CaptureSlot {
 
     pub fn mark_drawn_by_window(&mut self, window_index: Option<usize>) {
         let Some(idx) = window_index else { return };
-        if idx >= 64 {
-            return;
-        }
-        self.drawn_windows |= 1u64 << idx;
+        self.drawn_windows.set(idx);
     }
 
     fn pick_free_dmabuf_index(&self) -> usize {
@@ -683,7 +727,7 @@ impl CaptureSlot {
         self.active_backend = BufferBackend::None;
         self.capture_backend = BufferBackend::None;
         self.consumed = false;
-        self.drawn_windows = 0;
+        self.drawn_windows.clear_all();
     }
 
     fn handle_capture_failure(&mut self, streaming: bool) {
@@ -702,9 +746,12 @@ impl CaptureSlot {
         buf: CaptureFrameBuffer<'_>,
         qh: &QueueHandle<WaylandState>,
     ) {
+        let (Ok(w_i32), Ok(h_i32)) = (i32::try_from(buf.width), i32::try_from(buf.height)) else {
+            return;
+        };
         let frame = session.create_frame(qh, slot_idx);
         frame.attach_buffer(buf.wl_buf);
-        frame.damage_buffer(0, 0, buf.width as i32, buf.height as i32);
+        frame.damage_buffer(0, 0, w_i32, h_i32);
         frame.capture();
 
         self.frame = Some(frame);
@@ -784,17 +831,6 @@ impl ToplevelCapture {
             dmabuf::query_vulkan_dmabuf_modifiers(device, wgpu::TextureFormat::Bgra8Unorm);
         self.vk_rgba_mods =
             dmabuf::query_vulkan_dmabuf_modifiers(device, wgpu::TextureFormat::Rgba8Unorm);
-    }
-
-    fn vulkan_modifiers_for(&self, format: wgpu::TextureFormat) -> Option<&[u64]> {
-        if !self.has_gpu_device {
-            return None;
-        }
-        match format {
-            wgpu::TextureFormat::Bgra8Unorm => Some(&self.vk_bgra_mods),
-            wgpu::TextureFormat::Rgba8Unorm => Some(&self.vk_rgba_mods),
-            _ => Some(&[]),
-        }
     }
 
     pub fn bind_toplevel_list(&mut self, list: ExtForeignToplevelListV1) {
@@ -883,31 +919,23 @@ impl ToplevelCapture {
     }
 
     pub fn commit_rendered_previews(&mut self, window_index: usize) {
-        if window_index >= 64 {
-            return;
-        }
-        let bit = 1u64 << window_index;
         for slot in &mut self.slots {
-            if slot.handle.is_none() || (slot.drawn_windows & bit) == 0 {
+            if slot.handle.is_none() || !slot.drawn_windows.contains(window_index) {
                 continue;
             }
-            slot.drawn_windows &= !bit;
-            if slot.drawn_windows == 0 {
+            slot.drawn_windows.clear(window_index);
+            if slot.drawn_windows.is_empty() {
                 slot.consumed = true;
             }
         }
     }
 
     pub fn clear_window_previews(&mut self, window_index: usize) {
-        if window_index >= 64 {
-            return;
-        }
-        let bit = 1u64 << window_index;
         for slot in &mut self.slots {
             if slot.handle.is_none() {
                 continue;
             }
-            slot.drawn_windows &= !bit;
+            slot.drawn_windows.clear(window_index);
         }
     }
 
@@ -1014,10 +1042,7 @@ impl ToplevelCapture {
         None
     }
 
-    pub(crate) fn find_slot_by_handle(
-        &self,
-        handle: &ExtForeignToplevelHandleV1,
-    ) -> Option<usize> {
+    pub(crate) fn find_slot_by_handle(&self, handle: &ExtForeignToplevelHandleV1) -> Option<usize> {
         let target_id = handle.id();
         self.slots
             .iter()
@@ -1134,9 +1159,15 @@ impl ToplevelCapture {
                 }
             }
             ext_image_copy_capture_session_v1::Event::DmabufFormat { format, modifiers } => {
-                let vk_mods: Option<Vec<u64>> = dmabuf::format_info(format)
-                    .and_then(|info| self.vulkan_modifiers_for(info.wgpu_format))
-                    .map(|slice| slice.to_vec());
+                let vk_mods: Option<&[u64]> = if !self.has_gpu_device {
+                    None
+                } else {
+                    dmabuf::format_info(format).map(|info| match info.wgpu_format {
+                        wgpu::TextureFormat::Bgra8Unorm => self.vk_bgra_mods.as_slice(),
+                        wgpu::TextureFormat::Rgba8Unorm => self.vk_rgba_mods.as_slice(),
+                        _ => &[][..],
+                    })
+                };
                 let slot = &mut self.slots[slot_idx];
                 if !slot.dmabuf_formats_in_batch {
                     slot.dmabuf_formats_in_batch = true;
@@ -1145,7 +1176,7 @@ impl ToplevelCapture {
                     slot.dmabuf_modifiers.clear();
                     slot.dmabuf_has_linear = false;
                 }
-                record_dmabuf_format(slot, format, &modifiers, vk_mods.as_deref());
+                record_dmabuf_format(slot, format, &modifiers, vk_mods);
             }
             ext_image_copy_capture_session_v1::Event::Done => {
                 self.slots[slot_idx].dmabuf_formats_in_batch = false;
@@ -1153,8 +1184,7 @@ impl ToplevelCapture {
                 if self.slots[slot_idx].frame.is_some() {
                     let size_changed = self.slots[slot_idx].buf_width
                         != self.slots[slot_idx].in_flight_width
-                        || self.slots[slot_idx].buf_height
-                            != self.slots[slot_idx].in_flight_height;
+                        || self.slots[slot_idx].buf_height != self.slots[slot_idx].in_flight_height;
                     if size_changed && self.streaming {
                         if !self.restart_session_keep_front(slot_idx, qh) {
                             self.slots[slot_idx].schedule_restart();
@@ -1219,6 +1249,9 @@ impl ToplevelCapture {
                 slot.retry_count = 0;
                 slot.retry_after = None;
                 slot.needs_restart = false;
+                if !self.streaming {
+                    slot.release_session_keep_front();
+                }
                 self.ready_revision = self.ready_revision.wrapping_add(1);
                 self.dirty = true;
             }
@@ -1342,7 +1375,10 @@ impl ToplevelCapture {
     }
 
     fn submit_capture_frame(&mut self, slot_idx: usize, qh: &QueueHandle<WaylandState>) {
-        let (w, h) = (self.slots[slot_idx].buf_width, self.slots[slot_idx].buf_height);
+        let (w, h) = (
+            self.slots[slot_idx].buf_width,
+            self.slots[slot_idx].buf_height,
+        );
         if w == 0 || h == 0 || w > MAX_CAPTURE_DIM_PX || h > MAX_CAPTURE_DIM_PX {
             self.slots[slot_idx].handle_capture_failure(self.streaming);
             return;
@@ -1404,13 +1440,25 @@ impl ToplevelCapture {
         let linear_only = slot.dmabuf_linear_only;
         let width = slot.buf_width;
         let height = slot.buf_height;
-        let mods = slot.dmabuf_modifiers.clone();
 
         let back = &mut slot.dmabuf_buffers[capture_idx];
-        if !back.matches(width, height, drm_format, linear_only)
-            && !back.allocate(gbm, &dmabuf_mgr, width, height, drm_format, &mods, linear_only, qh)
-        {
-            return false;
+        if !back.matches(width, height, drm_format, linear_only) {
+            if !back.allocate(
+                gbm,
+                &dmabuf_mgr,
+                width,
+                height,
+                drm_format,
+                &slot.dmabuf_modifiers,
+                linear_only,
+                qh,
+            ) {
+                return false;
+            }
+        } else {
+            // Drop cached Vulkan/wgpu import before the compositor overwrites this DMA-BUF
+            // so the next acquire_texture_view re-imports with PREINITIALIZED and a fresh barrier.
+            back.release_gpu();
         }
 
         let Some(wl_buf) = back.wl_buffer.clone() else {

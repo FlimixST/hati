@@ -32,7 +32,7 @@ pub(super) fn lua_destroy(
         return ok_bool(false);
     };
     let mut mgr = mgr_rc.borrow_mut();
-    let Some(scene) = mgr.scenes.remove(&scene_id) else {
+    let Some(mut scene) = mgr.scenes.remove(&scene_id) else {
         return ok_bool(false);
     };
     mgr.loader.cancel_scene(scene_id, lua);
@@ -107,6 +107,7 @@ pub(super) fn lua_set_music(
     }
     clock.set_volume(volume);
     if let Err(err) = clock.play() {
+        clock.unload();
         return vm::nil_err(lua, err.to_string());
     }
     if let Some(scene) = mgr.scenes.get_mut(&scene_id) {
@@ -232,7 +233,7 @@ pub(super) fn lua_set_sky(
             scene.world.sky.ground_color = c;
         }
         if let Some(v) = tbl_f32(opts, "sun_disk") {
-            scene.world.sky.sun_disk_size = v;
+            scene.world.sky.sun_disk_size = v.max(0.0);
         }
         if let Some(v) = tbl_f32(opts, "ibl") {
             scene.world.sky.ibl_intensity = v.max(0.0);
@@ -386,13 +387,14 @@ pub(super) fn lua_set_fog(
             scene.world.fog.color = c;
         }
         if let Some(s) = tbl_f32(opts, "near") {
-            scene.world.fog.start = s.max(0.0);
+            scene.world.fog.start = s.clamp(0.0, 1e6);
         }
         if let Some(e) = tbl_f32(opts, "far") {
-            scene.world.fog.end = e.max(0.0);
+            scene.world.fog.end = e.clamp(0.0, 1e9);
         }
-        if scene.world.fog.end < scene.world.fog.start + 0.01 {
-            scene.world.fog.end = scene.world.fog.start + 0.01;
+        let min_end = scene.world.fog.start * (1.0 + 1e-4) + 0.01;
+        if scene.world.fog.end < min_end {
+            scene.world.fog.end = min_end;
         }
         if let Some(d) = tbl_f32(opts, "density") {
             scene.world.fog.density = d.max(0.0);

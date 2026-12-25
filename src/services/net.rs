@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use mlua::{Lua, RegistryKey, Result as LuaResult, Table, Value};
 use ureq::Agent;
 
@@ -16,6 +16,8 @@ const WORKER_COUNT: usize = 4;
 const MAX_IN_FLIGHT: usize = 16;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const MAX_TIMEOUT_MS: u64 = 120_000;
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(250);
 
 struct RequestSpec {
     method: HttpMethod,
@@ -72,6 +74,7 @@ struct NetInner {
     closed: bool,
     job_tx: Option<Sender<RequestJob>>,
     done_rx: Option<Receiver<Completed>>,
+    exit_rx: Option<Receiver<()>>,
     workers: Vec<JoinHandle<()>>,
     callbacks: HashMap<u64, RegistryKey>,
     next_id: u64,
@@ -87,7 +90,8 @@ impl NetInner {
         }
 
         let (job_tx, job_rx) = crossbeam_channel::bounded::<RequestJob>(MAX_IN_FLIGHT);
-        let (done_tx, done_rx) = crossbeam_channel::unbounded::<Completed>();
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<Completed>(MAX_IN_FLIGHT * 2);
+        let (exit_tx, exit_rx) = crossbeam_channel::bounded::<()>(1);
 
         let config = Agent::config_builder()
             .http_status_as_error(false)
@@ -101,10 +105,13 @@ impl NetInner {
             let tx = done_tx.clone();
             let waker_c = self.waker.clone();
             let agent_c = agent.clone();
+            let exit_c = exit_tx.clone();
             match thread::Builder::new()
                 .name(format!("hati-net-{idx}"))
-                .spawn(move || worker_loop(agent_c, rx, tx, waker_c))
-            {
+                .spawn(move || {
+                    let _exit_guard = exit_c;
+                    worker_loop(agent_c, rx, tx, waker_c);
+                }) {
                 Ok(handle) => workers.push(handle),
                 Err(err) => {
                     log::error!("net worker spawn: {err}");
@@ -112,12 +119,14 @@ impl NetInner {
                 }
             }
         }
+        drop(exit_tx);
         if workers.is_empty() {
             return Err("NetSpawnFailed");
         }
 
         self.job_tx = Some(job_tx);
         self.done_rx = Some(done_rx);
+        self.exit_rx = Some(exit_rx);
         self.workers = workers;
         Ok(())
     }
@@ -156,22 +165,43 @@ impl NetInner {
         }
     }
 
-    fn take_workers_and_close(&mut self) -> Vec<JoinHandle<()>> {
+    fn take_workers_and_close(&mut self) -> (Vec<JoinHandle<()>>, Option<Receiver<()>>) {
         self.closed = true;
         self.job_tx.take();
         self.callbacks.clear();
         if let Some(done_rx) = self.done_rx.take() {
             while done_rx.try_recv().is_ok() {}
         }
-        std::mem::take(&mut self.workers)
+        (std::mem::take(&mut self.workers), self.exit_rx.take())
+    }
+}
+
+fn join_workers_bounded(workers: Vec<JoinHandle<()>>, exit_rx: Option<Receiver<()>>) {
+    if workers.is_empty() {
+        return;
+    }
+    if let Some(rx) = exit_rx {
+        match rx.recv_timeout(SHUTDOWN_WAIT) {
+            Err(RecvTimeoutError::Disconnected) => {}
+            _ => {
+                // Workers are stuck in blocking HTTP I/O; detach instead of hanging shell exit.
+                log::warn!(
+                    "net shutdown timed out with {} worker(s) active",
+                    workers.len()
+                );
+                return;
+            }
+        }
+    }
+    for handle in workers {
+        let _ = handle.join();
     }
 }
 
 impl Drop for NetInner {
     fn drop(&mut self) {
-        for handle in self.take_workers_and_close() {
-            let _ = handle.join();
-        }
+        let (workers, exit_rx) = self.take_workers_and_close();
+        join_workers_bounded(workers, exit_rx);
     }
 }
 
@@ -188,6 +218,7 @@ impl NetService {
                 closed: false,
                 job_tx: None,
                 done_rx: None,
+                exit_rx: None,
                 workers: Vec::new(),
                 callbacks: HashMap::new(),
                 next_id: 1,
@@ -314,19 +345,12 @@ impl NetService {
     }
 
     pub fn shutdown(&self) {
-        let workers = self.inner.borrow_mut().take_workers_and_close();
-        for handle in workers {
-            let _ = handle.join();
-        }
+        let (workers, exit_rx) = self.inner.borrow_mut().take_workers_and_close();
+        join_workers_bounded(workers, exit_rx);
     }
 }
 
-fn worker_loop(
-    agent: Agent,
-    rx: Receiver<RequestJob>,
-    tx: Sender<Completed>,
-    waker: Waker,
-) {
+fn worker_loop(agent: Agent, rx: Receiver<RequestJob>, tx: Sender<Completed>, waker: Waker) {
     while let Ok(job) = rx.recv() {
         let result = execute_job(&agent, job);
         if tx.send(result).is_ok() {
@@ -385,7 +409,10 @@ fn execute_job(agent: &Agent, job: RequestJob) -> Completed {
 
     let status = resp.status().as_u16();
     let mut body = Vec::new();
-    let mut reader = resp.body_mut().as_reader().take((MAX_BODY_BYTES + 1) as u64);
+    let mut reader = resp
+        .body_mut()
+        .as_reader()
+        .take((MAX_BODY_BYTES + 1) as u64);
     if let Err(err) = reader.read_to_end(&mut body) {
         return Completed {
             id: job.id,
@@ -433,5 +460,6 @@ fn read_timeout(opts: &Table) -> Option<Duration> {
     if !ms.is_finite() || ms <= 0.0 {
         return None;
     }
-    Some(Duration::from_millis(ms as u64))
+    let clamped = (ms.min(MAX_TIMEOUT_MS as f64)) as u64;
+    Some(Duration::from_millis(clamped))
 }

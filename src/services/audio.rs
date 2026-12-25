@@ -2,13 +2,13 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
-use mlua::{
-    Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value as LuaValue,
-};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
+use mlua::{Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value as LuaValue};
 use pipewire as pw;
 use pipewire::spa;
 use pw::channel as pw_channel;
@@ -32,7 +32,9 @@ use crate::services::{lua_to_f64, lua_to_i64, next_id_u64, remove_rc_key};
 
 pub const VOLUME_MAX: u16 = 500;
 const CHANNELS_MAX: usize = 64;
+const EVT_CHANNEL_CAP: usize = 512;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+const CONNECT_BACKOFF: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -123,6 +125,7 @@ struct AudioInner {
     waker: Waker,
     requested: bool,
     connected: bool,
+    last_connect_attempt: Option<Instant>,
     cmd_tx: Option<pw_channel::Sender<PwCmd>>,
     evt_rx: Option<Receiver<PwEvent>>,
     thread: Option<JoinHandle<()>>,
@@ -143,16 +146,25 @@ impl AudioInner {
         if self.connected || self.thread.is_some() {
             return;
         }
+        if self
+            .last_connect_attempt
+            .is_some_and(|t| t.elapsed() < CONNECT_BACKOFF)
+        {
+            return;
+        }
+        self.last_connect_attempt = Some(Instant::now());
 
         let (cmd_tx, cmd_rx) = pw_channel::channel::<PwCmd>();
-        let (evt_tx, evt_rx) = unbounded::<PwEvent>();
-        let (ready_tx, ready_rx) = unbounded::<Result<(), String>>();
+        let (evt_tx, evt_rx) = bounded::<PwEvent>(EVT_CHANNEL_CAP);
+        let (ready_tx, ready_rx) = bounded::<Result<(), String>>(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_c = Arc::clone(&cancelled);
         let waker = self.waker.clone();
 
         let handle = match thread::Builder::new()
             .name("hati-pw".to_string())
             .spawn(move || {
-                run_pw_thread(cmd_rx, evt_tx, waker, ready_tx);
+                run_pw_thread(cmd_rx, evt_tx, waker, ready_tx, cancelled_c);
             }) {
             Ok(h) => h,
             Err(err) => {
@@ -164,6 +176,7 @@ impl AudioInner {
 
         match ready_rx.recv_timeout(CONNECT_TIMEOUT) {
             Ok(Ok(())) => {
+                self.last_connect_attempt = None;
                 self.requested = true;
                 self.connected = true;
                 self.cmd_tx = Some(cmd_tx);
@@ -180,6 +193,7 @@ impl AudioInner {
             }
             Err(RecvTimeoutError::Timeout) => {
                 self.requested = false;
+                cancelled.store(true, Ordering::Release);
                 log::info!("audio: PipeWire connect timeout");
                 let _ = cmd_tx.send(PwCmd::Shutdown);
             }
@@ -452,6 +466,7 @@ impl AudioService {
                 waker,
                 requested: false,
                 connected: false,
+                last_connect_attempt: None,
                 cmd_tx: None,
                 evt_rx: None,
                 thread: None,
@@ -507,8 +522,11 @@ impl AudioService {
             tbl.set(
                 "adjust_volume",
                 lua.create_function(
-                    move |lua, (delta, limit): (Option<f64>, Option<f64>)| -> LuaResult<MultiValue> {
-                        let Some(delta) = parse_int_arg(delta, -(VOLUME_MAX as i32), VOLUME_MAX as i32)
+                    move |lua,
+                          (delta, limit): (Option<f64>, Option<f64>)|
+                          -> LuaResult<MultiValue> {
+                        let Some(delta) =
+                            parse_int_arg(delta, -(VOLUME_MAX as i32), VOLUME_MAX as i32)
                         else {
                             return vm::nil_err(lua, "expected volume delta");
                         };
@@ -526,39 +544,37 @@ impl AudioService {
             let inner_c = Rc::clone(&inner);
             tbl.set(
                 "watch",
-                lua.create_function(
-                    move |lua, cb: Option<Function>| -> LuaResult<MultiValue> {
-                        let Some(cb) = cb else {
-                            return vm::nil_err(lua, "expected callback");
-                        };
-                        let key = Rc::new(lua.create_registry_value(cb.clone())?);
-                        let (watcher_id, snap) = {
-                            let mut st = inner_c.borrow_mut();
-                            st.ensure_connected();
-                            st.drain_events();
-                            let id = next_id_u64(&mut st.next_watcher_id);
-                            st.watchers.push(WatcherEntry { id, key });
-                            (id, st.snapshot())
-                        };
+                lua.create_function(move |lua, cb: Option<Function>| -> LuaResult<MultiValue> {
+                    let Some(cb) = cb else {
+                        return vm::nil_err(lua, "expected callback");
+                    };
+                    let key = Rc::new(lua.create_registry_value(cb.clone())?);
+                    let (watcher_id, snap) = {
+                        let mut st = inner_c.borrow_mut();
+                        st.ensure_connected();
+                        st.drain_events();
+                        let id = next_id_u64(&mut st.next_watcher_id);
+                        st.watchers.push(WatcherEntry { id, key });
+                        (id, st.snapshot())
+                    };
 
-                        if let Ok(tbl) = snapshot_to_lua(lua, snap)
-                            && let Err(err) = cb.call::<()>(tbl)
-                        {
-                            log::error!("audio.watch: {err}");
+                    if let Ok(tbl) = snapshot_to_lua(lua, snap)
+                        && let Err(err) = cb.call::<()>(tbl)
+                    {
+                        log::error!("audio.watch: {err}");
+                    }
+
+                    let inner_unsub = Rc::clone(&inner_c);
+                    let unsub = lua.create_function(move |lua, ()| {
+                        let mut st = inner_unsub.borrow_mut();
+                        if let Some(pos) = st.watchers.iter().position(|w| w.id == watcher_id) {
+                            let entry = st.watchers.remove(pos);
+                            remove_rc_key(lua, entry.key);
                         }
-
-                        let inner_unsub = Rc::clone(&inner_c);
-                        let unsub = lua.create_function(move |lua, ()| {
-                            let mut st = inner_unsub.borrow_mut();
-                            if let Some(pos) = st.watchers.iter().position(|w| w.id == watcher_id) {
-                                let entry = st.watchers.remove(pos);
-                                remove_rc_key(lua, entry.key);
-                            }
-                            Ok(())
-                        })?;
-                        Ok(MultiValue::from_vec(vec![LuaValue::Function(unsub)]))
-                    },
-                )?,
+                        Ok(())
+                    })?;
+                    Ok(MultiValue::from_vec(vec![LuaValue::Function(unsub)]))
+                })?,
             )?;
         }
 
@@ -587,47 +603,44 @@ impl AudioService {
             let inner_c = Rc::clone(&inner);
             tbl.set(
                 "watch_mixer",
-                lua.create_function(
-                    move |lua, cb: Option<Function>| -> LuaResult<MultiValue> {
-                        let Some(cb) = cb else {
-                            return vm::nil_err(lua, "expected callback");
-                        };
-                        let key = Rc::new(lua.create_registry_value(cb.clone())?);
-                        let (watcher_id, loaded, ds, dsrc, nodes) = {
-                            let mut st = inner_c.borrow_mut();
-                            st.ensure_connected();
-                            st.drain_events();
-                            let id = next_id_u64(&mut st.next_watcher_id);
-                            st.mixer_watchers.push(WatcherEntry { id, key });
-                            (
-                                id,
-                                st.connected,
-                                st.default_sink.clone(),
-                                st.default_source.clone(),
-                                st.nodes.clone(),
-                            )
-                        };
+                lua.create_function(move |lua, cb: Option<Function>| -> LuaResult<MultiValue> {
+                    let Some(cb) = cb else {
+                        return vm::nil_err(lua, "expected callback");
+                    };
+                    let key = Rc::new(lua.create_registry_value(cb.clone())?);
+                    let (watcher_id, loaded, ds, dsrc, nodes) = {
+                        let mut st = inner_c.borrow_mut();
+                        st.ensure_connected();
+                        st.drain_events();
+                        let id = next_id_u64(&mut st.next_watcher_id);
+                        st.mixer_watchers.push(WatcherEntry { id, key });
+                        (
+                            id,
+                            st.connected,
+                            st.default_sink.clone(),
+                            st.default_source.clone(),
+                            st.nodes.clone(),
+                        )
+                    };
 
-                        if let Ok(tbl) = mixer_state_to_lua(lua, loaded, &ds, &dsrc, &nodes)
-                            && let Err(err) = cb.call::<()>(tbl)
+                    if let Ok(tbl) = mixer_state_to_lua(lua, loaded, &ds, &dsrc, &nodes)
+                        && let Err(err) = cb.call::<()>(tbl)
+                    {
+                        log::error!("audio.watch_mixer: {err}");
+                    }
+
+                    let inner_unsub = Rc::clone(&inner_c);
+                    let unsub = lua.create_function(move |lua, ()| {
+                        let mut st = inner_unsub.borrow_mut();
+                        if let Some(pos) = st.mixer_watchers.iter().position(|w| w.id == watcher_id)
                         {
-                            log::error!("audio.watch_mixer: {err}");
+                            let entry = st.mixer_watchers.remove(pos);
+                            remove_rc_key(lua, entry.key);
                         }
-
-                        let inner_unsub = Rc::clone(&inner_c);
-                        let unsub = lua.create_function(move |lua, ()| {
-                            let mut st = inner_unsub.borrow_mut();
-                            if let Some(pos) =
-                                st.mixer_watchers.iter().position(|w| w.id == watcher_id)
-                            {
-                                let entry = st.mixer_watchers.remove(pos);
-                                remove_rc_key(lua, entry.key);
-                            }
-                            Ok(())
-                        })?;
-                        Ok(MultiValue::from_vec(vec![LuaValue::Function(unsub)]))
-                    },
-                )?,
+                        Ok(())
+                    })?;
+                    Ok(MultiValue::from_vec(vec![LuaValue::Function(unsub)]))
+                })?,
             )?;
         }
 
@@ -680,7 +693,9 @@ impl AudioService {
             tbl.set(
                 "set_default",
                 lua.create_function(
-                    move |lua, (is_sink, name): (LuaValue, Option<String>)| -> LuaResult<MultiValue> {
+                    move |lua,
+                          (is_sink, name): (LuaValue, Option<String>)|
+                          -> LuaResult<MultiValue> {
                         let Some(name) = name else {
                             return vm::nil_err(lua, "expected node name");
                         };
@@ -751,9 +766,10 @@ impl AudioService {
                                         && id <= u32::MAX as i64
                                     {
                                         let node_id = id as u32;
-                                        let is_source = st.nodes.iter().any(|n| {
-                                            n.kind == NodeKind::Source && n.id == node_id
-                                        });
+                                        let is_source = st
+                                            .nodes
+                                            .iter()
+                                            .any(|n| n.kind == NodeKind::Source && n.id == node_id);
                                         cfg.source = MonitorSource::Target {
                                             object: node_id.to_string(),
                                             capture_sink: !is_source,
@@ -961,8 +977,9 @@ struct PwRoute {
 }
 
 struct PwNodeEntry {
-    proxy: Node,
+    // Drop listener before proxy so PipeWire unlinks hooks while proxy is still valid.
     _listener: NodeListener,
+    proxy: Node,
     kind: NodeKind,
     corked: bool,
     channel_gains: Vec<f32>,
@@ -972,15 +989,17 @@ struct PwNodeEntry {
 }
 
 struct PwDeviceEntry {
-    proxy: Device,
+    // Drop listener before proxy so PipeWire unlinks hooks while proxy is still valid.
     _listener: DeviceListener,
+    proxy: Device,
     routes: HashMap<i32, PwRoute>,
 }
 
 struct PwMetadataEntry {
     id: u32,
-    proxy: Metadata,
+    // Drop listener before proxy so PipeWire unlinks hooks while proxy is still valid.
     _listener: MetadataListener,
+    proxy: Metadata,
 }
 
 struct PwState {
@@ -989,11 +1008,19 @@ struct PwState {
     metadata: Option<PwMetadataEntry>,
 }
 
+fn send_pw_event(evt_tx: &Sender<PwEvent>, waker: &Waker, event: PwEvent) {
+    if let Err(err) = evt_tx.try_send(event) {
+        log::warn!("audio event channel full or closed: {err}");
+    }
+    waker.wake();
+}
+
 fn run_pw_thread(
     cmd_rx: pw_channel::Receiver<PwCmd>,
     evt_tx: Sender<PwEvent>,
     waker: Waker,
     ready_tx: Sender<Result<(), String>>,
+    cancelled: Arc<AtomicBool>,
 ) {
     init_pipewire();
 
@@ -1018,6 +1045,9 @@ fn run_pw_thread(
             return;
         }
     };
+    if cancelled.load(Ordering::Acquire) {
+        return;
+    }
     let registry = match core.get_registry_rc() {
         Ok(r) => r,
         Err(err) => {
@@ -1025,6 +1055,9 @@ fn run_pw_thread(
             return;
         }
     };
+    if cancelled.load(Ordering::Acquire) {
+        return;
+    }
 
     let _ = ready_tx.send(Ok(()));
 
@@ -1041,9 +1074,10 @@ fn run_pw_thread(
             let evt_tx = evt_tx.clone();
             let waker = waker.clone();
             move |id, _seq, res, _msg| {
-                if id == PW_ID_CORE && res == -libc::EPIPE {
-                    let _ = evt_tx.send(PwEvent::Disconnected);
-                    waker.wake();
+                if id == PW_ID_CORE
+                    && (res == -libc::EPIPE || res == -libc::ECONNRESET || res == -libc::ESHUTDOWN)
+                {
+                    send_pw_event(&evt_tx, &waker, PwEvent::Disconnected);
                     mainloop.quit();
                 }
             }
@@ -1086,7 +1120,8 @@ fn run_pw_thread(
                                     };
                                     let mut state_changed = false;
                                     if info.change_mask().contains(NodeChangeMask::STATE) {
-                                        let next_corked = !matches!(info.state(), NodeState::Running);
+                                        let next_corked =
+                                            !matches!(info.state(), NodeState::Running);
                                         if next_corked != entry.corked {
                                             entry.corked = next_corked;
                                             state_changed = true;
@@ -1106,8 +1141,7 @@ fn run_pw_thread(
                                         }
                                         let update =
                                             build_node_info(node_id, entry.kind, entry.corked, p);
-                                        let _ = evt_tx.send(PwEvent::NodeInfo(update));
-                                        waker.wake();
+                                        send_pw_event(&evt_tx, &waker, PwEvent::NodeInfo(update));
 
                                         let dev_id = entry.device_id;
                                         let card_dev = entry.card_profile_device;
@@ -1126,14 +1160,17 @@ fn run_pw_thread(
                                                     n.has_route = true;
                                                 }
                                                 if has_mute || has_vol {
-                                                    let _ = evt_tx.send(PwEvent::NodeProps {
-                                                        id: node_id,
-                                                        has_mute,
-                                                        muted,
-                                                        has_vol,
-                                                        linear_volume: max_vol,
-                                                    });
-                                                    waker.wake();
+                                                    send_pw_event(
+                                                        &evt_tx,
+                                                        &waker,
+                                                        PwEvent::NodeProps {
+                                                            id: node_id,
+                                                            has_mute,
+                                                            muted,
+                                                            has_vol,
+                                                            linear_volume: max_vol,
+                                                        },
+                                                    );
                                                 }
                                             }
                                         }
@@ -1160,29 +1197,32 @@ fn run_pw_thread(
                                         return;
                                     }
                                     let Ok((_, SpaValue::Object(obj))) =
-                                        PodDeserializer::deserialize_from::<SpaValue>(pod.as_bytes())
+                                        PodDeserializer::deserialize_from::<SpaValue>(
+                                            pod.as_bytes(),
+                                        )
                                     else {
                                         return;
                                     };
-                                    let parsed =
-                                        parse_props_object(&obj, &mut entry.channel_gains);
+                                    let parsed = parse_props_object(&obj, &mut entry.channel_gains);
                                     if parsed.has_mute || parsed.has_vol {
-                                        let _ = evt_tx.send(PwEvent::NodeProps {
-                                            id: node_id,
-                                            has_mute: parsed.has_mute,
-                                            muted: parsed.muted,
-                                            has_vol: parsed.has_vol,
-                                            linear_volume: parsed.max_vol,
-                                        });
-                                        waker.wake();
+                                        send_pw_event(
+                                            &evt_tx,
+                                            &waker,
+                                            PwEvent::NodeProps {
+                                                id: node_id,
+                                                has_mute: parsed.has_mute,
+                                                muted: parsed.muted,
+                                                has_vol: parsed.has_vol,
+                                                linear_volume: parsed.max_vol,
+                                            },
+                                        );
                                     }
                                 }
                             })
                             .register();
 
                         let initial_info = build_node_info(node_id, kind, false, props);
-                        let _ = evt_tx.send(PwEvent::NodeInfo(initial_info));
-                        waker.wake();
+                        send_pw_event(&evt_tx, &waker, PwEvent::NodeInfo(initial_info));
 
                         let mut has_route = false;
                         if device_id != 0 && card_profile_device >= 0 {
@@ -1194,14 +1234,17 @@ fn run_pw_thread(
                             {
                                 has_route = true;
                                 if route.has_mute || route.has_vol {
-                                    let _ = evt_tx.send(PwEvent::NodeProps {
-                                        id: node_id,
-                                        has_mute: route.has_mute,
-                                        muted: route.muted,
-                                        has_vol: route.has_vol,
-                                        linear_volume: route.max_vol,
-                                    });
-                                    waker.wake();
+                                    send_pw_event(
+                                        &evt_tx,
+                                        &waker,
+                                        PwEvent::NodeProps {
+                                            id: node_id,
+                                            has_mute: route.has_mute,
+                                            muted: route.muted,
+                                            has_vol: route.has_vol,
+                                            linear_volume: route.max_vol,
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -1245,7 +1288,9 @@ fn run_pw_thread(
                                         return;
                                     };
                                     let Ok((_, SpaValue::Object(obj))) =
-                                        PodDeserializer::deserialize_from::<SpaValue>(pod.as_bytes())
+                                        PodDeserializer::deserialize_from::<SpaValue>(
+                                            pod.as_bytes(),
+                                        )
                                     else {
                                         return;
                                     };
@@ -1286,23 +1331,22 @@ fn run_pw_thread(
                                         let Some(dev) = st.devices.get_mut(&dev_id) else {
                                             return;
                                         };
-                                        let route = dev.routes.entry(route_device).or_insert_with(
-                                            || PwRoute {
-                                                index: route_index,
-                                                device: route_device,
-                                                has_mute: false,
-                                                muted: false,
-                                                has_vol: false,
-                                                max_vol: 0.0,
-                                                channel_gains: Vec::new(),
-                                            },
-                                        );
+                                        let route =
+                                            dev.routes.entry(route_device).or_insert_with(|| {
+                                                PwRoute {
+                                                    index: route_index,
+                                                    device: route_device,
+                                                    has_mute: false,
+                                                    muted: false,
+                                                    has_vol: false,
+                                                    max_vol: 0.0,
+                                                    channel_gains: Vec::new(),
+                                                }
+                                            });
                                         route.index = route_index;
                                         route.device = route_device;
-                                        let parsed = parse_props_object(
-                                            props_obj,
-                                            &mut route.channel_gains,
-                                        );
+                                        let parsed =
+                                            parse_props_object(props_obj, &mut route.channel_gains);
                                         if parsed.has_mute {
                                             route.has_mute = true;
                                             route.muted = parsed.muted;
@@ -1311,12 +1355,7 @@ fn run_pw_thread(
                                             route.has_vol = true;
                                             route.max_vol = parsed.max_vol;
                                         }
-                                        (
-                                            route.has_mute,
-                                            route.muted,
-                                            route.has_vol,
-                                            route.max_vol,
-                                        )
+                                        (route.has_mute, route.muted, route.has_vol, route.max_vol)
                                     };
 
                                     let (has_mute, muted, has_vol, max_vol) = route_state;
@@ -1327,13 +1366,19 @@ fn run_pw_thread(
                                         {
                                             node.has_route = true;
                                             if has_mute || has_vol {
-                                                let _ = evt_tx.send(PwEvent::NodeProps {
-                                                    id: nid,
-                                                    has_mute,
-                                                    muted,
-                                                    has_vol,
-                                                    linear_volume: max_vol,
-                                                });
+                                                if let Err(err) =
+                                                    evt_tx.try_send(PwEvent::NodeProps {
+                                                        id: nid,
+                                                        has_mute,
+                                                        muted,
+                                                        has_vol,
+                                                        linear_volume: max_vol,
+                                                    })
+                                                {
+                                                    log::warn!(
+                                                        "audio event channel full or closed: {err}"
+                                                    );
+                                                }
                                                 notified = true;
                                             }
                                         }
@@ -1384,19 +1429,24 @@ fn run_pw_thread(
                                     };
                                     let name = match value {
                                         None => None,
-                                        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
-                                            Ok(v) => v
-                                                .get("name")
-                                                .and_then(|n| n.as_str())
-                                                .map(|s| s.to_string()),
-                                            Err(err) => {
-                                                log::warn!("default audio metadata: {err}");
-                                                return 0;
+                                        Some(raw) => {
+                                            match serde_json::from_str::<serde_json::Value>(raw) {
+                                                Ok(v) => v
+                                                    .get("name")
+                                                    .and_then(|n| n.as_str())
+                                                    .map(|s| s.to_string()),
+                                                Err(err) => {
+                                                    log::warn!("default audio metadata: {err}");
+                                                    return 0;
+                                                }
                                             }
-                                        },
+                                        }
                                     };
-                                    let _ = evt_tx.send(PwEvent::DefaultNode { is_sink, name });
-                                    waker.wake();
+                                    send_pw_event(
+                                        &evt_tx,
+                                        &waker,
+                                        PwEvent::DefaultNode { is_sink, name },
+                                    );
                                     0
                                 }
                             })
@@ -1404,8 +1454,8 @@ fn run_pw_thread(
 
                         state.borrow_mut().metadata = Some(PwMetadataEntry {
                             id: meta_id,
-                            proxy: metadata,
                             _listener: listener,
+                            proxy: metadata,
                         });
                     }
                     _ => {}
@@ -1417,20 +1467,29 @@ fn run_pw_thread(
             let evt_tx = evt_tx.clone();
             let waker = waker.clone();
             move |id| {
-                let mut st = state.borrow_mut();
-                st.nodes.remove(&id);
-                if st.devices.remove(&id).is_some() {
-                    for node in st.nodes.values_mut() {
-                        if node.device_id == id {
-                            node.has_route = false;
+                // Drop removed proxies outside the RefCell borrow to avoid re-entrant borrow panics.
+                let (removed_node, removed_dev, removed_meta) = {
+                    let mut st = state.borrow_mut();
+                    let removed_node = st.nodes.remove(&id);
+                    let removed_dev = st.devices.remove(&id);
+                    if removed_dev.is_some() {
+                        for node in st.nodes.values_mut() {
+                            if node.device_id == id {
+                                node.has_route = false;
+                            }
                         }
                     }
-                }
-                if st.metadata.as_ref().is_some_and(|m| m.id == id) {
-                    st.metadata = None;
-                }
-                let _ = evt_tx.send(PwEvent::GlobalRemove(id));
-                waker.wake();
+                    let removed_meta = if st.metadata.as_ref().is_some_and(|m| m.id == id) {
+                        st.metadata.take()
+                    } else {
+                        None
+                    };
+                    (removed_node, removed_dev, removed_meta)
+                };
+                drop(removed_node);
+                drop(removed_dev);
+                drop(removed_meta);
+                send_pw_event(&evt_tx, &waker, PwEvent::GlobalRemove(id));
             }
         })
         .register();

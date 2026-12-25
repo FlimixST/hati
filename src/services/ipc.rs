@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::rc::Rc;
 
 use mlua::{Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
@@ -15,6 +15,8 @@ use crate::services::{next_id, read_hook, remove_rc_key};
 const MAX_WRITE_BUF: usize = 4 * 1024 * 1024;
 const READ_BUF_SIZE: usize = 8192;
 const MAX_READ_ITERS: usize = 64;
+const MAX_DRAIN_ITERS: usize = 2048;
+const MAX_DRAIN_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ACCEPT_ITERS: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -26,6 +28,7 @@ enum IpcTokenKind {
 struct ConnEntry {
     fd: OwnedFd,
     token: FdToken,
+    connecting: bool,
     on_data: Option<Rc<RegistryKey>>,
     on_close: Option<Rc<RegistryKey>>,
     write_buf: Vec<u8>,
@@ -52,14 +55,22 @@ impl IpcInner {
     fn adopt_fd(
         &mut self,
         fd: OwnedFd,
+        connecting: bool,
         on_data: Option<Rc<RegistryKey>>,
         on_close: Option<Rc<RegistryKey>>,
     ) -> Result<u32, String> {
-        let token = self
-            .reactor
-            .borrow_mut()
-            .add_fd(fd.as_raw_fd(), EventFlags::IN)
-            .map_err(|e| e.to_string())?;
+        let flags = if connecting {
+            EventFlags::IN | EventFlags::OUT
+        } else {
+            EventFlags::IN
+        };
+        // SAFETY: fd stays owned by ConnEntry until detach_conn or shutdown removes token.
+        let token = unsafe {
+            self.reactor
+                .borrow_mut()
+                .add_fd(fd.as_raw_fd(), flags)
+                .map_err(|e| e.to_string())?
+        };
 
         let id = next_id(&mut self.next_conn_id);
 
@@ -69,6 +80,7 @@ impl IpcInner {
             ConnEntry {
                 fd,
                 token,
+                connecting,
                 on_data,
                 on_close,
                 write_buf: Vec::new(),
@@ -86,14 +98,15 @@ impl IpcInner {
     ) -> Result<u32, String> {
         let addr = make_unix_addr(path)?;
         let fd = unix_socket()?;
-        match net::connect(&fd, &addr) {
-            Ok(()) | Err(Errno::INPROGRESS | Errno::AGAIN) => {}
+        let connecting = match net::connect(&fd, &addr) {
+            Ok(()) => false,
+            Err(Errno::INPROGRESS | Errno::AGAIN) => true,
             Err(_) => return Err("ConnectFailed".to_string()),
-        }
+        };
 
         let on_data = read_hook(lua, handlers, "data");
         let on_close = read_hook(lua, handlers, "close");
-        match self.adopt_fd(fd, on_data.clone(), on_close.clone()) {
+        match self.adopt_fd(fd, connecting, on_data.clone(), on_close.clone()) {
             Ok(id) => Ok(id),
             Err(err) => {
                 if let Some(k) = on_data {
@@ -119,11 +132,19 @@ impl IpcInner {
             if !meta.file_type().is_socket() {
                 return Err("PathExists".to_string());
             }
+            if is_socket_alive(&addr) {
+                return Err("AddressInUse".to_string());
+            }
             let _ = std::fs::remove_file(path);
         }
 
         let fd = unix_socket()?;
         net::bind(&fd, &addr).map_err(|_| "BindFailed")?;
+        if std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).is_err() {
+            drop(fd);
+            let _ = std::fs::remove_file(path);
+            return Err("ChmodFailed".to_string());
+        }
         if net::listen(&fd, 32).is_err() {
             drop(fd);
             let _ = std::fs::remove_file(path);
@@ -138,11 +159,12 @@ impl IpcInner {
                 return Err(e.to_string());
             }
         };
-        let token = match self
-            .reactor
-            .borrow_mut()
-            .add_fd(fd.as_raw_fd(), EventFlags::IN)
-        {
+        // SAFETY: fd stays owned by ServerEntry until close_server or shutdown removes token.
+        let token = match unsafe {
+            self.reactor
+                .borrow_mut()
+                .add_fd(fd.as_raw_fd(), EventFlags::IN)
+        } {
             Ok(t) => t,
             Err(e) => {
                 remove_rc_key(lua, key);
@@ -225,6 +247,10 @@ impl IpcInner {
             while conn.write_pos < conn.write_buf.len() {
                 let slice = &conn.write_buf[conn.write_pos..];
                 match rustix::io::write(&conn.fd, slice) {
+                    Ok(0) => {
+                        failed = true;
+                        break;
+                    }
                     Ok(n) => conn.write_pos += n,
                     Err(Errno::INTR) => continue,
                     Err(Errno::AGAIN) => {
@@ -247,10 +273,7 @@ impl IpcInner {
             if !failed {
                 conn.write_buf.clear();
                 conn.write_pos = 0;
-                let _ = self
-                    .reactor
-                    .borrow_mut()
-                    .mod_fd(conn.token, EventFlags::IN);
+                let _ = self.reactor.borrow_mut().mod_fd(conn.token, EventFlags::IN);
             }
         }
         if failed {
@@ -327,7 +350,15 @@ impl IpcService {
                         Ok(id) => id,
                         Err(msg) => return vm::nil_err(lua, msg),
                     };
-                    let conn_tbl = create_conn_handle(&inner_c, lua, id)?;
+                    let conn_tbl = match create_conn_handle(&inner_c, lua, id) {
+                        Ok(tbl) => tbl,
+                        Err(err) => {
+                            if let Some(cb) = inner_c.borrow_mut().detach_conn(lua, id) {
+                                remove_rc_key(lua, cb);
+                            }
+                            return Err(err);
+                        }
+                    };
                     Ok(MultiValue::from_vec(vec![Value::Table(conn_tbl)]))
                 })?,
             )?;
@@ -351,7 +382,13 @@ impl IpcService {
                         Ok(id) => id,
                         Err(msg) => return vm::nil_err(lua, msg),
                     };
-                    let srv_tbl = create_server_handle(&inner_c, lua, id)?;
+                    let srv_tbl = match create_server_handle(&inner_c, lua, id) {
+                        Ok(tbl) => tbl,
+                        Err(err) => {
+                            inner_c.borrow_mut().close_server(lua, id);
+                            return Err(err);
+                        }
+                    };
                     Ok(MultiValue::from_vec(vec![Value::Table(srv_tbl)]))
                 })?,
             )?;
@@ -401,7 +438,7 @@ impl IpcService {
                     Err(Errno::INTR) => continue,
                     Err(_) => break,
                 };
-                match inner.adopt_fd(client_fd, None, None) {
+                match inner.adopt_fd(client_fd, false, None, None) {
                     Ok(cid) => ids.push(cid),
                     Err(_) => break,
                 }
@@ -423,8 +460,15 @@ impl IpcService {
                 }
                 break;
             }
-            if let Ok(conn_tbl) = create_conn_handle(&self.inner, lua, cid) {
-                vm::call_registry(lua, &on_connect, conn_tbl, "ipc.connect");
+            match create_conn_handle(&self.inner, lua, cid) {
+                Ok(conn_tbl) => {
+                    vm::call_registry(lua, &on_connect, conn_tbl, "ipc.connect");
+                }
+                Err(_) => {
+                    if let Some(cb) = self.inner.borrow_mut().detach_conn(lua, cid) {
+                        remove_rc_key(lua, cb);
+                    }
+                }
             }
         }
         remove_rc_key(lua, on_connect);
@@ -442,7 +486,32 @@ impl IpcService {
                 return;
             }
 
-            if flags.contains(EventFlags::OUT) {
+            if flags.intersects(EventFlags::OUT | EventFlags::ERR | EventFlags::HUP) {
+                let mut connect_failed = false;
+                let mut clear_out_token = None;
+                if let Some(conn) = inner.conns.get_mut(&conn_id)
+                    && conn.connecting
+                {
+                    match net::sockopt::socket_error(&conn.fd) {
+                        Ok(Ok(())) => {
+                            conn.connecting = false;
+                            if conn.write_buf.is_empty() {
+                                clear_out_token = Some(conn.token);
+                            }
+                        }
+                        _ => connect_failed = true,
+                    }
+                }
+                if let Some(token) = clear_out_token {
+                    let _ = inner.reactor.borrow_mut().mod_fd(token, EventFlags::IN);
+                }
+                if connect_failed {
+                    on_close = inner.detach_conn(lua, conn_id);
+                    detached = true;
+                }
+            }
+
+            if !detached && flags.contains(EventFlags::OUT) {
                 if let Some(cb) = inner.flush_write(lua, conn_id) {
                     on_close = Some(cb);
                 }
@@ -458,17 +527,27 @@ impl IpcService {
                     on_data = conn.on_data.clone();
                     let mut buf = [0u8; READ_BUF_SIZE];
                     let mut iters = 0usize;
-                    while closing || iters < MAX_READ_ITERS {
+                    let mut total_bytes = 0usize;
+                    let max_iters = if closing {
+                        MAX_DRAIN_ITERS
+                    } else {
+                        MAX_READ_ITERS
+                    };
+                    while iters < max_iters && total_bytes < MAX_DRAIN_BYTES {
                         match rustix::io::read(&conn.fd, &mut buf) {
                             Ok(0) => {
                                 eof_or_err = true;
                                 break;
                             }
                             Ok(n) => {
+                                total_bytes += n;
                                 chunks.push(buf[..n].to_vec());
                                 iters += 1;
                             }
-                            Err(Errno::INTR) => continue,
+                            Err(Errno::INTR) => {
+                                iters += 1;
+                                continue;
+                            }
                             Err(Errno::AGAIN) => break,
                             Err(_) => {
                                 eof_or_err = true;
@@ -609,6 +688,17 @@ fn unix_socket() -> Result<OwnedFd, String> {
         None,
     )
     .map_err(|_| "SocketFailed".to_string())
+}
+
+fn is_socket_alive(addr: &SocketAddrUnix) -> bool {
+    let Ok(probe) = unix_socket() else {
+        return true;
+    };
+    match net::connect(&probe, addr) {
+        Ok(()) | Err(Errno::INPROGRESS | Errno::AGAIN | Errno::ISCONN) => true,
+        Err(Errno::CONNREFUSED | Errno::NOENT) => false,
+        Err(_) => true,
+    }
 }
 
 fn make_unix_addr(path: &str) -> Result<SocketAddrUnix, String> {

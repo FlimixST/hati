@@ -19,6 +19,7 @@ const FONT_PATHS_MAX: usize = 256;
 const UPLOAD_BATCH_MAX: usize = 2;
 const PIXMAPS_MAX: usize = 128;
 const PIXMAP_DIM_PX_MAX: u32 = 8192;
+const PIXMAP_BUDGET_BYTES_MAX: usize = 256 * 1024 * 1024;
 const SVG_RECYCLE_THRESHOLD: usize = 512;
 
 pub const PIXMAP_URI_PREFIX: &str = "pixmap://";
@@ -39,6 +40,8 @@ pub enum AssetError {
     InvalidPixmapData,
     #[error("pixmap limit reached")]
     PixmapLimitReached,
+    #[error("pixmap memory budget exceeded")]
+    PixmapBudgetExceeded,
     #[error("pixmap not found")]
     PixmapNotFound,
     #[error("invalid pixmap crop")]
@@ -80,6 +83,7 @@ pub struct UiAssets {
     images_dirty: Arc<AtomicBool>,
     failed_images: HashSet<u64>,
     pixmaps: HashMap<String, MemoryPixmap>,
+    pixmap_bytes: usize,
 }
 
 impl UiAssets {
@@ -99,6 +103,7 @@ impl UiAssets {
             images_dirty: Arc::new(AtomicBool::new(false)),
             failed_images: HashSet::new(),
             pixmaps: HashMap::new(),
+            pixmap_bytes: 0,
         }
     }
 
@@ -222,8 +227,7 @@ impl UiAssets {
 
         let bucket = image_size_bucket(max_dim_px);
         let resolved = self.resolve_path(raw_path);
-        let resolved_str = resolved.to_string_lossy();
-        let key_hash = fnv1a_64(u64::from(bucket), resolved_str.as_bytes());
+        let key_hash = fnv1a_64(u64::from(bucket), resolved.as_os_str().as_encoded_bytes());
 
         if let Some(cached) = self.tex_cache.get(key_hash) {
             return AcquireImageResult::Ready {
@@ -270,16 +274,36 @@ impl UiAssets {
             self.waker.wake();
         }
 
+        let max_dim = dev.device.limits().max_texture_dimension_2d;
         let mut changed = false;
         for item in completed {
             if let Some(img) = item.image {
-                let _ = self.tex_cache.put_rgba(
-                    dev,
-                    item.key_hash,
-                    img.width,
-                    img.height,
-                    &img.pixels,
-                );
+                let expected_bytes = (img.width as usize)
+                    .checked_mul(img.height as usize)
+                    .and_then(|n| n.checked_mul(4));
+                if img.width == 0
+                    || img.height == 0
+                    || img.width > max_dim
+                    || img.height > max_dim
+                    || expected_bytes.is_none_or(|n| img.pixels.len() < n)
+                {
+                    log::warn!(
+                        "rejecting decoded image {}x{} ({} bytes, max dim {})",
+                        img.width,
+                        img.height,
+                        img.pixels.len(),
+                        max_dim
+                    );
+                    self.record_failed_image(item.key_hash);
+                } else {
+                    let _ = self.tex_cache.put_rgba(
+                        dev,
+                        item.key_hash,
+                        img.width,
+                        img.height,
+                        &img.pixels,
+                    );
+                }
             } else {
                 self.record_failed_image(item.key_hash);
             }
@@ -293,6 +317,58 @@ impl UiAssets {
             self.failed_images.clear();
         }
         self.failed_images.insert(key_hash);
+    }
+
+    fn check_pixmap_budget(&self, key: &str, byte_count: usize) -> Result<usize, AssetError> {
+        let prev_bytes = self.pixmaps.get(key).map_or(0, |p| p.pixels.len());
+        let next_bytes = self
+            .pixmap_bytes
+            .saturating_sub(prev_bytes)
+            .checked_add(byte_count)
+            .ok_or(AssetError::PixmapBudgetExceeded)?;
+        if next_bytes > PIXMAP_BUDGET_BYTES_MAX {
+            return Err(AssetError::PixmapBudgetExceeded);
+        }
+        Ok(next_bytes)
+    }
+
+    fn register_pixmap_owned(
+        &mut self,
+        key: &str,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> Result<(), AssetError> {
+        if key.is_empty() {
+            return Err(AssetError::InvalidPixmapKey);
+        }
+        if width == 0 || height == 0 || width > PIXMAP_DIM_PX_MAX || height > PIXMAP_DIM_PX_MAX {
+            return Err(AssetError::InvalidPixmapSize);
+        }
+        let byte_count = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(AssetError::InvalidPixmapSize)?;
+        if pixels.len() != byte_count {
+            return Err(AssetError::InvalidPixmapData);
+        }
+        if !self.pixmaps.contains_key(key) && self.pixmaps.len() >= PIXMAPS_MAX {
+            return Err(AssetError::PixmapLimitReached);
+        }
+        let next_bytes = self.check_pixmap_budget(key, byte_count)?;
+
+        self.pixmap_bytes = next_bytes;
+        // Replacing an existing entry drops its previous GPU texture immediately.
+        self.pixmaps.insert(
+            key.to_string(),
+            MemoryPixmap {
+                width,
+                height,
+                pixels,
+                gpu: None,
+            },
+        );
+        Ok(())
     }
 
     pub fn register_pixmap(
@@ -309,38 +385,33 @@ impl UiAssets {
         if width == 0 || height == 0 || width > PIXMAP_DIM_PX_MAX || height > PIXMAP_DIM_PX_MAX {
             return Err(AssetError::InvalidPixmapSize);
         }
-        let byte_count = (width as usize) * (height as usize) * 4;
+        let byte_count = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(AssetError::InvalidPixmapSize)?;
         if raw_bytes.len() < byte_count {
             return Err(AssetError::InvalidPixmapData);
         }
-
         if !self.pixmaps.contains_key(key) && self.pixmaps.len() >= PIXMAPS_MAX {
             return Err(AssetError::PixmapLimitReached);
         }
+        let _ = self.check_pixmap_budget(key, byte_count)?;
 
         let pixels = match format {
             PixmapFormat::Rgba => raw_bytes[..byte_count].to_vec(),
             PixmapFormat::Argb => convert_argb_to_rgba(&raw_bytes[..byte_count]),
         };
 
-        // Replacing an existing entry drops its previous GPU texture immediately.
-        self.pixmaps.insert(
-            key.to_string(),
-            MemoryPixmap {
-                width,
-                height,
-                pixels,
-                gpu: None,
-            },
-        );
-        Ok(())
+        self.register_pixmap_owned(key, width, height, pixels)
     }
 
     pub fn unregister_pixmap(&mut self, key: &str) {
         if key.is_empty() {
             return;
         }
-        self.pixmaps.remove(key);
+        if let Some(removed) = self.pixmaps.remove(key) {
+            self.pixmap_bytes = self.pixmap_bytes.saturating_sub(removed.pixels.len());
+        }
     }
 
     pub fn acquire_pixmap_gpu(&mut self, device: &Device, raw_path: &str) -> AcquireImageResult {
@@ -350,9 +421,13 @@ impl UiAssets {
         let Some(entry) = self.pixmaps.get_mut(raw_path) else {
             return AcquireImageResult::Failed;
         };
-        let gpu = entry
-            .gpu
-            .get_or_insert_with(|| upload_pixmap_texture(device, entry.width, entry.height, &entry.pixels));
+        let max_dim = device.device.limits().max_texture_dimension_2d;
+        if entry.width > max_dim || entry.height > max_dim {
+            return AcquireImageResult::Failed;
+        }
+        let gpu = entry.gpu.get_or_insert_with(|| {
+            upload_pixmap_texture(device, entry.width, entry.height, &entry.pixels)
+        });
         AcquireImageResult::Ready {
             view: gpu.view.clone(),
             width: entry.width,
@@ -395,12 +470,21 @@ impl UiAssets {
 
         let w = crop_w.min(src.width - crop_x);
         let h = crop_h.min(src.height - crop_y);
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || w > PIXMAP_DIM_PX_MAX || h > PIXMAP_DIM_PX_MAX {
             return Err(AssetError::InvalidPixmap);
         }
+        let out_bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(AssetError::InvalidPixmapSize)?;
+        let _ = self.check_pixmap_budget(dst_uri, out_bytes)?;
+        let src = self
+            .pixmaps
+            .get(src_uri)
+            .ok_or(AssetError::PixmapNotFound)?;
 
         let step = block_px.max(2);
-        let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut out = vec![0u8; out_bytes];
 
         let mut by = 0u32;
         while by < h {
@@ -445,7 +529,7 @@ impl UiAssets {
             by += step;
         }
 
-        self.register_pixmap(dst_uri, w, h, &out, PixmapFormat::Rgba)
+        self.register_pixmap_owned(dst_uri, w, h, out)
     }
 
     fn resolve_path(&self, raw_path: &str) -> PathBuf {
@@ -453,12 +537,7 @@ impl UiAssets {
     }
 }
 
-fn upload_pixmap_texture(
-    device: &Device,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-) -> PixmapTexture {
+fn upload_pixmap_texture(device: &Device, width: u32, height: u32, rgba: &[u8]) -> PixmapTexture {
     let texture = device.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("hati-pixmap"),
         size: wgpu::Extent3d {

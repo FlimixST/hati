@@ -7,6 +7,7 @@ use std::process::Command;
 use mani::ui::{FontAtlas, FontId};
 
 const FALLBACK_FONTS_MAX: usize = 32;
+const SCAN_ENTRIES_MAX: usize = 8192;
 
 /// Resolves a fontconfig family pattern to a font file path.
 pub fn resolve_font_family(family: &str) -> Option<PathBuf> {
@@ -45,7 +46,13 @@ pub fn load_fallback_chain(fonts: &mut FontAtlas, default_font: &mut Option<Font
         return;
     }
 
-    for candidate in ["DejaVuSans", "LiberationSans", "NotoSans", "Cantarell", "Inter"] {
+    for candidate in [
+        "DejaVuSans",
+        "LiberationSans",
+        "NotoSans",
+        "Cantarell",
+        "Inter",
+    ] {
         if let Some(path) = scan_system_font_dirs(candidate)
             && let Ok(id) = fonts.load_font_file(&path)
         {
@@ -83,12 +90,25 @@ fn fc_match_sort(pattern: &str) -> Vec<PathBuf> {
     let Some(text) = run_fc_match(&["--sort", "--format=%{file}\n", "--", pattern]) else {
         return Vec::new();
     };
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .collect()
+    let mut out = Vec::with_capacity(FALLBACK_FONTS_MAX);
+    let mut seen = HashSet::new();
+    for line in text.lines() {
+        if out.len() >= FALLBACK_FONTS_MAX {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if path.is_file() {
+            out.push(path);
+        }
+    }
+    out
 }
 
 fn system_font_dirs() -> Vec<PathBuf> {
@@ -113,26 +133,42 @@ fn normalize_font_name(name: &str) -> String {
 
 fn scan_system_font_dirs(needle: &str) -> Option<PathBuf> {
     let needle_norm = normalize_font_name(needle);
+    let mut visited = 0usize;
     for dir in system_font_dirs() {
-        if let Some(found) = scan_dir_recursive(&dir, &needle_norm, 0) {
+        if let Some(found) = scan_dir_recursive(&dir, &needle_norm, 0, &mut visited) {
             return Some(found);
         }
     }
     None
 }
 
-fn scan_dir_recursive(dir: &Path, needle_norm: &str, depth: usize) -> Option<PathBuf> {
-    if depth > 4 {
+fn scan_dir_recursive(
+    dir: &Path,
+    needle_norm: &str,
+    depth: usize,
+    visited: &mut usize,
+) -> Option<PathBuf> {
+    if depth > 4 || *visited >= SCAN_ENTRIES_MAX {
         return None;
     }
     let mut entries: Vec<_> = fs::read_dir(dir).ok()?.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
+        if *visited >= SCAN_ENTRIES_MAX {
+            return None;
+        }
+        *visited += 1;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = scan_dir_recursive(&path, needle_norm, depth + 1) {
+        if file_type.is_dir() {
+            if let Some(found) = scan_dir_recursive(&path, needle_norm, depth + 1, visited) {
                 return Some(found);
             }
+            continue;
+        }
+        if !file_type.is_file() && !(file_type.is_symlink() && path.is_file()) {
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {

@@ -51,7 +51,7 @@ struct ToplevelEntry {
     handle: ZwlrForeignToplevelHandleV1,
     title: String,
     app_id: String,
-    output: Option<WlOutput>,
+    outputs: Vec<WlOutput>,
     activated: bool,
     fullscreen: bool,
 }
@@ -221,8 +221,8 @@ impl WmTracker {
         let mut windows = Vec::with_capacity(self.toplevels.len());
         for tl in &self.toplevels {
             let out_name = tl
-                .output
-                .as_ref()
+                .outputs
+                .first()
                 .and_then(|o| output_names_by_id.get(&o.id().protocol_id()))
                 .cloned()
                 .unwrap_or_default();
@@ -327,7 +327,7 @@ impl WmTracker {
             handle,
             title: String::new(),
             app_id: String::new(),
-            output: None,
+            outputs: Vec::new(),
             activated: false,
             fullscreen: false,
         });
@@ -336,6 +336,12 @@ impl WmTracker {
 
     pub(crate) fn on_workspace_manager_event(&mut self, event: ext_workspace_manager_v1::Event) {
         match event {
+            ext_workspace_manager_v1::Event::WorkspaceGroup { workspace_group } => {
+                self.alloc_or_find_group(&workspace_group);
+            }
+            ext_workspace_manager_v1::Event::Workspace { workspace } => {
+                self.alloc_or_find_workspace(&workspace);
+            }
             ext_workspace_manager_v1::Event::Done => {
                 self.dirty = true;
             }
@@ -365,8 +371,10 @@ impl WmTracker {
                 }
             }
             ext_workspace_group_handle_v1::Event::WorkspaceEnter { workspace } => {
-                if let Some(ws_idx) = self.find_workspace_index(&workspace)
-                    && let Some(Some(group)) = self.groups.get_mut(group_idx)
+                // Allocate the workspace slot if the compositor sends WorkspaceEnter before
+                // any per-workspace event has populated it.
+                let ws_idx = self.alloc_or_find_workspace(&workspace);
+                if let Some(Some(group)) = self.groups.get_mut(group_idx)
                     && !group.workspaces.contains(&ws_idx)
                 {
                     group.workspaces.push(ws_idx);
@@ -457,15 +465,15 @@ impl WmTracker {
                 }
             }
             zwlr_foreign_toplevel_handle_v1::Event::OutputEnter { output } => {
-                if let Some(tl) = self.toplevels.iter_mut().find(|t| t.id == id) {
-                    tl.output = Some(output);
+                if let Some(tl) = self.toplevels.iter_mut().find(|t| t.id == id)
+                    && !tl.outputs.iter().any(|o| o.id() == output.id())
+                {
+                    tl.outputs.push(output);
                 }
             }
             zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { output } => {
-                if let Some(tl) = self.toplevels.iter_mut().find(|t| t.id == id)
-                    && tl.output.as_ref().is_some_and(|o| o.id() == output.id())
-                {
-                    tl.output = None;
+                if let Some(tl) = self.toplevels.iter_mut().find(|t| t.id == id) {
+                    tl.outputs.retain(|o| o.id() != output.id());
                 }
             }
             zwlr_foreign_toplevel_handle_v1::Event::State { state } => {
@@ -515,5 +523,124 @@ impl Drop for WmTracker {
             mgr.stop();
         }
         self.dirty = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use wayland_client::protocol::wl_registry::WlRegistry;
+    use wayland_client::{Connection, QueueHandle};
+
+    use super::*;
+
+    struct DummyState;
+
+    wayland_client::delegate_noop!(DummyState: ignore WlRegistry);
+    wayland_client::delegate_noop!(DummyState: ignore WlOutput);
+    wayland_client::delegate_noop!(DummyState: ignore ExtWorkspaceGroupHandleV1);
+    wayland_client::delegate_noop!(DummyState: ignore ExtWorkspaceHandleV1);
+    wayland_client::delegate_noop!(DummyState: ignore ZwlrForeignToplevelHandleV1);
+
+    fn dummy_registry() -> (
+        Connection,
+        wayland_client::EventQueue<DummyState>,
+        WlRegistry,
+        UnixStream,
+    ) {
+        let (client, server) = UnixStream::pair().expect("unix stream pair");
+        let conn = Connection::from_socket(client).expect("wayland connection from socket");
+        let queue = conn.new_event_queue::<DummyState>();
+        let qh: QueueHandle<DummyState> = queue.handle();
+        let reg = conn.display().get_registry(&qh, ());
+        (conn, queue, reg, server)
+    }
+
+    #[test]
+    fn workspace_enter_before_workspace_events_preserves_output_link() {
+        let (_conn, queue, reg, _server) = dummy_registry();
+        let qh = queue.handle();
+        let out = reg.bind::<WlOutput, _, _>(1, 1, &qh, ());
+        let group = reg.bind::<ExtWorkspaceGroupHandleV1, _, _>(2, 1, &qh, ());
+        let ws = reg.bind::<ExtWorkspaceHandleV1, _, _>(3, 1, &qh, ());
+
+        let mut tracker = WmTracker::new();
+        tracker.on_workspace_manager_event(ext_workspace_manager_v1::Event::WorkspaceGroup {
+            workspace_group: group.clone(),
+        });
+        let group_idx = tracker.alloc_or_find_group(&group);
+        tracker.on_workspace_group_event(
+            group_idx,
+            ext_workspace_group_handle_v1::Event::OutputEnter {
+                output: out.clone(),
+            },
+        );
+        // WorkspaceEnter arrives before any per-workspace event has allocated the slot.
+        tracker.on_workspace_group_event(
+            group_idx,
+            ext_workspace_group_handle_v1::Event::WorkspaceEnter {
+                workspace: ws.clone(),
+            },
+        );
+        let ws_idx = tracker.alloc_or_find_workspace(&ws);
+        tracker.on_workspace_event(
+            ws_idx,
+            ext_workspace_handle_v1::Event::Name {
+                name: "dev".to_string(),
+            },
+        );
+
+        let mut names = HashMap::new();
+        names.insert(out.id().protocol_id(), "DP-1".to_string());
+        let snap = tracker.snapshot(&[], &names);
+        assert_eq!(snap.workspaces.len(), 1);
+        assert_eq!(snap.workspaces[0].name, "dev");
+        assert_eq!(snap.workspaces[0].output, "DP-1");
+    }
+
+    #[test]
+    fn toplevel_tracks_multiple_outputs_across_enter_and_leave() {
+        let (_conn, queue, reg, _server) = dummy_registry();
+        let qh = queue.handle();
+        let out1 = reg.bind::<WlOutput, _, _>(1, 1, &qh, ());
+        let out2 = reg.bind::<WlOutput, _, _>(2, 1, &qh, ());
+        let tl = reg.bind::<ZwlrForeignToplevelHandleV1, _, _>(3, 1, &qh, ());
+
+        let mut tracker = WmTracker::new();
+        let id = tracker.alloc_toplevel_id(tl);
+        tracker.on_toplevel_event(
+            id,
+            zwlr_foreign_toplevel_handle_v1::Event::OutputEnter {
+                output: out1.clone(),
+            },
+        );
+        tracker.on_toplevel_event(
+            id,
+            zwlr_foreign_toplevel_handle_v1::Event::OutputEnter {
+                output: out2.clone(),
+            },
+        );
+        tracker.on_toplevel_event(
+            id,
+            zwlr_foreign_toplevel_handle_v1::Event::OutputLeave {
+                output: out1.clone(),
+            },
+        );
+
+        let mut names = HashMap::new();
+        names.insert(out1.id().protocol_id(), "DP-1".to_string());
+        names.insert(out2.id().protocol_id(), "HDMI-1".to_string());
+
+        let snap = tracker.snapshot(&[], &names);
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.windows[0].output, "HDMI-1");
+
+        tracker.on_toplevel_event(
+            id,
+            zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { output: out2 },
+        );
+        let snap = tracker.snapshot(&[], &names);
+        assert_eq!(snap.windows[0].output, "");
     }
 }

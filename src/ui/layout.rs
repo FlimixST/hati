@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use mlua::{Lua, MultiValue, Result as LuaResult, Table, Value};
 use mani::ui::FontId;
+use mlua::{Lua, MultiValue, Result as LuaResult, Table, Value};
 use taffy::prelude::*;
 use taffy::{Overflow, Point};
 
@@ -10,6 +10,7 @@ use crate::gpu::assets::fnv1a_64;
 use crate::runtime::vm;
 
 const TREE_DEPTH_MAX: u32 = 64;
+const NODE_COUNT_MAX: usize = 16_384;
 const TEXT_CACHE_MAX: usize = 2048;
 
 #[derive(Clone, Copy)]
@@ -51,7 +52,8 @@ impl LayoutEngine {
         };
 
         self.tree.clear();
-        let root_node = match self.build_node(assets, &root_table, 0) {
+        let mut node_count = 0usize;
+        let root_node = match self.build_node(assets, &root_table, 0, &mut node_count) {
             Ok(node) => node,
             Err(msg) => return vm::nil_err(lua, msg),
         };
@@ -100,10 +102,15 @@ impl LayoutEngine {
         assets: &mut UiAssets,
         table: &Table,
         depth: u32,
+        node_count: &mut usize,
     ) -> Result<NodeId, &'static str> {
         if depth >= TREE_DEPTH_MAX {
             return Err("LayoutTreeTooDeep");
         }
+        if *node_count >= NODE_COUNT_MAX {
+            return Err("LayoutTooManyNodes");
+        }
+        *node_count += 1;
 
         let style_table = match table.raw_get::<Value>("style") {
             Ok(Value::Table(t)) => Some(t),
@@ -123,10 +130,10 @@ impl LayoutEngine {
         let mut children = Vec::new();
         if let Ok(Value::Table(children_tbl)) = table.raw_get::<Value>("children") {
             let count = children_tbl.raw_len();
-            children.reserve(count);
+            children.reserve(count.min(NODE_COUNT_MAX - *node_count));
             for i in 1..=count {
                 if let Ok(Value::Table(child_tbl)) = children_tbl.raw_get::<Value>(i) {
-                    let child_id = self.build_node(assets, &child_tbl, depth + 1)?;
+                    let child_id = self.build_node(assets, &child_tbl, depth + 1, node_count)?;
                     children.push(child_id);
                 }
             }
@@ -156,7 +163,7 @@ impl LayoutEngine {
             .as_ref()
             .and_then(|b| std::str::from_utf8(b.as_ref()).ok())
             .unwrap_or("");
-        let size = opt_f32(node_tbl, "font_size").unwrap_or(14.0);
+        let size = opt_f32(node_tbl, "font_size").unwrap_or(14.0).max(0.0);
         let line_height = opt_f32(node_tbl, "line_height").unwrap_or(0.0);
         let font_val = opt_lua_string(node_tbl, "font");
         let font_bytes = font_val.as_ref().map(|s| s.as_bytes());
@@ -228,11 +235,13 @@ impl LayoutEngine {
 
         if let Ok(Value::Table(children_tbl)) = table.raw_get::<Value>("children") {
             let count = children_tbl.raw_len();
-            let taffy_children = self.tree.children(node).unwrap_or_default();
+            let taffy_count = self.tree.child_count(node);
             let mut child_slot = 0usize;
             for i in 1..=count {
                 if let Ok(Value::Table(child_tbl)) = children_tbl.raw_get::<Value>(i) {
-                    if let Some(&taffy_child) = taffy_children.get(child_slot) {
+                    if child_slot < taffy_count
+                        && let Ok(taffy_child) = self.tree.child_at_index(node, child_slot)
+                    {
                         self.write_layout(lua, &child_tbl, taffy_child, abs_x, abs_y, depth + 1)?;
                     }
                     child_slot += 1;
@@ -311,16 +320,22 @@ fn read_style(tbl: &Table) -> Style {
             style.flex_basis = auto();
         }
     }
-    if let Some(v) = opt_f32(tbl, "flex_grow") {
+    if let Some(v) = opt_f32(tbl, "flex_grow")
+        && v >= 0.0
+    {
         style.flex_grow = v;
     }
-    if let Some(v) = opt_f32(tbl, "flex_shrink") {
+    if let Some(v) = opt_f32(tbl, "flex_shrink")
+        && v >= 0.0
+    {
         style.flex_shrink = v;
     }
     if let Some(dim) = read_dim(tbl, "flex_basis").to_dimension() {
         style.flex_basis = dim;
     }
-    if let Some(v) = opt_f32(tbl, "aspect_ratio") {
+    if let Some(v) = opt_f32(tbl, "aspect_ratio")
+        && v > 0.0
+    {
         style.aspect_ratio = Some(v);
     }
 
@@ -480,11 +495,12 @@ fn has_field(tbl: &Table, key: &str) -> bool {
 }
 
 fn opt_f32(tbl: &Table, key: &str) -> Option<f32> {
-    match tbl.raw_get::<Value>(key) {
-        Ok(Value::Number(n)) if n.is_finite() => Some(n as f32),
-        Ok(Value::Integer(i)) => Some(i as f32),
-        _ => None,
-    }
+    let v = match tbl.raw_get::<Value>(key) {
+        Ok(Value::Number(n)) => n as f32,
+        Ok(Value::Integer(i)) => i as f32,
+        _ => return None,
+    };
+    v.is_finite().then_some(v)
 }
 
 fn opt_lua_string(tbl: &Table, key: &str) -> Option<mlua::String> {
@@ -503,7 +519,14 @@ fn opt_str_map<T>(tbl: &Table, key: &str, f: impl FnOnce(&str) -> Option<T>) -> 
 
 fn read_dim(tbl: &Table, key: &str) -> DimValue {
     match tbl.raw_get::<Value>(key) {
-        Ok(Value::Number(n)) if n.is_finite() => DimValue::Point(n as f32),
+        Ok(Value::Number(n)) => {
+            let v = n as f32;
+            if v.is_finite() {
+                DimValue::Point(v)
+            } else {
+                DimValue::None
+            }
+        }
         Ok(Value::Integer(i)) => DimValue::Point(i as f32),
         Ok(Value::String(s)) => {
             let bytes = s.as_bytes();
@@ -606,6 +629,45 @@ mod tests {
             assert(cards[1]._box.w == 168 and cards[2]._box.w == 168)
             "#,
             "=flex cards",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn layout_rejects_f32_overflow_nonpositive_aspect_and_dag_blowup() {
+        let mut rt = crate::runtime::test_runtime();
+        let native =
+            crate::ui::WindowManager::create_native_table(std::rc::Rc::clone(&rt.windows), &rt.lua)
+                .expect("native table");
+        rt.lua.globals().set("native", native).expect("set native");
+
+        rt.load_and_run_buffer(
+            r#"
+            local root = {
+                width = 200,
+                height = 100,
+                children = {
+                    { width = 1e308, height = 20, flex_grow = 1e308, aspect_ratio = 0 },
+                    { width = 40, height = 20, aspect_ratio = -2 },
+                },
+            }
+            local ok, err = native.layout(root, 200, 100)
+            assert(ok == true, tostring(err))
+            local b1 = root.children[1]._box
+            local b2 = root.children[2]._box
+            assert(b1.w == b1.w and b1.w < math.huge)
+            assert(b2.w == 40 and b2.h == 20)
+
+            -- Binary DAG of depth 20 expands to 2^20 nodes and must trip NODE_COUNT_MAX.
+            local leaf = { width = 1, height = 1 }
+            local cur = leaf
+            for _ = 1, 20 do
+                cur = { children = { cur, cur } }
+            end
+            local dag_ok, dag_err = native.layout(cur, 200, 100)
+            assert(dag_ok == nil and dag_err == "LayoutTooManyNodes", tostring(dag_err))
+            "#,
+            "=layout bounds",
         )
         .unwrap();
     }

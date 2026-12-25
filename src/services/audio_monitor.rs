@@ -1,5 +1,6 @@
 use std::f32::consts::{PI, TAU};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,7 +22,9 @@ use spa::pod::{Object, Pod, Value as SpaValue};
 use spa::utils::{Direction, SpaTypes};
 
 const FFT_SIZE: usize = 1024;
+const CHANNELS_MAX: u32 = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+const CONNECT_BACKOFF: Duration = Duration::from_secs(5);
 const BEAT_COOLDOWN: Duration = Duration::from_millis(120);
 const AGC_TARGET_RMS: f32 = 0.10;
 const AGC_MIN_RMS: f32 = 5e-5;
@@ -97,6 +100,7 @@ pub struct AudioMonitor {
     shared: Arc<Mutex<MonitorFrame>>,
     bands: usize,
     waveform_len: usize,
+    last_connect_attempt: Option<Instant>,
 }
 
 impl AudioMonitor {
@@ -108,11 +112,20 @@ impl AudioMonitor {
             shared: Arc::new(Mutex::new(MonitorFrame::empty(cfg.bands, cfg.waveform_len))),
             bands: cfg.bands,
             waveform_len: cfg.waveform_len,
+            last_connect_attempt: None,
         }
     }
 
     pub fn start(&mut self, mut cfg: MonitorConfig) -> Result<(), String> {
         self.stop();
+        if self
+            .last_connect_attempt
+            .is_some_and(|t| t.elapsed() < CONNECT_BACKOFF)
+        {
+            return Err("PipeWire monitor connect backoff".to_string());
+        }
+        self.last_connect_attempt = Some(Instant::now());
+
         cfg.bands = cfg.bands.clamp(4, 128);
         cfg.smoothing = cfg.smoothing.clamp(0.0, 0.98);
         cfg.waveform_len = cfg.waveform_len.clamp(16, 256);
@@ -122,16 +135,19 @@ impl AudioMonitor {
 
         let (quit_tx, quit_rx) = pw_channel::channel::<()>();
         let (ready_tx, ready_rx) = bounded(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_c = Arc::clone(&cancelled);
 
         let handle = thread::Builder::new()
             .name("hati-pw-mon".to_string())
             .spawn(move || {
-                run_monitor_thread(cfg, quit_rx, worker_frame, ready_tx);
+                run_monitor_thread(cfg, quit_rx, worker_frame, ready_tx, cancelled_c);
             })
             .map_err(|e| e.to_string())?;
 
         match ready_rx.recv_timeout(CONNECT_TIMEOUT) {
             Ok(Ok(())) => {
+                self.last_connect_attempt = None;
                 self.bands = bands;
                 self.waveform_len = waveform_len;
                 self.shared = shared;
@@ -144,8 +160,8 @@ impl AudioMonitor {
                 Err(err)
             }
             Err(RecvTimeoutError::Timeout) => {
-                // Startup may still be blocked. The worker owns its own frame and
-                // will consume this quit request if it reaches the main loop.
+                // Signal cancellation so the worker exits without entering the main loop.
+                cancelled.store(true, Ordering::Release);
                 let _ = quit_tx.send(());
                 Err("PipeWire monitor connect timeout".to_string())
             }
@@ -200,7 +216,7 @@ struct Analyzer {
     smoothed: Vec<f32>,
     agc_rms: f32,
     bass_avg: f32,
-    last_beat: Instant,
+    last_beat: Option<Instant>,
     shared: Arc<Mutex<MonitorFrame>>,
 }
 
@@ -223,7 +239,7 @@ impl Analyzer {
             smoothed: vec![0.0; bands],
             agc_rms: AGC_TARGET_RMS,
             bass_avg: 0.05,
-            last_beat: Instant::now() - BEAT_COOLDOWN,
+            last_beat: None,
             shared,
         }
     }
@@ -234,7 +250,7 @@ impl Analyzer {
         self.smoothed.fill(0.0);
         self.agc_rms = AGC_TARGET_RMS;
         self.bass_avg = 0.05;
-        self.last_beat = Instant::now() - BEAT_COOLDOWN;
+        self.last_beat = None;
         if let Ok(mut out) = self.shared.lock() {
             *out = MonitorFrame::empty(self.cfg.bands, self.cfg.waveform_len);
         }
@@ -341,11 +357,12 @@ impl Analyzer {
             return;
         };
         let now = Instant::now();
-        out.beat = bass > 0.28
-            && bass > self.bass_avg * 1.32
-            && now.duration_since(self.last_beat) >= BEAT_COOLDOWN;
+        let cooldown_elapsed = self
+            .last_beat
+            .is_none_or(|prev| now.duration_since(prev) >= BEAT_COOLDOWN);
+        out.beat = bass > 0.28 && bass > self.bass_avg * 1.32 && cooldown_elapsed;
         if out.beat {
-            self.last_beat = now;
+            self.last_beat = Some(now);
         }
 
         let step = FFT_SIZE / self.cfg.waveform_len;
@@ -425,6 +442,7 @@ fn run_monitor_thread(
     quit_rx: pw_channel::Receiver<()>,
     shared: Arc<Mutex<MonitorFrame>>,
     ready_tx: crossbeam_channel::Sender<Result<(), String>>,
+    cancelled: Arc<AtomicBool>,
 ) {
     init_pipewire();
 
@@ -449,6 +467,9 @@ fn run_monitor_thread(
             return;
         }
     };
+    if cancelled.load(Ordering::Acquire) {
+        return;
+    }
 
     let mut props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
@@ -507,7 +528,7 @@ fn run_monitor_thread(
                     st.sample_rate = info.rate();
                 }
                 if info.channels() > 0 {
-                    st.channels = info.channels();
+                    st.channels = info.channels().min(CHANNELS_MAX);
                 }
             }
         })
@@ -574,6 +595,9 @@ fn run_monitor_thread(
         ml_quit.quit();
     });
 
+    if cancelled.load(Ordering::Acquire) {
+        return;
+    }
     let _ = ready_tx.send(Ok(()));
     mainloop.run();
 }
@@ -664,12 +688,16 @@ mod tests {
                 peak_band > 0.35,
                 "expected AGC-boosted peak band, got {peak_band}"
             );
-            assert!(frame.bass > 0.1, "expected AGC-boosted bass, got {}", frame.bass);
-            let wf_peak = frame
-                .waveform
-                .iter()
-                .fold(0.0f32, |m, &s| m.max(s.abs()));
-            assert!(wf_peak > 0.05, "expected AGC-boosted waveform, got {wf_peak}");
+            assert!(
+                frame.bass > 0.1,
+                "expected AGC-boosted bass, got {}",
+                frame.bass
+            );
+            let wf_peak = frame.waveform.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            assert!(
+                wf_peak > 0.05,
+                "expected AGC-boosted waveform, got {wf_peak}"
+            );
         }
 
         let silence = vec![0u8; FFT_SIZE * 4];

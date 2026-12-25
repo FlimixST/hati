@@ -13,7 +13,28 @@ use mlua::{Lua, MultiValue, Result as LuaResult, Value};
 use crate::runtime::vm;
 
 use super::lua_args::*;
-use super::{SceneInstance, SceneManager};
+use super::{MAX_ASSET_FILE_BYTES, SceneInstance, SceneManager, read_file_bounded};
+
+pub(super) fn initial_anim_time(speed: f32, dur: f32, looping: bool) -> f32 {
+    if speed < 0.0 && !looping && dur > 0.0 {
+        dur
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn advance_anim_time(time: f32, dt: f32, speed: f32, dur: f32, looping: bool) -> f32 {
+    let next = time + dt * speed;
+    if dur > 0.0 {
+        if looping {
+            next.rem_euclid(dur)
+        } else {
+            next.clamp(0.0, dur)
+        }
+    } else {
+        next.max(0.0)
+    }
+}
 
 pub(super) struct GltfAnimState {
     rig: GltfRig,
@@ -171,7 +192,11 @@ impl NodeAnim {
     }
 }
 
-pub(super) fn step_scene(scene: &mut SceneInstance, gpu_pair: Option<(&Device, &mut Renderer)>, dt: f32) {
+pub(super) fn step_scene(
+    scene: &mut SceneInstance,
+    gpu_pair: Option<(&Device, &mut Renderer)>,
+    dt: f32,
+) {
     scene.world.post.time_seconds += dt;
     if dt > 0.0 {
         scene.fps_window_s += dt;
@@ -183,10 +208,7 @@ pub(super) fn step_scene(scene: &mut SceneInstance, gpu_pair: Option<(&Device, &
         }
     }
 
-    let synced_time = scene
-        .music
-        .as_ref()
-        .and_then(|c| c.position_seconds());
+    let synced_time = scene.music.as_ref().and_then(|c| c.position_seconds());
 
     let mut any_gpu_updates = false;
     if let Some(cam_vmd) = scene.camera_vmd.as_mut()
@@ -215,33 +237,25 @@ pub(super) fn step_scene(scene: &mut SceneInstance, gpu_pair: Option<(&Device, &
                     let Some(clip_idx) = state.clip else {
                         continue;
                     };
-                    state.time += dt * state.speed;
-                    if !state.looping {
-                        let dur = state
+                    let dur = state
+                        .rig
+                        .clips
+                        .get(clip_idx)
+                        .map_or(0.0, |c| c.duration_seconds);
+                    state.time = advance_anim_time(state.time, dt, state.speed, dur, state.looping);
+                    if let Some(prev_idx) = state.prev_clip {
+                        let prev_dur = state
                             .rig
                             .clips
-                            .get(clip_idx)
+                            .get(prev_idx)
                             .map_or(0.0, |c| c.duration_seconds);
-                        state.time = if dur > 0.0 {
-                            state.time.clamp(0.0, dur)
-                        } else {
-                            state.time.max(0.0)
-                        };
-                    }
-                    if let Some(prev_idx) = state.prev_clip {
-                        state.prev_time += dt * state.speed;
-                        if !state.prev_looping {
-                            let prev_dur = state
-                                .rig
-                                .clips
-                                .get(prev_idx)
-                                .map_or(0.0, |c| c.duration_seconds);
-                            state.prev_time = if prev_dur > 0.0 {
-                                state.prev_time.clamp(0.0, prev_dur)
-                            } else {
-                                state.prev_time.max(0.0)
-                            };
-                        }
+                        state.prev_time = advance_anim_time(
+                            state.prev_time,
+                            dt,
+                            state.speed,
+                            prev_dur,
+                            state.prev_looping,
+                        );
                         state.fade_elapsed += dt;
                         let w = if state.fade_duration > 0.0 {
                             (state.fade_elapsed / state.fade_duration).clamp(0.0, 1.0)
@@ -374,8 +388,6 @@ pub(super) fn step_scene(scene: &mut SceneInstance, gpu_pair: Option<(&Device, &
     }
 }
 
-
-
 pub(super) fn lua_node_morphs(
     mgr_rc: &Rc<RefCell<SceneManager>>,
     lua: &Lua,
@@ -402,7 +414,6 @@ pub(super) fn lua_node_morphs(
     Ok(MultiValue::from_vec(vec![Value::Table(out)]))
 }
 
-
 pub(super) fn lua_node_play(
     mgr_rc: &Rc<RefCell<SceneManager>>,
     lua: &Lua,
@@ -418,13 +429,13 @@ pub(super) fn lua_node_play(
     let opts = arg_table(&args, 3);
     let looping = opts.and_then(|t| tbl_bool(t, "loop")).unwrap_or(true);
     let speed = opts.and_then(|t| tbl_f32(t, "speed")).unwrap_or(1.0);
-    let fade = opts.and_then(|t| tbl_f32(t, "fade")).unwrap_or(0.0).max(0.0);
+    let fade = opts
+        .and_then(|t| tbl_f32(t, "fade"))
+        .unwrap_or(0.0)
+        .max(0.0);
 
     let resolved_vmd = match &clip_val {
-        Value::String(s) => s
-            .to_str()
-            .ok()
-            .map(|p| mgr_rc.borrow().resolve_path(&p)),
+        Value::String(s) => s.to_str().ok().map(|p| mgr_rc.borrow().resolve_path(&p)),
         _ => None,
     };
 
@@ -448,7 +459,11 @@ pub(super) fn lua_node_play(
                     .map(|i| i as usize)
                     .filter(|&i| i < state.rig.clips.len()),
                 Value::Nil => {
-                    if !state.rig.clips.is_empty() { Some(0) } else { None }
+                    if !state.rig.clips.is_empty() {
+                        Some(0)
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };
@@ -465,8 +480,13 @@ pub(super) fn lua_node_play(
                 state.prev_clip = None;
                 state.fade_duration = 0.0;
             }
+            let dur = state
+                .rig
+                .clips
+                .get(next_idx)
+                .map_or(0.0, |c| c.duration_seconds);
             state.clip = Some(next_idx);
-            state.time = 0.0;
+            state.time = initial_anim_time(speed, dur, looping);
             state.looping = looping;
             state.speed = speed;
         }
@@ -474,7 +494,7 @@ pub(super) fn lua_node_play(
             let Some(vmd_path) = resolved_vmd else {
                 return vm::nil_err(lua, "expected vmd file path");
             };
-            let bytes = match std::fs::read(&vmd_path) {
+            let bytes = match read_file_bounded(&vmd_path, MAX_ASSET_FILE_BYTES) {
                 Ok(b) => b,
                 Err(err) => return vm::nil_err(lua, format!("failed to read vmd: {err}")),
             };
@@ -495,12 +515,12 @@ pub(super) fn lua_node_play(
             state.duration_seconds = bone_clip.duration_seconds.max(morph_dur);
             state.bone_clip = Some(bone_clip);
             state.morph_clip = Some(morph_clip);
-            state.time = 0.0;
+            state.time = initial_anim_time(speed, state.duration_seconds, looping);
             state.looping = looping;
             state.speed = speed;
             state.playing = true;
             state.physics_needs_reset = true;
-            state.last_eval_t = 0.0;
+            state.last_eval_t = state.time;
         }
         NodeAnim::None => {
             return vm::nil_err(lua, "model has no animation rig");
@@ -607,3 +627,23 @@ pub(super) fn lua_node_morph(
     ok_bool(false)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reverse_playback_initializes_at_duration_and_wraps_when_looping() {
+        let dur = 2.0_f32;
+        let t0 = initial_anim_time(-1.0, dur, false);
+        assert_eq!(t0, dur);
+        let t1 = advance_anim_time(t0, 0.5, -1.0, dur, false);
+        assert!((t1 - 1.5).abs() < 1e-6);
+        let t2 = advance_anim_time(t1, 3.0, -1.0, dur, false);
+        assert_eq!(t2, 0.0);
+
+        let loop_t0 = initial_anim_time(-1.0, dur, true);
+        assert_eq!(loop_t0, 0.0);
+        let loop_t1 = advance_anim_time(loop_t0, 0.25, -1.0, dur, true);
+        assert!((loop_t1 - 1.75).abs() < 1e-6);
+    }
+}

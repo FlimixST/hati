@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use rustix::event::epoll::EventFlags;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+use rustix::io::{read as rustix_read, write as rustix_write, Errno};
 use rustix::pipe::{pipe_with, PipeFlags};
 use thiserror::Error;
 use wayland_client::backend::ReadEventsGuard;
@@ -103,6 +106,8 @@ const CLIPBOARD_MAX_BYTES: usize = 4 * 1024 * 1024;
 const CLIPBOARD_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIPBOARD_SEND_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_PENDING_OFFERS: usize = 16;
+const WINDOW_EVENTS_MAX: usize = 4096;
+const WINDOWS_MAX: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum WaylandError {
@@ -389,6 +394,14 @@ impl WaylandState {
             .map(|o| (o.handle.id().protocol_id(), o.name.clone()))
             .collect()
     }
+
+    fn push_window_event(&mut self, ev: WindowEvent) {
+        if self.window_events.len() >= WINDOW_EVENTS_MAX {
+            log::warn!("wayland: window event queue full ({WINDOW_EVENTS_MAX}), dropping event");
+            return;
+        }
+        self.window_events.push(ev);
+    }
 }
 
 /// Shared Wayland connection integrated with `Reactor`.
@@ -398,6 +411,7 @@ pub struct WaylandConnection {
     state: WaylandState,
     registry: WlRegistry,
     fd_token: Option<FdToken>,
+    want_write: bool,
     repeat_timer: Option<TimerToken>,
     capture_retry_timer: Option<TimerToken>,
     read_guard: Option<ReadEventsGuard>,
@@ -405,7 +419,8 @@ pub struct WaylandConnection {
 
 impl WaylandConnection {
     pub fn connect(reactor: &mut Reactor) -> Result<Self, WaylandError> {
-        let conn = Connection::connect_to_env().map_err(|e| WaylandError::Connect(e.to_string()))?;
+        let conn =
+            Connection::connect_to_env().map_err(|e| WaylandError::Connect(e.to_string()))?;
         let mut event_queue = conn.new_event_queue::<WaylandState>();
         let qh = event_queue.handle();
         let mut state = WaylandState::new(reactor.waker());
@@ -431,7 +446,8 @@ impl WaylandConnection {
         state.ready = true;
 
         let fd = conn.as_fd().as_raw_fd();
-        let fd_token = reactor.add_fd(fd, EventFlags::IN)?;
+        // SAFETY: fd belongs to conn, which outlives its reactor registration.
+        let fd_token = unsafe { reactor.add_fd(fd, EventFlags::IN)? };
 
         Ok(Self {
             conn,
@@ -439,6 +455,7 @@ impl WaylandConnection {
             state,
             registry,
             fd_token: Some(fd_token),
+            want_write: false,
             repeat_timer: None,
             capture_retry_timer: None,
             read_guard: None,
@@ -515,13 +532,16 @@ impl WaylandConnection {
 
     pub fn handle_timer_event(&mut self, token: TimerToken, reactor: &mut Reactor) -> bool {
         if self.repeat_timer == Some(token) {
-            if let (Some(rep), Some(win_id)) = (&self.state.repeat_active, self.state.keyboard_focus)
+            if let (Some(rep), Some(win_id)) =
+                (&self.state.repeat_active, self.state.keyboard_focus)
             {
                 let mods = self.state.current_modifiers();
-                self.state.window_events.push(WindowEvent::Key {
+                let name = rep.name.clone();
+                let text = rep.text.clone();
+                self.state.push_window_event(WindowEvent::Key {
                     window_id: win_id,
-                    name: rep.name.clone(),
-                    text: rep.text.clone(),
+                    name,
+                    text,
                     mods,
                 });
             } else {
@@ -546,11 +566,19 @@ impl WaylandConnection {
             return Ok(());
         };
         match self.conn.flush() {
-            Ok(()) => reactor.mod_fd(token, EventFlags::IN)?,
+            Ok(()) => {
+                if self.want_write {
+                    reactor.mod_fd(token, EventFlags::IN)?;
+                    self.want_write = false;
+                }
+            }
             Err(wayland_client::backend::WaylandError::Io(ref err))
                 if err.kind() == io::ErrorKind::WouldBlock =>
             {
-                reactor.mod_fd(token, EventFlags::IN | EventFlags::OUT)?;
+                if !self.want_write {
+                    reactor.mod_fd(token, EventFlags::IN | EventFlags::OUT)?;
+                    self.want_write = true;
+                }
             }
             Err(err) => return Err(WaylandError::Dispatch(err.to_string())),
         }
@@ -564,7 +592,7 @@ impl WaylandConnection {
             .as_deref()
             .and_then(|name| self.find_output(name).cloned());
         let scale_num = self.state.scale_for_output(output.as_ref());
-        let id = self.alloc_window_id();
+        let id = self.alloc_window_id()?;
 
         let window = match options.kind {
             WindowKind::Layer => {
@@ -689,6 +717,12 @@ impl WaylandConnection {
         }
     }
 
+    pub fn cancel_window_frame(&mut self, window_id: usize) {
+        if let Some(win) = self.window_mut(window_id) {
+            win.cancel_frame();
+        }
+    }
+
     pub fn set_window_viewport_destination(&self, window_id: usize, width: i32, height: i32) {
         if let Some(win) = self.window(window_id) {
             win.set_viewport_destination(width, height);
@@ -768,7 +802,15 @@ impl WaylandConnection {
         }
         dev.set_selection(Some(&source), self.state.serial);
         self.state.clipboard_source = Some(source);
-        let _ = self.conn.flush();
+        if let Err(err) = self.conn.flush()
+            && !matches!(
+                err,
+                wayland_client::backend::WaylandError::Io(ref io_err)
+                    if io_err.kind() == io::ErrorKind::WouldBlock
+            )
+        {
+            log::warn!("wayland: clipboard flush failed: {err}");
+        }
         true
     }
 
@@ -782,15 +824,18 @@ impl WaylandConnection {
         let (read_fd, write_fd) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).ok()?;
         offer.receive(mime.to_string(), write_fd.as_fd());
         drop(write_fd);
-        let _ = self.conn.flush();
+        if let Err(err) = self.conn.flush()
+            && !matches!(
+                err,
+                wayland_client::backend::WaylandError::Io(ref io_err)
+                    if io_err.kind() == io::ErrorKind::WouldBlock
+            )
+        {
+            log::warn!("wayland: clipboard receive flush failed: {err}");
+        }
 
         let mut out = Vec::new();
         let mut buf = [0u8; 8192];
-        let mut pfd = libc::pollfd {
-            fd: read_fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
         let deadline = Instant::now() + CLIPBOARD_RECV_TIMEOUT;
         let mut got_eof = false;
 
@@ -799,52 +844,47 @@ impl WaylandConnection {
             if remaining.is_zero() {
                 break;
             }
-            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
-            pfd.revents = 0;
-            // SAFETY: pfd points to a valid pollfd for 1 descriptor.
-            let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if ready < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
+            let timeout = Timespec {
+                tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(remaining.subsec_nanos()),
+            };
+            let mut pfd = [PollFd::new(&read_fd, PollFlags::IN)];
+            match poll(&mut pfd, Some(&timeout)) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(Errno::INTR) => continue,
+                Err(_) => break,
             }
-            if ready == 0 {
-                break;
-            }
-            if (pfd.revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+            let revents = pfd[0].revents();
+            if revents.intersects(PollFlags::IN | PollFlags::HUP) {
                 let mut eof = false;
                 loop {
                     let cap = (CLIPBOARD_MAX_BYTES - out.len()).min(buf.len());
                     if cap == 0 {
                         break;
                     }
-                    // SAFETY: read_fd is a valid pipe fd and buf[..cap] is writable.
-                    let n = unsafe { libc::read(read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), cap) };
-                    if n > 0 {
-                        out.extend_from_slice(&buf[..n as usize]);
-                        continue;
+                    match rustix_read(&read_fd, &mut buf[..cap]) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            out.extend_from_slice(&buf[..n]);
+                        }
+                        Err(Errno::INTR) => continue,
+                        Err(Errno::AGAIN) => break,
+                        Err(_) => {
+                            eof = true;
+                            break;
+                        }
                     }
-                    if n == 0 {
-                        eof = true;
-                        break;
-                    }
-                    let kind = io::Error::last_os_error().kind();
-                    if kind == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    if kind == io::ErrorKind::WouldBlock {
-                        break;
-                    }
-                    eof = true;
-                    break;
                 }
                 if eof {
                     got_eof = true;
                     break;
                 }
             }
-            if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+            if revents.intersects(PollFlags::ERR | PollFlags::HUP) {
                 got_eof = true;
                 break;
             }
@@ -1015,7 +1055,10 @@ impl WaylandConnection {
         self.state.capture.pump_streaming(&qh);
     }
 
-    pub fn capture_output_rgba(&mut self, output_name: &str) -> Result<CapturedImage, OutputCaptureError> {
+    pub fn capture_output_rgba(
+        &mut self,
+        output_name: &str,
+    ) -> Result<CapturedImage, OutputCaptureError> {
         self.cancel_read();
         let shm = self
             .state
@@ -1057,6 +1100,11 @@ impl WaylandConnection {
         if let Some(tok) = self.fd_token.take() {
             reactor.remove_fd(tok);
         }
+        self.want_write = false;
+        self.destroy_protocol_objects();
+    }
+
+    fn destroy_protocol_objects(&mut self) {
         for slot in &mut self.state.windows {
             if let Some(mut win) = slot.take() {
                 win.destroy();
@@ -1127,15 +1175,18 @@ impl WaylandConnection {
             .map(|o| &o.handle)
     }
 
-    fn alloc_window_id(&mut self) -> usize {
+    fn alloc_window_id(&mut self) -> Result<usize, WaylandError> {
         for (idx, slot) in self.state.windows.iter().enumerate() {
             if slot.is_none() {
-                return idx;
+                return Ok(idx);
             }
+        }
+        if self.state.windows.len() >= WINDOWS_MAX {
+            return Err(WaylandError::InvalidWindow("window limit reached"));
         }
         let id = self.state.windows.len();
         self.state.windows.push(None);
-        id
+        Ok(id)
     }
 
     fn sync_timers(&mut self, reactor: &mut Reactor) {
@@ -1152,8 +1203,7 @@ impl WaylandConnection {
             }
             if self.state.repeat_rate > 0 && self.state.repeat_delay >= 0 {
                 let delay = Duration::from_millis(self.state.repeat_delay.max(1) as u64);
-                let interval =
-                    Duration::from_millis((1000 / self.state.repeat_rate).max(1) as u64);
+                let interval = Duration::from_millis((1000 / self.state.repeat_rate).max(1) as u64);
                 self.repeat_timer = Some(reactor.add_timer(delay, Some(interval)));
             }
         }
@@ -1172,6 +1222,52 @@ impl WaylandConnection {
         }
         self.capture_retry_timer =
             Some(reactor.add_timer(Duration::from_millis(u64::from(delay_ms)), None));
+    }
+}
+
+impl Drop for WaylandConnection {
+    fn drop(&mut self) {
+        self.cancel_read();
+        self.destroy_protocol_objects();
+    }
+}
+
+fn write_clipboard_fd(fd: OwnedFd, data: &[u8]) {
+    if let Ok(flags) = fcntl_getfl(&fd)
+        && let Err(err) = fcntl_setfl(&fd, flags | OFlags::NONBLOCK)
+    {
+        log::warn!("wayland: failed to set clipboard pipe non-blocking: {err}");
+    }
+    let mut offset = 0usize;
+    let deadline = Instant::now() + CLIPBOARD_SEND_TIMEOUT;
+    while offset < data.len() {
+        match rustix_write(&fd, &data[offset..]) {
+            Ok(0) => break,
+            Ok(written) => offset += written,
+            Err(Errno::INTR) => continue,
+            Err(Errno::AGAIN) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let timeout = Timespec {
+                    tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
+                    tv_nsec: i64::from(remaining.subsec_nanos()),
+                };
+                let mut pfd = [PollFd::new(&fd, PollFlags::OUT)];
+                match poll(&mut pfd, Some(&timeout)) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if pfd[0].revents().intersects(PollFlags::ERR | PollFlags::HUP) {
+                            break;
+                        }
+                    }
+                    Err(Errno::INTR) => continue,
+                    Err(_) => break,
+                }
+            }
+            Err(_) => break,
+        }
     }
 }
 
@@ -1229,7 +1325,9 @@ fn probe_scale(conn: &Connection, state: &mut WaylandState) {
     };
     let surface = compositor.create_surface(&qh, ());
     let fscale = manager.get_fractional_scale(&surface, &qh, ());
-    let _ = queue.roundtrip(&mut probe);
+    if let Err(err) = queue.roundtrip(&mut probe) {
+        log::warn!("wayland: scale probe roundtrip failed: {err}");
+    }
     state.default_scale_num = probe.scale_num;
     fscale.destroy();
     surface.destroy();
@@ -1265,7 +1363,9 @@ fn probe_output_scales(conn: &Connection, state: &mut WaylandState) {
         layer.set_size(1, 1);
         layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
         surface.commit();
-        let _ = queue.roundtrip(&mut probe);
+        if let Err(err) = queue.roundtrip(&mut probe) {
+            log::warn!("wayland: output scale probe roundtrip failed: {err}");
+        }
         if probe.received {
             slot.scale_num = probe.scale_num;
             slot.has_fractional_scale = true;
@@ -1388,21 +1488,26 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     if state.capture.source_mgr.is_none() =>
                 {
                     let mgr = registry.bind::<ExtForeignToplevelImageCaptureSourceManagerV1, _, _>(
-                        name, 1, qh, (),
+                        name,
+                        1,
+                        qh,
+                        (),
                     );
                     state.capture.bind_source_manager(mgr);
                 }
                 "ext_output_image_capture_source_manager_v1"
                     if state.output_source_mgr.is_none() =>
                 {
-                    state.output_source_mgr = Some(
-                        registry
-                            .bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(name, 1, qh, ()),
-                    );
+                    state.output_source_mgr =
+                        Some(registry.bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(
+                            name,
+                            1,
+                            qh,
+                            (),
+                        ));
                 }
                 "ext_image_copy_capture_manager_v1" if state.capture.capture_mgr.is_none() => {
-                    let mgr =
-                        registry.bind::<ExtImageCopyCaptureManagerV1, _, _>(name, 1, qh, ());
+                    let mgr = registry.bind::<ExtImageCopyCaptureManagerV1, _, _>(name, 1, qh, ());
                     state.capture.bind_capture_manager(mgr);
                 }
                 "ext_workspace_manager_v1" if state.wm.workspace_mgr.is_none() => {
@@ -1458,7 +1563,7 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
 impl Dispatch<WlOutput, OutputSlotData> for WaylandState {
     fn event(
         state: &mut Self,
-        _: &WlOutput,
+        output: &WlOutput,
         event: wl_output::Event,
         data: &OutputSlotData,
         _: &Connection,
@@ -1467,6 +1572,9 @@ impl Dispatch<WlOutput, OutputSlotData> for WaylandState {
         let Some(Some(slot)) = state.outputs.get_mut(data.0) else {
             return;
         };
+        if slot.handle.id() != output.id() {
+            return;
+        }
         match event {
             wl_output::Event::Name { name } => {
                 if slot.name != name {
@@ -1510,7 +1618,12 @@ impl Dispatch<WlOutput, OutputSlotData> for WaylandState {
             wl_output::Event::Scale { factor }
                 if !slot.has_fractional_scale && factor > 0 && factor <= 10 =>
             {
-                let scale_num = (factor as u32) * SCALE_BASE;
+                let Some(scale_num) = u32::try_from(factor)
+                    .ok()
+                    .and_then(|f| f.checked_mul(SCALE_BASE))
+                else {
+                    return;
+                };
                 if scale_num != slot.scale_num {
                     slot.scale_num = scale_num;
                     state.scale_dirty = true;
@@ -1566,7 +1679,7 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                 if let Some(Some(win)) = state.windows.get_mut(win_id) {
                     win.set_pointer_position(None);
                 }
-                state.window_events.push(WindowEvent::Motion {
+                state.push_window_event(WindowEvent::Motion {
                     window_id: win_id,
                     position: None,
                 });
@@ -1609,7 +1722,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     if let Some(Some(win)) = state.windows.get_mut(prev) {
                         win.set_pointer_position(None);
                     }
-                    state.window_events.push(WindowEvent::Motion {
+                    state.push_window_event(WindowEvent::Motion {
                         window_id: prev,
                         position: None,
                     });
@@ -1623,7 +1736,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     if let Some(Some(win)) = state.windows.get_mut(win_id) {
                         win.set_pointer_position(Some(pos));
                     }
-                    state.window_events.push(WindowEvent::Motion {
+                    state.push_window_event(WindowEvent::Motion {
                         window_id: win_id,
                         position: Some(pos),
                     });
@@ -1634,7 +1747,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     if let Some(Some(win)) = state.windows.get_mut(win_id) {
                         win.set_pointer_position(None);
                     }
-                    state.window_events.push(WindowEvent::Motion {
+                    state.push_window_event(WindowEvent::Motion {
                         window_id: win_id,
                         position: None,
                     });
@@ -1658,7 +1771,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     }
                     win.set_pointer_position(Some(pos));
                 }
-                state.window_events.push(WindowEvent::Motion {
+                state.push_window_event(WindowEvent::Motion {
                     window_id: win_id,
                     position: Some(pos),
                 });
@@ -1680,7 +1793,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     return;
                 };
                 let down = matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
-                state.window_events.push(WindowEvent::Button {
+                state.push_window_event(WindowEvent::Button {
                     window_id: win_id,
                     button,
                     down,
@@ -1717,7 +1830,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     return;
                 };
                 if dx != 0.0 || dy != 0.0 {
-                    state.window_events.push(WindowEvent::Scroll {
+                    state.push_window_event(WindowEvent::Scroll {
                         window_id: win_id,
                         position,
                         dy,
@@ -1775,9 +1888,7 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
             wl_keyboard::Event::Leave { .. } => {
                 state.stop_repeat();
                 if let Some(prev) = state.keyboard_focus.take() {
-                    state
-                        .window_events
-                        .push(WindowEvent::KeyboardLeave { window_id: prev });
+                    state.push_window_event(WindowEvent::KeyboardLeave { window_id: prev });
                 }
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
@@ -1805,7 +1916,9 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                 ..
             } => {
                 state.serial = serial;
-                let code = key + 8;
+                let Some(code) = key.checked_add(8) else {
+                    return;
+                };
                 let pressed = matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
 
                 if !pressed {
@@ -1830,7 +1943,7 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                     return;
                 };
                 let mods = state.current_modifiers();
-                state.window_events.push(WindowEvent::Key {
+                state.push_window_event(WindowEvent::Key {
                     window_id: win_id,
                     name: name.clone(),
                     text: text.clone(),
@@ -1954,61 +2067,29 @@ impl Dispatch<WlDataSource, ()> for WaylandState {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_data_source::Event::Send { fd, .. } => {
-                let raw_fd = fd.as_raw_fd();
-                // SAFETY: raw_fd is a valid pipe fd owned by `fd` for the duration of this handler.
-                unsafe {
-                    let flags = libc::fcntl(raw_fd, libc::F_GETFL);
-                    if flags >= 0 {
-                        libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                    }
+            wl_data_source::Event::Send { mime_type, fd } => {
+                if state
+                    .clipboard_source
+                    .as_ref()
+                    .is_none_or(|s| s.id() != source.id())
+                {
+                    return;
                 }
-                let data = &state.clipboard_data;
-                let mut offset = 0usize;
-                let mut pfd = libc::pollfd {
-                    fd: raw_fd,
-                    events: libc::POLLOUT,
-                    revents: 0,
+                let mime_matches = if state.clipboard_is_image {
+                    mime_type == "image/png"
+                } else {
+                    mime_type == "text/plain;charset=utf-8" || mime_type == "text/plain"
                 };
-                let deadline = Instant::now() + CLIPBOARD_SEND_TIMEOUT;
-                while offset < data.len() {
-                    // SAFETY: raw_fd is valid and data[offset..] is readable.
-                    let written = unsafe {
-                        libc::write(
-                            raw_fd,
-                            data[offset..].as_ptr().cast(),
-                            data.len() - offset,
-                        )
-                    };
-                    if written > 0 {
-                        offset += written as usize;
-                        continue;
-                    }
-                    let kind = io::Error::last_os_error().kind();
-                    if kind == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    if kind == io::ErrorKind::WouldBlock {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
-                        pfd.revents = 0;
-                        // SAFETY: pfd points to a valid pollfd for 1 descriptor.
-                        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                        if ready < 0 {
-                            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            break;
-                        }
-                        if ready == 0 || (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                    break;
+                if !mime_matches {
+                    return;
+                }
+                // Offload blocking pipe writes so dispatch_pending never stalls the main loop.
+                let data = state.clipboard_data.clone();
+                if let Err(err) = std::thread::Builder::new()
+                    .name("hati-clip-send".to_string())
+                    .spawn(move || write_clipboard_fd(fd, &data))
+                {
+                    log::warn!("wayland: failed to spawn clipboard writer thread: {err}");
                 }
             }
             wl_data_source::Event::Cancelled => {
@@ -2039,6 +2120,13 @@ impl Dispatch<ZwlrLayerSurfaceV1, WindowUserData> for WaylandState {
         let Some(Some(win)) = state.windows.get_mut(win_id) else {
             return;
         };
+        if win
+            .layer_surface
+            .as_ref()
+            .is_none_or(|h| h.id() != layer.id())
+        {
+            return;
+        }
         match event {
             zwlr_layer_surface_v1::Event::Configure {
                 serial,
@@ -2047,14 +2135,20 @@ impl Dispatch<ZwlrLayerSurfaceV1, WindowUserData> for WaylandState {
             } => {
                 layer.ack_configure(serial);
                 let resolved_w = if width != 0 {
-                    width as i32
+                    let Ok(w) = i32::try_from(width) else {
+                        return;
+                    };
+                    w
                 } else if win.width > 0 {
                     win.width
                 } else {
                     win.requested_width
                 };
                 let resolved_h = if height != 0 {
-                    height as i32
+                    let Ok(h) = i32::try_from(height) else {
+                        return;
+                    };
+                    h
                 } else if win.height > 0 {
                     win.height
                 } else {
@@ -2069,7 +2163,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, WindowUserData> for WaylandState {
                 win.height = resolved_h;
                 win.configured = true;
                 if resolved_w != prev_w || resolved_h != prev_h {
-                    state.window_events.push(WindowEvent::Resize {
+                    state.push_window_event(WindowEvent::Resize {
                         window_id: win_id,
                         width: resolved_w,
                         height: resolved_h,
@@ -2078,9 +2172,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, WindowUserData> for WaylandState {
                 state.waker.wake();
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                state
-                    .window_events
-                    .push(WindowEvent::Closed { window_id: win_id });
+                state.push_window_event(WindowEvent::Closed { window_id: win_id });
                 state.waker.wake();
             }
             _ => {}
@@ -2097,14 +2189,22 @@ impl Dispatch<XdgSurface, WindowUserData> for WaylandState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let Some(Some(win)) = state.windows.get_mut(data.0) else {
+            return;
+        };
+        if win
+            .xdg_surface
+            .as_ref()
+            .is_none_or(|h| h.id() != surface.id())
+        {
+            return;
+        }
         if let xdg_surface::Event::Configure { serial } = event {
             surface.ack_configure(serial);
-            if let Some(Some(win)) = state.windows.get_mut(data.0) {
-                if win.width > 0 && win.height > 0 {
-                    surface.set_window_geometry(0, 0, win.width, win.height);
-                }
-                state.waker.wake();
+            if win.width > 0 && win.height > 0 {
+                surface.set_window_geometry(0, 0, win.width, win.height);
             }
+            state.waker.wake();
         }
     }
 }
@@ -2112,7 +2212,7 @@ impl Dispatch<XdgSurface, WindowUserData> for WaylandState {
 impl Dispatch<XdgToplevel, WindowUserData> for WaylandState {
     fn event(
         state: &mut Self,
-        _: &XdgToplevel,
+        toplevel: &XdgToplevel,
         event: xdg_toplevel::Event,
         data: &WindowUserData,
         _: &Connection,
@@ -2122,30 +2222,41 @@ impl Dispatch<XdgToplevel, WindowUserData> for WaylandState {
         let Some(Some(win)) = state.windows.get_mut(win_id) else {
             return;
         };
+        if win
+            .xdg_toplevel
+            .as_ref()
+            .is_none_or(|h| h.id() != toplevel.id())
+        {
+            return;
+        }
         match event {
             xdg_toplevel::Event::Configure { width, height, .. } => {
                 let prev_w = win.width;
                 let prev_h = win.height;
-                win.width = if width > 0 { width } else { win.requested_width };
+                win.width = if width > 0 {
+                    width
+                } else {
+                    win.requested_width
+                };
                 win.height = if height > 0 {
                     height
                 } else {
                     win.requested_height
                 };
                 win.configured = true;
-                if win.width > 0 && win.height > 0 && (win.width != prev_w || win.height != prev_h) {
-                    state.window_events.push(WindowEvent::Resize {
+                let new_w = win.width;
+                let new_h = win.height;
+                if new_w > 0 && new_h > 0 && (new_w != prev_w || new_h != prev_h) {
+                    state.push_window_event(WindowEvent::Resize {
                         window_id: win_id,
-                        width: win.width,
-                        height: win.height,
+                        width: new_w,
+                        height: new_h,
                     });
                 }
                 state.waker.wake();
             }
             xdg_toplevel::Event::Close => {
-                state
-                    .window_events
-                    .push(WindowEvent::Closed { window_id: win_id });
+                state.push_window_event(WindowEvent::Closed { window_id: win_id });
                 state.waker.wake();
             }
             _ => {}
@@ -2156,7 +2267,7 @@ impl Dispatch<XdgToplevel, WindowUserData> for WaylandState {
 impl Dispatch<XdgPopup, WindowUserData> for WaylandState {
     fn event(
         state: &mut Self,
-        _: &XdgPopup,
+        popup: &XdgPopup,
         event: xdg_popup::Event,
         data: &WindowUserData,
         _: &Connection,
@@ -2166,6 +2277,9 @@ impl Dispatch<XdgPopup, WindowUserData> for WaylandState {
         let Some(Some(win)) = state.windows.get_mut(win_id) else {
             return;
         };
+        if win.xdg_popup.as_ref().is_none_or(|h| h.id() != popup.id()) {
+            return;
+        }
         match event {
             xdg_popup::Event::Configure { width, height, .. } => {
                 if width <= 0 || height <= 0 {
@@ -2180,7 +2294,7 @@ impl Dispatch<XdgPopup, WindowUserData> for WaylandState {
                     xdg_surface.set_window_geometry(0, 0, width, height);
                 }
                 if width != prev_w || height != prev_h {
-                    state.window_events.push(WindowEvent::Resize {
+                    state.push_window_event(WindowEvent::Resize {
                         window_id: win_id,
                         width,
                         height,
@@ -2197,9 +2311,7 @@ impl Dispatch<XdgPopup, WindowUserData> for WaylandState {
                     state.stop_repeat();
                     state.keyboard_focus = None;
                 }
-                state
-                    .window_events
-                    .push(WindowEvent::PopupDone { window_id: win_id });
+                state.push_window_event(WindowEvent::PopupDone { window_id: win_id });
                 state.waker.wake();
             }
             _ => {}
@@ -2210,7 +2322,7 @@ impl Dispatch<XdgPopup, WindowUserData> for WaylandState {
 impl Dispatch<WpFractionalScaleV1, SurfaceScaleData> for WaylandState {
     fn event(
         state: &mut Self,
-        _: &WpFractionalScaleV1,
+        fscale: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
         data: &SurfaceScaleData,
         _: &Connection,
@@ -2227,17 +2339,21 @@ impl Dispatch<WpFractionalScaleV1, SurfaceScaleData> for WaylandState {
             let Some(Some(win)) = state.windows.get_mut(win_id) else {
                 return;
             };
-            if let Some(surface) = &mut win.surface {
-                if surface.scale_num == scale {
-                    return;
-                }
-                surface.scale_num = scale;
+            let Some(surface) = &mut win.surface else {
+                return;
+            };
+            if !surface.matches_fractional_scale(fscale) {
+                return;
             }
+            if surface.scale_num == scale {
+                return;
+            }
+            surface.scale_num = scale;
             win.scale_num = scale;
             win.output.clone()
         };
         state.set_output_scale(output.as_ref(), scale);
-        state.window_events.push(WindowEvent::Scale {
+        state.push_window_event(WindowEvent::Scale {
             window_id: win_id,
             scale_num: scale,
         });
@@ -2248,18 +2364,18 @@ impl Dispatch<WpFractionalScaleV1, SurfaceScaleData> for WaylandState {
 impl Dispatch<WlCallback, FrameCallbackData> for WaylandState {
     fn event(
         state: &mut Self,
-        _: &WlCallback,
+        cb: &WlCallback,
         event: wl_callback::Event,
         data: &FrameCallbackData,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_callback::Event::Done { .. } = event {
-            if let Some(Some(win)) = state.windows.get_mut(data.window_id)
-                && let Some(surface) = &mut win.surface
-            {
-                surface.clear_frame_callback();
-            }
+        if let wl_callback::Event::Done { .. } = event
+            && let Some(Some(win)) = state.windows.get_mut(data.window_id)
+            && let Some(surface) = &mut win.surface
+            && surface.matches_frame_callback(cb)
+        {
+            surface.clear_frame_callback();
             state.waker.wake();
         }
     }
@@ -2396,7 +2512,9 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, usize> for WaylandState {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        state.capture.on_session_event(*slot_idx, session, event, qh);
+        state
+            .capture
+            .on_session_event(*slot_idx, session, event, qh);
     }
 }
 

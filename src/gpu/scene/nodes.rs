@@ -14,6 +14,26 @@ use super::anim::NodeAnim;
 use super::lua_args::*;
 use super::{CachedStaticModel, SceneManager};
 
+const INSTANCES_BATCH_MAX: usize = 65_536;
+const HIERARCHY_DEPTH_MAX: usize = 256;
+
+fn would_create_cycle(world: &mani::scene::world::World, child: NodeId, parent: NodeId) -> bool {
+    let mut cursor = parent;
+    for _ in 0..HIERARCHY_DEPTH_MAX {
+        if !cursor.is_valid() {
+            return false;
+        }
+        if cursor == child {
+            return true;
+        }
+        let Some(node) = world.get_node(cursor) else {
+            return false;
+        };
+        cursor = node.parent;
+    }
+    true
+}
+
 #[derive(Clone)]
 pub(super) struct NodeMaterial {
     pub(super) mat: Material,
@@ -139,11 +159,27 @@ pub(super) fn lua_node_set(
         return vm::nil_err(lua, "invalid scene");
     };
 
+    let Some(child_world_node) = scene.nodes.get(&node_id).map(|n| n.world_node) else {
+        return vm::nil_err(lua, "invalid node");
+    };
+
     let parent_world = match opts.raw_get::<Value>("parent") {
         Ok(Value::Boolean(false)) => Some(None),
-        Ok(v) => value_u32(&v)
-            .filter(|&pid| pid > 0)
-            .and_then(|pid| scene.nodes.get(&pid).map(|n| Some(n.world_node))),
+        Ok(v) => match value_u32(&v).filter(|&pid| pid > 0) {
+            Some(pid) if pid == node_id => {
+                return vm::nil_err(lua, "cannot parent node to itself");
+            }
+            Some(pid) => match scene.nodes.get(&pid) {
+                Some(parent_node) => {
+                    if would_create_cycle(&scene.world, child_world_node, parent_node.world_node) {
+                        return vm::nil_err(lua, "parenting would create a cycle");
+                    }
+                    Some(Some(parent_node.world_node))
+                }
+                None => None,
+            },
+            None => None,
+        },
         Err(_) => None,
     };
 
@@ -163,7 +199,9 @@ pub(super) fn lua_node_set(
     };
 
     let mut mat_update: Option<(ModelId, Vec<Material>, Option<bool>, u8)> = None;
-    let node = scene.nodes.get_mut(&node_id).unwrap();
+    let Some(node) = scene.nodes.get_mut(&node_id) else {
+        return vm::nil_err(lua, "invalid node");
+    };
     if shared_model {
         apply_instance_material_opts(&mut scene.world, node, opts);
     } else if !node.materials.is_empty() {
@@ -322,7 +360,13 @@ pub(super) fn lua_node_get_pos(
         .and_then(|sid| mgr.scenes.get(&sid))
         .and_then(|s| {
             let node = s.nodes.get(&arg_u32(&args, 1)?)?;
-            Some(s.world.get_node(node.world_node)?.transform.position.to_array())
+            Some(
+                s.world
+                    .get_node(node.world_node)?
+                    .transform
+                    .position
+                    .to_array(),
+            )
         });
     pack_xyz(lua, xyz)
 }
@@ -349,7 +393,13 @@ pub(super) fn lua_node_get_scale(
         .and_then(|sid| mgr.scenes.get(&sid))
         .and_then(|s| {
             let node = s.nodes.get(&arg_u32(&args, 1)?)?;
-            Some(s.world.get_node(node.world_node)?.transform.scale.to_array())
+            Some(
+                s.world
+                    .get_node(node.world_node)?
+                    .transform
+                    .scale
+                    .to_array(),
+            )
         });
     pack_xyz(lua, xyz)
 }
@@ -518,8 +568,12 @@ pub(super) fn lua_node_material(
             })
         })
     {
-        let scene = mgr.scenes.get_mut(&scene_id).unwrap();
-        let node = scene.nodes.get_mut(&node_id).unwrap();
+        let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
+            return vm::nil_err(lua, "invalid scene");
+        };
+        let Some(node) = scene.nodes.get_mut(&node_id) else {
+            return vm::nil_err(lua, "invalid node");
+        };
         if apply_instance_material_opts(&mut scene.world, node, opts) {
             scene.bump();
         }
@@ -528,8 +582,12 @@ pub(super) fn lua_node_material(
     if let Err(err) = mgr.make_model_private(scene_id, node_id) {
         return vm::nil_err(lua, err);
     }
-    let scene = mgr.scenes.get_mut(&scene_id).unwrap();
-    let node = scene.nodes.get_mut(&node_id).unwrap();
+    let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
+        return vm::nil_err(lua, "invalid scene");
+    };
+    let Some(node) = scene.nodes.get_mut(&node_id) else {
+        return vm::nil_err(lua, "invalid node");
+    };
     let mats_mut = Rc::make_mut(&mut node.materials);
     let mut updates: Vec<(usize, Material, Option<bool>)> = Vec::new();
     for i in range {
@@ -754,6 +812,9 @@ pub(super) fn lua_add_instances(
     };
 
     let count = list.raw_len();
+    if count > INSTANCES_BATCH_MAX {
+        return vm::nil_err(lua, "instance batch exceeds maximum size");
+    }
     let out = lua.create_table_with_capacity(count, 0)?;
     for i in 1..=count {
         let item = list.raw_get::<Value>(i)?;
@@ -762,7 +823,9 @@ pub(super) fn lua_add_instances(
             _ => None,
         };
         let node_id = next_u32_id(&mut mgr.next_node_id);
-        let scene = mgr.scenes.get_mut(&scene_id).unwrap();
+        let Some(scene) = mgr.scenes.get_mut(&scene_id) else {
+            return vm::nil_err(lua, "invalid scene");
+        };
         spawn_instance_node(
             scene,
             node_id,

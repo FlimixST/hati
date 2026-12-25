@@ -9,8 +9,19 @@ use mlua::{Lua, MultiValue, Result as LuaResult, Value};
 
 use crate::runtime::vm;
 
-use super::SceneManager;
 use super::lua_args::*;
+use super::{MAX_ASSET_FILE_BYTES, SceneManager, read_file_bounded};
+
+const CAMERA_NEAR_MAX: f32 = 1e6;
+const CAMERA_FAR_MAX: f32 = 1e9;
+
+fn clamp_near_far(near: f32, far: f32) -> (f32, f32) {
+    let near = near.clamp(0.001, CAMERA_NEAR_MAX);
+    // Relative epsilon keeps far strictly greater than near in f32 at large distances.
+    let min_far = near * (1.0 + 1e-4) + 0.1;
+    let far = far.max(min_far).min(CAMERA_FAR_MAX);
+    (near, far)
+}
 
 pub(super) struct OrbitState {
     target: Vec3,
@@ -140,8 +151,10 @@ pub(super) fn lua_set_camera(
             Projection::Perspective { near, far, .. }
             | Projection::Orthographic { near, far, .. } => (near, far),
         };
-        let near = tbl_f32(opts, "near").unwrap_or(cur_near).max(0.001);
-        let far = tbl_f32(opts, "far").unwrap_or(cur_far).max(near + 0.1);
+        let (near, far) = clamp_near_far(
+            tbl_f32(opts, "near").unwrap_or(cur_near),
+            tbl_f32(opts, "far").unwrap_or(cur_far),
+        );
         scene.world.camera.projection = Projection::Orthographic {
             half_height: ortho_h.max(0.01),
             near,
@@ -162,8 +175,10 @@ pub(super) fn lua_set_camera(
         let fov = tbl_f32(opts, "fov")
             .map(|deg| deg.clamp(5.0, 150.0).to_radians())
             .unwrap_or(cur_fov);
-        let near = tbl_f32(opts, "near").unwrap_or(cur_near).max(0.001);
-        let far = tbl_f32(opts, "far").unwrap_or(cur_far).max(near + 0.1);
+        let (near, far) = clamp_near_far(
+            tbl_f32(opts, "near").unwrap_or(cur_near),
+            tbl_f32(opts, "far").unwrap_or(cur_far),
+        );
         scene.world.camera.projection = Projection::Perspective {
             fov_y_rad: fov,
             near,
@@ -197,8 +212,12 @@ pub(super) fn lua_set_camera_vmd(
         return ok_bool(true);
     };
 
+    if !mgr.scenes.contains_key(&scene_id) {
+        return vm::nil_err(lua, "invalid scene");
+    }
+
     let resolved = mgr.resolve_path(&raw_path);
-    let bytes = match std::fs::read(&resolved) {
+    let bytes = match read_file_bounded(&resolved, MAX_ASSET_FILE_BYTES) {
         Ok(b) => b,
         Err(err) => return vm::nil_err(lua, format!("failed to read camera vmd: {err}")),
     };

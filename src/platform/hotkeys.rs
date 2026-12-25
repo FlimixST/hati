@@ -15,6 +15,8 @@ use crate::platform::wayland::WaylandState;
 
 pub type XxModifiers = xx_hotkey_manager_v1::Modifiers;
 
+const HOTKEY_EVENTS_MAX: usize = 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedCombo {
     pub keysym: u32,
@@ -206,11 +208,7 @@ impl Hotkeys {
         false
     }
 
-    pub(crate) fn on_hyprland_event(
-        &mut self,
-        id: u32,
-        event: hyprland_global_shortcut_v1::Event,
-    ) {
+    pub(crate) fn on_hyprland_event(&mut self, id: u32, event: hyprland_global_shortcut_v1::Event) {
         if !self.slots.iter().any(|s| s.id == id) {
             return;
         }
@@ -313,9 +311,7 @@ impl Hotkeys {
         }
         match trigger {
             XxTrigger::Key { keysym, modifiers } => handle.set_key_trigger(keysym, modifiers),
-            XxTrigger::Button { button, modifiers } => {
-                handle.set_button_trigger(button, modifiers)
-            }
+            XxTrigger::Button { button, modifiers } => handle.set_button_trigger(button, modifiers),
         }
         handle.commit();
         self.xx_app_id_sent = true;
@@ -337,6 +333,10 @@ impl Hotkeys {
     }
 
     fn push_event(&mut self, ev: HotkeyEvent) {
+        if self.events.len() >= HOTKEY_EVENTS_MAX {
+            log::warn!("hotkeys: event queue full ({HOTKEY_EVENTS_MAX}), dropping event");
+            return;
+        }
         self.events.push(ev);
     }
 }
@@ -402,7 +402,7 @@ pub fn parse_combo(spec: &str) -> Option<ParsedCombo> {
 }
 
 pub fn parse_keysym(name: &str) -> Option<u32> {
-    if name.is_empty() || name.len() >= 64 {
+    if name.is_empty() || name.len() >= 64 || name.as_bytes().contains(&0) {
         return None;
     }
     let sym = xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE);

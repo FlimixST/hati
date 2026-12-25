@@ -1,12 +1,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use mlua::{Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
 use rustix::event::epoll::EventFlags;
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::Errno;
 
 use crate::runtime::{FdToken, Reactor, ReactorEvent, args, vm};
@@ -16,6 +18,10 @@ const MAX_EXEC_CAPTURE: usize = 4 * 1024 * 1024;
 const MAX_STDIN_BUF: usize = 4 * 1024 * 1024;
 const READ_BUF_SIZE: usize = 8192;
 const MAX_READ_ITERS: usize = 64;
+const MAX_DRAIN_ITERS: usize = 2048;
+const MAX_DRAIN_BYTES: usize = 16 * 1024 * 1024;
+const REAP_POLL_MAX: Duration = Duration::from_millis(100);
+const REAP_POLL_STEP: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy)]
 enum WatchKind {
@@ -71,17 +77,24 @@ impl ProcessInner {
 
         let mut child = cmd.spawn().map_err(|err| err.to_string())?;
         let pid = child.id() as libc::pid_t;
-        let stdin_fd: OwnedFd = child.stdin.take().ok_or("PipeFailed")?.into();
-        let stdout_fd: OwnedFd = child.stdout.take().ok_or("PipeFailed")?.into();
-        let stderr_fd: OwnedFd = child.stderr.take().ok_or("PipeFailed")?.into();
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("PipeFailed".to_string());
+        };
+        let stdin_fd: OwnedFd = stdin.into();
+        let stdout_fd: OwnedFd = stdout.into();
+        let stderr_fd: OwnedFd = stderr.into();
 
-        set_nonblocking(stdin_fd.as_raw_fd());
-        set_nonblocking(stdout_fd.as_raw_fd());
-        set_nonblocking(stderr_fd.as_raw_fd());
+        set_nonblocking(&stdin_fd);
+        set_nonblocking(&stdout_fd);
+        set_nonblocking(&stderr_fd);
 
         // SAFETY: SYS_pidfd_open takes a valid pid and flags=0; kernel sets O_CLOEXEC.
-        let pidfd_raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) }
-            as libc::c_int;
+        let pidfd_raw =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) } as libc::c_int;
         if pidfd_raw < 0 {
             let _ = child.kill();
             let _ = child.wait();
@@ -121,20 +134,25 @@ impl ProcessInner {
 
         let id = next_id(&mut self.next_id);
 
-        let (pid_token, stdout_token, stderr_token) = {
+        let add_result = {
             let mut reactor = self.reactor.borrow_mut();
-            let add_result = (|| -> Result<(FdToken, FdToken, FdToken), String> {
-                let pt = reactor
-                    .add_fd(pidfd.as_raw_fd(), EventFlags::IN)
-                    .map_err(|e| e.to_string())?;
-                let ot = match reactor.add_fd(stdout_fd.as_raw_fd(), EventFlags::IN) {
+            (|| -> Result<(FdToken, FdToken, FdToken), String> {
+                // SAFETY: pidfd, stdout_fd, stderr_fd stay owned by ChildEntry until removed from reactor.
+                let pt = unsafe {
+                    reactor
+                        .add_fd(pidfd.as_raw_fd(), EventFlags::IN)
+                        .map_err(|e| e.to_string())?
+                };
+                // SAFETY: stdout_fd stays owned by ChildEntry until removed from reactor.
+                let ot = match unsafe { reactor.add_fd(stdout_fd.as_raw_fd(), EventFlags::IN) } {
                     Ok(t) => t,
                     Err(e) => {
                         reactor.remove_fd(pt);
                         return Err(e.to_string());
                     }
                 };
-                let et = match reactor.add_fd(stderr_fd.as_raw_fd(), EventFlags::IN) {
+                // SAFETY: stderr_fd stays owned by ChildEntry until removed from reactor.
+                let et = match unsafe { reactor.add_fd(stderr_fd.as_raw_fd(), EventFlags::IN) } {
                     Ok(t) => t,
                     Err(e) => {
                         reactor.remove_fd(ot);
@@ -143,22 +161,22 @@ impl ProcessInner {
                     }
                 };
                 Ok((pt, ot, et))
-            })();
-            match add_result {
-                Ok(tokens) => tokens,
-                Err(err) => {
-                    if let Some(k) = on_stdout {
-                        remove_rc_key(lua, k);
-                    }
-                    if let Some(k) = on_stderr {
-                        remove_rc_key(lua, k);
-                    }
-                    if let Some(k) = on_exit {
-                        remove_rc_key(lua, k);
-                    }
-                    reap_kill(pid);
-                    return Err(err);
+            })()
+        };
+        let (pid_token, stdout_token, stderr_token) = match add_result {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                if let Some(k) = on_stdout {
+                    remove_rc_key(lua, k);
                 }
+                if let Some(k) = on_stderr {
+                    remove_rc_key(lua, k);
+                }
+                if let Some(k) = on_exit {
+                    remove_rc_key(lua, k);
+                }
+                reap_kill(pid);
+                return Err(err);
             }
         };
 
@@ -230,6 +248,10 @@ impl ProcessInner {
             };
             let slice = &child.stdin_buf[child.stdin_pos..];
             match rustix::io::write(fd, slice) {
+                Ok(0) => {
+                    self.close_stdin(id);
+                    return;
+                }
                 Ok(n) => child.stdin_pos += n,
                 Err(Errno::INTR) => continue,
                 Err(Errno::AGAIN) => {
@@ -237,11 +259,13 @@ impl ProcessInner {
                         child.stdin_buf.drain(..child.stdin_pos);
                         child.stdin_pos = 0;
                     }
+                    // SAFETY: stdin_fd stays owned by ChildEntry until close_stdin or cleanup removes token.
                     if child.stdin_token.is_none()
-                        && let Ok(tok) = self
-                            .reactor
-                            .borrow_mut()
-                            .add_fd(fd.as_raw_fd(), EventFlags::OUT)
+                        && let Ok(tok) = unsafe {
+                            self.reactor
+                                .borrow_mut()
+                                .add_fd(fd.as_raw_fd(), EventFlags::OUT)
+                        }
                     {
                         child.stdin_token = Some(tok);
                         self.tokens.insert(tok, (id, WatchKind::Stdin));
@@ -306,8 +330,14 @@ impl ProcessInner {
         let mut buf = [0u8; READ_BUF_SIZE];
         let mut close_now = false;
         let mut iters = 0usize;
+        let mut total_bytes = 0usize;
+        let max_iters = if drain_all {
+            MAX_DRAIN_ITERS
+        } else {
+            MAX_READ_ITERS
+        };
 
-        while drain_all || iters < MAX_READ_ITERS {
+        while iters < max_iters && total_bytes < MAX_DRAIN_BYTES {
             let fd_opt = if is_stdout {
                 child.stdout_fd.as_ref()
             } else {
@@ -322,6 +352,7 @@ impl ProcessInner {
                 }
                 Ok(n) => {
                     iters += 1;
+                    total_bytes += n;
                     let data = &buf[..n];
                     if child.exec_mode {
                         let target = if is_stdout {
@@ -336,7 +367,10 @@ impl ProcessInner {
                         chunks.push(data.to_vec());
                     }
                 }
-                Err(Errno::INTR) => continue,
+                Err(Errno::INTR) => {
+                    iters += 1;
+                    continue;
+                }
                 Err(Errno::AGAIN) => break,
                 Err(_) => {
                     close_now = true;
@@ -424,19 +458,23 @@ impl ProcessInner {
     fn shutdown(&mut self) {
         let children: Vec<ChildEntry> = self.children.drain().map(|(_, c)| c).collect();
         self.tokens.clear();
-        let mut reactor = self.reactor.borrow_mut();
-        for child in children {
-            for tok in [
-                child.pid_token,
-                child.stdin_token,
-                child.stdout_token,
-                child.stderr_token,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                reactor.remove_fd(tok);
+        {
+            let mut reactor = self.reactor.borrow_mut();
+            for child in &children {
+                for tok in [
+                    child.pid_token,
+                    child.stdin_token,
+                    child.stdout_token,
+                    child.stderr_token,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    reactor.remove_fd(tok);
+                }
             }
+        }
+        for child in children {
             reap_kill(child.pid);
         }
     }
@@ -501,7 +539,10 @@ impl ProcessService {
                         }
                         return args::ok_bool(true);
                     }
-                    let id = match inner_c.borrow_mut().spawn_internal(lua, argv, opts_tbl, None) {
+                    let id = match inner_c
+                        .borrow_mut()
+                        .spawn_internal(lua, argv, opts_tbl, None)
+                    {
                         Ok(id) => id,
                         Err(msg) => return vm::nil_err(lua, msg),
                     };
@@ -519,9 +560,10 @@ impl ProcessService {
                     let Value::Function(func) = cb else {
                         return vm::nil_err(lua, "expected callback");
                     };
-                    if let Err(msg) = inner_c
-                        .borrow_mut()
-                        .spawn_internal(lua, argv, None, Some(func))
+                    if let Err(msg) =
+                        inner_c
+                            .borrow_mut()
+                            .spawn_internal(lua, argv, None, Some(func))
                     {
                         return vm::nil_err(lua, msg);
                     }
@@ -590,11 +632,7 @@ impl ProcessService {
     }
 }
 
-fn create_child_handle(
-    inner: &Rc<RefCell<ProcessInner>>,
-    lua: &Lua,
-    id: u32,
-) -> LuaResult<Table> {
+fn create_child_handle(inner: &Rc<RefCell<ProcessInner>>, lua: &Lua, id: u32) -> LuaResult<Table> {
     let handle = lua.create_table()?;
 
     {
@@ -742,28 +780,38 @@ fn spawn_detached(argv_val: Value, opts_val: Option<&Table>) -> Result<(), Strin
     Ok(())
 }
 
-fn set_nonblocking(fd: RawFd) {
-    // SAFETY: fd is a valid open descriptor owned by us.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
+fn set_nonblocking(fd: &OwnedFd) {
+    if let Ok(flags) = fcntl_getfl(fd) {
+        let _ = fcntl_setfl(fd, flags | OFlags::NONBLOCK);
     }
 }
 
 fn reap_kill(pid: libc::pid_t) {
-    // SAFETY: pid is a child process spawned by us.
+    // SAFETY: pid is a child process spawned by this service.
     unsafe {
         libc::kill(pid, libc::SIGKILL);
-        let mut status: libc::c_int = 0;
-        loop {
-            if libc::waitpid(pid, &mut status, 0) >= 0 {
-                break;
-            }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                break;
-            }
+    }
+    let deadline = Instant::now() + REAP_POLL_MAX;
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: pid is a child process spawned by this service.
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if rc > 0 {
+            break;
         }
+        if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            log::warn!(
+                "process {pid} did not exit within {}ms after SIGKILL",
+                REAP_POLL_MAX.as_millis()
+            );
+            break;
+        }
+        std::thread::sleep(REAP_POLL_STEP);
     }
 }

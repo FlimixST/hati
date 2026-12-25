@@ -15,6 +15,9 @@ use super::anim::NodeAnim;
 use super::lua_args::*;
 use super::nodes::{NodeMaterial, NodeTransform, SceneNode};
 
+const MESH_VERTICES_MAX: usize = 500_000;
+const MESH_INDICES_MAX: usize = 1_500_000;
+
 fn prepare_geometry_material(
     mgr_rc: &Rc<RefCell<SceneManager>>,
     scene_id: u32,
@@ -105,24 +108,26 @@ pub(super) fn lua_add_primitive(
         "plane" => {
             let (w, d) = if let Some(opts) = opts {
                 match opts.raw_get::<Value>("size").ok() {
-                    Some(v) if value_f32(&v).is_some() => {
-                        let s = value_f32(&v).unwrap();
-                        (s, s)
+                    Some(v) => {
+                        if let Some(s) = value_f32(&v) {
+                            (s, s)
+                        } else if let Value::Table(sz) = v {
+                            let a = sz
+                                .raw_get::<Value>(1)
+                                .ok()
+                                .and_then(|v| value_f32(&v))
+                                .unwrap_or(10.0);
+                            let b = sz
+                                .raw_get::<Value>(2)
+                                .ok()
+                                .and_then(|v| value_f32(&v))
+                                .unwrap_or(a);
+                            (a, b)
+                        } else {
+                            (10.0, 10.0)
+                        }
                     }
-                    Some(Value::Table(sz)) => {
-                        let a = sz
-                            .raw_get::<Value>(1)
-                            .ok()
-                            .and_then(|v| value_f32(&v))
-                            .unwrap_or(10.0);
-                        let b = sz
-                            .raw_get::<Value>(2)
-                            .ok()
-                            .and_then(|v| value_f32(&v))
-                            .unwrap_or(a);
-                        (a, b)
-                    }
-                    _ => (10.0, 10.0),
+                    None => (10.0, 10.0),
                 }
             } else {
                 (10.0, 10.0)
@@ -175,7 +180,15 @@ fn upload_geometry(
     scene.retain_model(model_id);
     scene.nodes.insert(
         node_id,
-        SceneNode::new(world_node, model_id, None, bounds, euler_deg, NodeAnim::None, Rc::new(vec![nm])),
+        SceneNode::new(
+            world_node,
+            model_id,
+            None,
+            bounds,
+            euler_deg,
+            NodeAnim::None,
+            Rc::new(vec![nm]),
+        ),
     );
     scene.bump();
 
@@ -486,40 +499,64 @@ pub(super) fn lua_add_mesh(
         return vm::nil_err(lua, "expected mesh table");
     };
 
-    let Some(positions) = read_f32_array(opts, "positions") else {
-        return vm::nil_err(lua, "expected positions array");
+    let positions = match read_f32_array(opts, "positions", MESH_VERTICES_MAX * 3) {
+        Ok(Some(p)) => p,
+        Ok(None) => return vm::nil_err(lua, "expected positions array"),
+        Err(err) => return vm::nil_err(lua, err),
     };
     if positions.len() < 9 || positions.len() % 3 != 0 {
         return vm::nil_err(lua, "positions length must be a multiple of 3 (>= 9)");
     }
     let vert_count = positions.len() / 3;
+    if vert_count > MESH_VERTICES_MAX {
+        return vm::nil_err(lua, "mesh exceeds maximum vertex count");
+    }
 
-    let normals = read_f32_array(opts, "normals");
+    let normals = match read_f32_array(opts, "normals", MESH_VERTICES_MAX * 3) {
+        Ok(n) => n,
+        Err(err) => return vm::nil_err(lua, err),
+    };
     if let Some(ref n) = normals
         && n.len() != positions.len()
     {
         return vm::nil_err(lua, "normals length must match positions");
     }
-    let uvs = read_f32_array(opts, "uvs");
+    let uvs = match read_f32_array(opts, "uvs", MESH_VERTICES_MAX * 2) {
+        Ok(u) => u,
+        Err(err) => return vm::nil_err(lua, err),
+    };
     if let Some(ref u) = uvs
         && u.len() != vert_count * 2
     {
         return vm::nil_err(lua, "uvs length must be 2 * vertex count");
     }
 
-    let indices = if let Some(idx) = read_u32_array(opts, "indices") {
-        if idx.len() < 3 || idx.len() % 3 != 0 {
-            return vm::nil_err(lua, "indices length must be a multiple of 3");
+    let indices = match read_u32_array(opts, "indices", MESH_INDICES_MAX) {
+        Ok(Some(idx)) => {
+            if idx.len() < 3 || idx.len() % 3 != 0 {
+                return vm::nil_err(lua, "indices length must be a multiple of 3");
+            }
+            if idx.iter().any(|&i| (i as usize) >= vert_count) {
+                return vm::nil_err(lua, "mesh index out of bounds");
+            }
+            idx
         }
-        if idx.iter().any(|&i| (i as usize) >= vert_count) {
-            return vm::nil_err(lua, "mesh index out of bounds");
+        Ok(None) => {
+            if vert_count % 3 != 0 {
+                return vm::nil_err(lua, "non-indexed vertex count must be a multiple of 3");
+            }
+            if vert_count > MESH_INDICES_MAX {
+                return vm::nil_err(lua, "mesh exceeds maximum index count");
+            }
+            let Ok(vert_count_u32) = u32::try_from(vert_count) else {
+                return vm::nil_err(lua, "mesh vertex count overflow");
+            };
+            (0..vert_count_u32).collect()
         }
-        idx
-    } else {
-        if vert_count % 3 != 0 {
-            return vm::nil_err(lua, "non-indexed vertex count must be a multiple of 3");
-        }
-        (0..vert_count as u32).collect()
+        Err(err) => return vm::nil_err(lua, err),
+    };
+    let Ok(index_count) = u32::try_from(indices.len()) else {
+        return vm::nil_err(lua, "mesh index count overflow");
     };
 
     let mut vertices: Vec<Vertex> = (0..vert_count)
@@ -567,7 +604,7 @@ pub(super) fn lua_add_mesh(
         name: "mesh".to_string(),
         submeshes: vec![Submesh {
             first_index: 0,
-            index_count: indices.len() as u32,
+            index_count,
             material_index: 0,
         }],
         vertices,

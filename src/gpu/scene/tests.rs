@@ -287,3 +287,34 @@ fn unused_mesh_shader_does_not_keep_scene_rendering() {
     scene.mesh_shaders.push(42);
     assert!(!scene.needs_frame());
 }
+
+#[test]
+fn parent_hierarchy_rejects_self_parenting_and_cycles() {
+    let mut rt = test_runtime();
+    rt.load_and_run_buffer(
+        r#"
+        local scene = require("@hati/scene")
+        local native = require("@hati/_scene")
+        local s = scene.new()
+
+        local a = assert(s:group())
+        local b = assert(s:group({ parent = a }))
+        local c = assert(s:group({ parent = b }))
+
+        local ok_self, err_self = native.node_set(s._id, a._id, { parent = a._id })
+        assert(ok_self == nil and type(err_self) == "string")
+
+        local ok_cycle2, err_cycle2 = native.node_set(s._id, a._id, { parent = b._id })
+        assert(ok_cycle2 == nil and type(err_cycle2) == "string")
+
+        local ok_cycle3, err_cycle3 = native.node_set(s._id, a._id, { parent = c._id })
+        assert(ok_cycle3 == nil and type(err_cycle3) == "string")
+
+        local ok_unparent = native.node_set(s._id, c._id, { parent = false })
+        assert(ok_unparent == true)
+        assert(native.node_set(s._id, a._id, { parent = c._id }) == true)
+        "#,
+        "@test_parent_cycles",
+    )
+    .expect("parent cycle test");
+}

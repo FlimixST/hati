@@ -83,13 +83,15 @@ pub fn run(options: RunOptions) -> Result<(), AppError> {
         inotify: None,
         inotify_token: None,
         watched_dirs: HashSet::new(),
-        reload_pending: false,
+        reload_at: None,
         start_time: Instant::now(),
         render_frame: 0,
     };
 
     app.flush_commands();
-    if options.hot_reload && let Err(err) = app.setup_hot_reload() {
+    if options.hot_reload
+        && let Err(err) = app.setup_hot_reload()
+    {
         log::warn!("script reload unavailable: {err}");
     }
 
@@ -109,7 +111,7 @@ struct App {
     inotify: Option<Inotify>,
     inotify_token: Option<FdToken>,
     watched_dirs: HashSet<String>,
-    reload_pending: bool,
+    reload_at: Option<Instant>,
     start_time: Instant,
     render_frame: u64,
 }
@@ -117,10 +119,12 @@ struct App {
 impl App {
     fn setup_hot_reload(&mut self) -> Result<(), std::io::Error> {
         let inotify = Inotify::new()?;
-        let token = self
-            .reactor
-            .borrow_mut()
-            .add_fd(inotify.as_raw_fd(), EventFlags::IN)?;
+        // SAFETY: `inotify` stays alive in `self.inotify` until `remove_fd` runs in `teardown`.
+        let token = unsafe {
+            self.reactor
+                .borrow_mut()
+                .add_fd(inotify.as_raw_fd(), EventFlags::IN)?
+        };
         self.inotify = Some(inotify);
         self.inotify_token = Some(token);
         self.add_script_watches();
@@ -132,8 +136,8 @@ impl App {
             return;
         };
         let paths = self.rt.module_paths.borrow();
-        for path in std::iter::once(self.script_path.as_str())
-            .chain(paths.iter().map(String::as_str))
+        for path in
+            std::iter::once(self.script_path.as_str()).chain(paths.iter().map(String::as_str))
         {
             let Some(parent) = Path::new(path).parent() else {
                 continue;
@@ -144,8 +148,15 @@ impl App {
             } else {
                 parent_str.as_ref()
             };
-            if !self.watched_dirs.contains(dir) && inotify.add_dir(dir).is_ok() {
-                self.watched_dirs.insert(dir.to_string());
+            if !self.watched_dirs.contains(dir) {
+                match inotify.add_dir(dir) {
+                    Ok(_) => {
+                        self.watched_dirs.insert(dir.to_string());
+                    }
+                    Err(err) => {
+                        log::warn!("failed to watch {dir}: {err}");
+                    }
+                }
             }
         }
     }
@@ -155,13 +166,38 @@ impl App {
     }
 
     fn destroy_all_platform_windows(&mut self) {
-        for (&ui_idx, &plat_id) in &self.window_map {
+        let mut popups = Vec::new();
+        let mut parents = Vec::new();
+        {
+            let conn = self.conn.borrow();
+            for (&ui_idx, &plat_id) in &self.window_map {
+                let is_popup = conn
+                    .window(plat_id)
+                    .is_some_and(|w| w.kind == WindowKind::Popup);
+                if is_popup {
+                    popups.push((ui_idx, plat_id));
+                } else {
+                    parents.push((ui_idx, plat_id));
+                }
+            }
+        }
+        // Wayland xdg-shell requires child popups to be destroyed before their parent.
+        let ordered: Vec<(usize, usize)> = popups.into_iter().chain(parents).collect();
+        for &(ui_idx, _) in &ordered {
             // Destroy wgpu SurfaceTarget before destroying wl_surface.
             self.clear_window_surface(ui_idx);
             self.conn
                 .borrow_mut()
                 .capture_mut()
                 .clear_window_previews(ui_idx);
+        }
+        // Drain in-flight GPU work referencing the dropped swapchains before destroying wl_surfaces.
+        if !ordered.is_empty()
+            && let Some(dev) = self.host.compositor.borrow().device()
+        {
+            dev.device.poll(wgpu::Maintain::Wait);
+        }
+        for &(_, plat_id) in &ordered {
             self.conn.borrow_mut().destroy_window(plat_id);
         }
         self.window_map.clear();
@@ -169,6 +205,14 @@ impl App {
     }
 
     fn reload(&mut self) {
+        // Ignore transient empty files created by editors that truncate before writing.
+        if let Ok(text) = std::fs::read_to_string(&self.script_path)
+            && text.trim().is_empty()
+        {
+            log::warn!("script reload skipped: {} is empty", self.script_path);
+            return;
+        }
+
         let (output_names, output_scales, default_scale) = {
             let c = self.conn.borrow();
             (c.output_names(), c.output_scales(), c.default_scale_num())
@@ -191,15 +235,26 @@ impl App {
             .borrow_mut()
             .set_outputs(&output_names, &output_scales);
 
+        // Compile before clearing live Wayland state so syntax or I/O errors leave it intact.
+        let entry_fn = match next.compile_file(&self.script_path) {
+            Ok(func) => func,
+            Err(err) => {
+                log::warn!("script reload rejected: {err}");
+                return;
+            }
+        };
+
         self.conn.borrow_mut().hotkeys_mut().clear_all();
         self.conn.borrow_mut().stop_capture_streaming();
 
-        if let Err(err) = next.load_file(&self.script_path) {
+        if let Err(err) = next.run_compiled_file(&self.script_path, entry_fn) {
             log::warn!("script reload rejected: {err}");
             return;
         }
 
         self.destroy_all_platform_windows();
+        // Drop queued events from destroyed windows before new windows reuse their platform ids.
+        let _ = self.conn.borrow_mut().drain_window_events();
         let old = std::mem::replace(&mut self.rt, next);
         drop(old);
 
@@ -233,7 +288,10 @@ impl App {
                             self.window_map.insert(index, plat_id);
                             self.platform_to_ui.insert(plat_id, index);
                             let opt_ptr = (!surf_ptr.is_null()).then_some(surf_ptr);
-                            self.rt.windows.borrow_mut().set_window_surface(index, opt_ptr);
+                            self.rt
+                                .windows
+                                .borrow_mut()
+                                .set_window_surface(index, opt_ptr);
                         }
                         Err(err) => {
                             log::warn!("create window {index}: {err}");
@@ -292,10 +350,7 @@ impl App {
                         Ok(()) => {
                             let surf_ptr = self.conn.borrow().window_raw_surface_ptr(plat_id);
                             let mut wm = self.rt.windows.borrow_mut();
-                            wm.set_window_surface(
-                                index,
-                                (!surf_ptr.is_null()).then_some(surf_ptr),
-                            );
+                            wm.set_window_surface(index, (!surf_ptr.is_null()).then_some(surf_ptr));
                             if let Some(win) = wm.windows.get_mut(index) {
                                 win.dirty = true;
                             }
@@ -332,20 +387,29 @@ impl App {
                     WindowManager::on_dismiss(&self.rt.windows, &self.rt.lua, ui_idx);
                 }
                 WindowEvent::Closed { .. } => {
+                    let expected_gen = self
+                        .rt
+                        .windows
+                        .borrow()
+                        .windows
+                        .get(ui_idx)
+                        .filter(|w| w.active)
+                        .map(|w| w.generation);
                     self.conn
                         .borrow_mut()
                         .capture_mut()
                         .clear_window_previews(ui_idx);
                     WindowManager::on_close(&self.rt.windows, &self.rt.lua, ui_idx);
-                    {
+                    if let Some(expected_gen) = expected_gen {
                         let mut wm = self.rt.windows.borrow_mut();
-                        if wm.windows.get(ui_idx).is_some_and(|w| w.active) {
+                        if wm
+                            .windows
+                            .get(ui_idx)
+                            .is_some_and(|w| w.active && w.generation == expected_gen)
+                        {
+                            // Queue post-order WindowDeleted commands so child popups close first.
                             wm.delete_window(ui_idx);
                         }
-                    }
-                    if let Some(pid) = self.window_map.remove(&ui_idx) {
-                        self.platform_to_ui.remove(&pid);
-                        self.conn.borrow_mut().destroy_window(pid);
                     }
                 }
                 WindowEvent::KeyboardLeave { .. } => {
@@ -384,7 +448,7 @@ impl App {
             let Some(deadline) = self.rt.windows.borrow().paint_deadline(ui_idx) else {
                 continue;
             };
-            if deadline > now_s + 0.0005 {
+            if deadline.is_finite() && deadline > now_s + 0.0005 {
                 next_paint = Some(next_paint.map_or(deadline, |next| next.min(deadline)));
                 continue;
             }
@@ -436,6 +500,14 @@ impl App {
                         .commit_rendered_previews(ui_idx);
                 }
                 Err(err) => {
+                    // Reset swapchain and pending frame so transient WSI errors recover on retry.
+                    self.rt
+                        .windows
+                        .borrow_mut()
+                        .reset_window_surface_target(ui_idx);
+                    self.conn.borrow_mut().cancel_window_frame(plat_id);
+                    let retry_at = now_s + 0.016;
+                    next_paint = Some(next_paint.map_or(retry_at, |next| next.min(retry_at)));
                     log::error!("render failed on window {ui_idx}: {err}");
                 }
             }
@@ -466,8 +538,10 @@ impl App {
         WindowManager::pump_hotkeys(&self.rt.windows, &self.rt.lua);
         WindowManager::pump_images(&self.rt.windows, &self.rt.lua);
 
-        if self.reload_pending {
-            self.reload_pending = false;
+        if let Some(at) = self.reload_at
+            && Instant::now() >= at
+        {
+            self.reload_at = None;
             self.reload();
         }
 
@@ -493,9 +567,20 @@ impl App {
             }
 
             // No Wayland callback is pending for a frame deferred by fps_limit.
-            let timeout = next_paint.map(|deadline| {
-                Duration::from_secs_f64((deadline - self.start_time.elapsed().as_secs_f64()).max(0.0))
+            let paint_timeout = next_paint.and_then(|deadline| {
+                if !deadline.is_finite() {
+                    return None;
+                }
+                let rem = (deadline - self.start_time.elapsed().as_secs_f64()).max(0.0);
+                Some(Duration::try_from_secs_f64(rem).unwrap_or(Duration::ZERO))
             });
+            let reload_timeout = self
+                .reload_at
+                .map(|at| at.saturating_duration_since(Instant::now()));
+            let timeout = match (paint_timeout, reload_timeout) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.reactor.borrow_mut().poll(timeout, &mut events)?;
 
             let wl_token = self.conn.borrow().fd_token();
@@ -512,13 +597,13 @@ impl App {
                     ReactorEvent::Fd { token, .. } if Some(token) == inotify_token => {
                         if let Some(inotify) = &self.inotify {
                             let mut changed = false;
-                            inotify.drain(|_, name| {
+                            let overflowed = inotify.drain(|_, name| {
                                 if name.ends_with(".luau") {
                                     changed = true;
                                 }
                             });
-                            if changed {
-                                self.reload_pending = true;
+                            if changed || overflowed {
+                                self.reload_at = Some(Instant::now() + Duration::from_millis(60));
                             }
                         }
                     }

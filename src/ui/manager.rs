@@ -2,22 +2,23 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
 
-use mlua::{Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
 use mani::gpu::SurfaceTarget;
 use mani::ui::{UiDrawList, UiLayer};
+use mlua::{Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
 
 use crate::gpu::{Compositor, CompositorError, SceneManager, UiAssets};
 use crate::platform::{
     AnchorRect, Anchors, CursorShape, InputMode, Keyboard, Layer, Margins, Modifiers, PopupAlign,
     Position, WaylandConnection, WindowEvent, WindowKind, WindowOptions, XxModifiers,
 };
-use crate::runtime::args::{arg_i32, arg_str, ok_bool, tbl_bool, tbl_num, tbl_str};
+use crate::runtime::args::{arg_i32, arg_str, ok_bool, tbl_bool, tbl_i32, tbl_num, tbl_str};
 use crate::runtime::vm;
 use crate::ui::WindowId;
 use crate::ui::draw_bindings;
 use crate::ui::layout::LayoutEngine;
 
 pub const WINDOWS_MAX: usize = 64;
+const COMMANDS_MAX: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PopupInfo {
@@ -239,6 +240,23 @@ impl WindowManager {
         std::mem::take(&mut self.commands)
     }
 
+    fn push_command(&mut self, cmd: UiCommand) {
+        // Always keep WindowDeleted so Wayland surfaces are not leaked if the queue fills.
+        if self.commands.len() < COMMANDS_MAX || matches!(cmd, UiCommand::WindowDeleted { .. }) {
+            self.commands.push(cmd);
+        } else {
+            log::warn!("ui command queue full ({COMMANDS_MAX}); dropping command");
+        }
+    }
+
+    pub fn mark_all_windows_dirty(&mut self) {
+        for win in &mut self.windows[..self.count] {
+            if win.active {
+                win.dirty = true;
+            }
+        }
+    }
+
     pub fn shutdown(&mut self) {
         self.offscreen_dl = None;
         self.on_outputs_changed = None;
@@ -303,11 +321,12 @@ impl WindowManager {
         let next_gen = next_generation(self.windows[index].generation);
         self.windows[index].close();
         self.windows[index] = UiWindow::inactive(next_gen);
-        self.commands.push(UiCommand::WindowDeleted { index });
+        self.push_command(UiCommand::WindowDeleted { index });
     }
 
     fn delete_window_recursive(&mut self, index: usize) {
-        self.deactivate_window(index);
+        // Mark inactive before recursing to guard against parent cycles.
+        self.windows[index].active = false;
         for child_idx in 0..self.count {
             if self.windows[child_idx].active
                 && self.windows[child_idx]
@@ -317,6 +336,8 @@ impl WindowManager {
                 self.delete_window_recursive(child_idx);
             }
         }
+        // Post-order deletion ensures child popups are destroyed before their parent.
+        self.deactivate_window(index);
     }
 
     pub fn delete_window(&mut self, index: usize) {
@@ -325,6 +346,13 @@ impl WindowManager {
         }
         self.delete_window_recursive(index);
         self.wake();
+    }
+
+    pub fn reset_window_surface_target(&mut self, index: usize) {
+        if let Some(win) = self.windows.get_mut(index) {
+            win.surface_target = None;
+            win.dirty = true;
+        }
     }
 
     pub fn has_frame_callback(&self, index: usize) -> bool {
@@ -396,14 +424,29 @@ impl WindowManager {
 
         let mut comp = self.compositor.borrow_mut();
         // SAFETY: Caller guarantees Wayland display and surface stay valid.
-        let target = unsafe {
-            comp.ensure_surface(&mut win.surface_target, display, surface, w, h)?
-        };
-        if let Some(scene_id) = win.backdrop_scene.filter(|id| self.scenes.borrow().has_scene(*id)) {
+        let target =
+            unsafe { comp.ensure_surface(&mut win.surface_target, display, surface, w, h)? };
+        if let Some(scene_id) = win
+            .backdrop_scene
+            .filter(|id| self.scenes.borrow().has_scene(*id))
+        {
             let mut scenes = self.scenes.borrow_mut();
-            comp.render_ui_with(target, ui_layer, Some(&mut |dev, encoder, view, bw, bh, premul| {
-                scenes.present_backdrop(scene_id, dev, encoder, view, [bw, bh], premul, now_s, frame_id)
-            }))?;
+            comp.render_ui_with(
+                target,
+                ui_layer,
+                Some(&mut |dev, encoder, view, bw, bh, premul| {
+                    scenes.present_backdrop(
+                        scene_id,
+                        dev,
+                        encoder,
+                        view,
+                        [bw, bh],
+                        premul,
+                        now_s,
+                        frame_id,
+                    )
+                }),
+            )?;
             win.presented_scene_frame = scenes.backdrop_frame(scene_id);
         } else {
             comp.render_ui_with(target, ui_layer, None)?;
@@ -421,10 +464,14 @@ impl WindowManager {
                 tbl.set(
                     $name,
                     lua.create_function(move |lua, value: Value| {
-                        mgr.borrow_mut().$field = match value {
+                        let next = match value {
                             Value::Function(f) => Some(lua.create_registry_value(f)?),
                             _ => None,
                         };
+                        let old = std::mem::replace(&mut mgr.borrow_mut().$field, next);
+                        if let Some(old) = old {
+                            let _ = lua.remove_registry_value(old);
+                        }
                         Ok(())
                     })?,
                 )?;
@@ -562,9 +609,7 @@ impl WindowManager {
                         }
                         false
                     } else {
-                        mgr.windows
-                            .get(window_id)
-                            .is_some_and(|w| w.pointer_down)
+                        mgr.windows.get(window_id).is_some_and(|w| w.pointer_down)
                     }
                 };
                 match position {
@@ -721,13 +766,7 @@ impl WindowManager {
         }
     }
 
-    pub fn on_press(
-        this: &Rc<RefCell<Self>>,
-        lua: &Lua,
-        index: usize,
-        button: u32,
-        pos: Position,
-    ) {
+    pub fn on_press(this: &Rc<RefCell<Self>>, lua: &Lua, index: usize, button: u32, pos: Position) {
         let func = take_window_fn(this, lua, index, |w| w.on_press.as_ref());
         if let Some(f) = func
             && let Err(err) = f.call::<()>((pos.x, pos.y, button_name(button)))
@@ -845,7 +884,9 @@ impl WindowManager {
         // Windows sharing a capped scene observe the same timestamp for one step.
         let seconds = {
             let mgr = this.borrow();
-            mgr.windows.get(index).and_then(|w| w.backdrop_scene)
+            mgr.windows
+                .get(index)
+                .and_then(|w| w.backdrop_scene)
                 .map_or(seconds, |id| mgr.scenes.borrow().frame_time(id, seconds))
         };
         let func = take_window_fn(this, lua, index, |w| w.on_frame.as_ref());
@@ -904,14 +945,6 @@ fn button_name(code: u32) -> &'static str {
         0x114 => "forward",
         _ => "other",
     }
-}
-
-fn tbl_i32(tbl: &Table, key: &str, min: i32, max: i32) -> Option<i32> {
-    let v = tbl_num(tbl, key)?;
-    if v.fract() != 0.0 || v < f64::from(min) || v > f64::from(max) {
-        return None;
-    }
-    Some(v as i32)
 }
 
 fn read_hook(lua: &Lua, tbl: &Table, key: &str) -> LuaResult<Option<RegistryKey>> {
@@ -982,17 +1015,16 @@ fn margin_field(tbl: &Table, key: &str) -> Result<i32, &'static str> {
     match tbl.raw_get::<Value>(key) {
         Ok(Value::Nil) | Err(_) => Ok(0),
         Ok(Value::Integer(i)) if (-32768..=32768).contains(&i) => Ok(i),
-        Ok(Value::Number(n)) if n.is_finite() && n.fract() == 0.0 && (-32768.0..=32768.0).contains(&n) => {
+        Ok(Value::Number(n))
+            if n.is_finite() && n.fract() == 0.0 && (-32768.0..=32768.0).contains(&n) =>
+        {
             Ok(n as i32)
         }
         _ => Err("InvalidWindowMargin"),
     }
 }
 
-fn apply_configurable_options(
-    opts: &mut WindowOptions,
-    tbl: &Table,
-) -> Result<(), &'static str> {
+fn apply_configurable_options(opts: &mut WindowOptions, tbl: &Table) -> Result<(), &'static str> {
     if let Some(v) = tbl_i32(tbl, "width", 0, 32768) {
         opts.width = v as u32;
     }
@@ -1032,10 +1064,7 @@ fn apply_configurable_options(
     Ok(())
 }
 
-fn read_window_options(
-    mgr: &WindowManager,
-    tbl: &Table,
-) -> Result<WindowOptions, &'static str> {
+fn read_window_options(mgr: &WindowManager, tbl: &Table) -> Result<WindowOptions, &'static str> {
     let mut opts = WindowOptions::default();
 
     if let Some(s) = tbl_str(tbl, "kind") {
@@ -1174,7 +1203,7 @@ fn lua_new_window(
     if pos >= mgr.count {
         mgr.count = pos + 1;
     }
-    mgr.commands.push(UiCommand::WindowCreated {
+    mgr.push_command(UiCommand::WindowCreated {
         index: pos,
         options: cmd_options,
         popup,
@@ -1259,8 +1288,11 @@ fn lua_window_margin(
         return vm::nil_err(lua, "expected a whole margin");
     };
 
+    let Some(id) = WindowId::decode(raw) else {
+        return vm::nil_err(lua, "invalid window");
+    };
     let mut mgr = mgr_rc.borrow_mut();
-    let Some(win) = mgr.resolve_raw_mut(raw) else {
+    let Some(win) = mgr.resolve_mut(id) else {
         return vm::nil_err(lua, "invalid window");
     };
     win.options.margins = Margins {
@@ -1270,9 +1302,10 @@ fn lua_window_margin(
         left,
     };
     let opts = win.options.clone();
-    let index = (raw as u32 & 0xffff) as usize;
-    mgr.commands
-        .push(UiCommand::WindowConfigured { index, options: opts });
+    mgr.push_command(UiCommand::WindowConfigured {
+        index: id.index as usize,
+        options: opts,
+    });
     mgr.wake();
     ok_bool(true)
 }
@@ -1285,12 +1318,15 @@ fn lua_window_configure(
     let Some(raw) = arg_window_raw(&args) else {
         return vm::nil_err(lua, "invalid window");
     };
+    let Some(id) = WindowId::decode(raw) else {
+        return vm::nil_err(lua, "invalid window");
+    };
     let Some(Value::Table(opts_tbl)) = args.get(1) else {
         return vm::nil_err(lua, "expected options table");
     };
 
     let mut mgr = mgr_rc.borrow_mut();
-    let Some(win) = mgr.resolve_raw_mut(raw) else {
+    let Some(win) = mgr.resolve_mut(id) else {
         return vm::nil_err(lua, "invalid window");
     };
     let mut opts = win.options.clone();
@@ -1299,9 +1335,10 @@ fn lua_window_configure(
     }
 
     win.options = opts.clone();
-    let index = (raw as u32 & 0xffff) as usize;
-    mgr.commands
-        .push(UiCommand::WindowConfigured { index, options: opts });
+    mgr.push_command(UiCommand::WindowConfigured {
+        index: id.index as usize,
+        options: opts,
+    });
     mgr.wake();
     ok_bool(true)
 }
@@ -1314,12 +1351,16 @@ fn lua_window_start_move(
     let Some(raw) = arg_window_raw(&args) else {
         return vm::nil_err(lua, "invalid window");
     };
+    let Some(id) = WindowId::decode(raw) else {
+        return vm::nil_err(lua, "invalid window");
+    };
     let mut mgr = mgr_rc.borrow_mut();
-    if mgr.resolve_raw_mut(raw).is_none() {
+    if mgr.resolve_mut(id).is_none() {
         return vm::nil_err(lua, "invalid window");
     }
-    let index = (raw as u32 & 0xffff) as usize;
-    mgr.commands.push(UiCommand::WindowStartMove { index });
+    mgr.push_command(UiCommand::WindowStartMove {
+        index: id.index as usize,
+    });
     mgr.wake();
     ok_bool(true)
 }
@@ -1330,6 +1371,9 @@ fn lua_popup_show(
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
     let Some(raw) = arg_window_raw(&args) else {
+        return vm::nil_err(lua, "invalid popup");
+    };
+    let Some(id) = WindowId::decode(raw) else {
         return vm::nil_err(lua, "invalid popup");
     };
     let Some(x) = arg_i32(&args, 1, -32768, 32768) else {
@@ -1346,7 +1390,7 @@ fn lua_popup_show(
     };
 
     let mut mgr = mgr_rc.borrow_mut();
-    let Some(win) = mgr.resolve_raw_mut(raw) else {
+    let Some(win) = mgr.resolve_mut(id) else {
         return vm::nil_err(lua, "invalid popup");
     };
     if win.popup.is_none() {
@@ -1358,8 +1402,10 @@ fn lua_popup_show(
         width,
         height,
     };
-    let index = (raw as u32 & 0xffff) as usize;
-    mgr.commands.push(UiCommand::PopupShow { index, anchor });
+    mgr.push_command(UiCommand::PopupShow {
+        index: id.index as usize,
+        anchor,
+    });
     mgr.wake();
     ok_bool(true)
 }
@@ -1372,15 +1418,19 @@ fn lua_popup_hide(
     let Some(raw) = arg_window_raw(&args) else {
         return vm::nil_err(lua, "invalid popup");
     };
+    let Some(id) = WindowId::decode(raw) else {
+        return vm::nil_err(lua, "invalid popup");
+    };
     let mut mgr = mgr_rc.borrow_mut();
-    let Some(win) = mgr.resolve_raw_mut(raw) else {
+    let Some(win) = mgr.resolve_mut(id) else {
         return vm::nil_err(lua, "invalid popup");
     };
     if win.popup.is_none() {
         return vm::nil_err(lua, "not a popup");
     }
-    let index = (raw as u32 & 0xffff) as usize;
-    mgr.commands.push(UiCommand::PopupHide { index });
+    mgr.push_command(UiCommand::PopupHide {
+        index: id.index as usize,
+    });
     mgr.wake();
     ok_bool(true)
 }
@@ -1396,9 +1446,8 @@ fn lua_window_on(
     let Some(event) = arg_str(&args, 1) else {
         return vm::nil_err(lua, "expected an event name");
     };
-
-    let next_cb = match args.get(2) {
-        Some(Value::Function(f)) => Some(lua.create_registry_value(f.clone())?),
+    let callback_fn = match args.get(2) {
+        Some(Value::Function(f)) => Some(f.clone()),
         Some(Value::Nil) | None => None,
         _ => return vm::nil_err(lua, "expected a callback or nil"),
     };
@@ -1423,8 +1472,15 @@ fn lua_window_on(
         "scale" => &mut win.on_scale,
         _ => return vm::nil_err(lua, "unknown event"),
     };
-    *slot = next_cb;
-    if event == "frame" && slot.is_some() {
+    let next_cb = match callback_fn {
+        Some(f) => Some(lua.create_registry_value(f)?),
+        None => None,
+    };
+    let has_cb = next_cb.is_some();
+    if let Some(old) = std::mem::replace(slot, next_cb) {
+        let _ = lua.remove_registry_value(old);
+    }
+    if event == "frame" && has_cb {
         mgr.wake();
     }
     ok_bool(true)
@@ -1454,7 +1510,7 @@ fn lua_set_cursor(
     };
     let shape = CursorShape::from_name(&name).unwrap_or(CursorShape::Default);
     let mut mgr = mgr_rc.borrow_mut();
-    mgr.commands.push(UiCommand::SetCursor(shape));
+    mgr.push_command(UiCommand::SetCursor(shape));
     mgr.wake();
     ok_bool(true)
 }
@@ -1719,10 +1775,19 @@ fn lua_wl_hotkeys_bind_xx(
 
     let mut modifiers = XxModifiers::empty();
     if let Ok(Value::Table(mod_tbl)) = opts_tbl.raw_get::<Value>("modifiers") {
-        modifiers.set(XxModifiers::Shift, tbl_bool(&mod_tbl, "shift").unwrap_or(false));
-        modifiers.set(XxModifiers::Ctrl, tbl_bool(&mod_tbl, "ctrl").unwrap_or(false));
+        modifiers.set(
+            XxModifiers::Shift,
+            tbl_bool(&mod_tbl, "shift").unwrap_or(false),
+        );
+        modifiers.set(
+            XxModifiers::Ctrl,
+            tbl_bool(&mod_tbl, "ctrl").unwrap_or(false),
+        );
         modifiers.set(XxModifiers::Alt, tbl_bool(&mod_tbl, "alt").unwrap_or(false));
-        modifiers.set(XxModifiers::Super, tbl_bool(&mod_tbl, "super").unwrap_or(false));
+        modifiers.set(
+            XxModifiers::Super,
+            tbl_bool(&mod_tbl, "super").unwrap_or(false),
+        );
     }
 
     let mgr = mgr_rc.borrow();
@@ -1842,5 +1907,46 @@ mod tests {
         let clicked: String = result.get("clicked").expect("clicked");
         assert_eq!(clicked, "left");
         assert!(mgr.borrow().needs_paint(win_id.index as usize));
+    }
+
+    #[test]
+    fn delete_window_destroys_child_popups_before_parent() {
+        let rt = crate::runtime::test_runtime();
+        let mgr = &rt.windows;
+        let lua = &rt.lua;
+        let native = WindowManager::create_native_table(Rc::clone(mgr), lua).expect("table");
+        lua.globals().set("native", native).expect("set");
+
+        let (parent_raw, child_raw, grandchild_raw): (i32, i32, i32) = lua
+            .load(
+                r#"
+                local parent = assert(native.window({ width = 320, height = 80 }))
+                local child = assert(native.window({ popup = true, parent = parent, width = 120, height = 60 }))
+                local grandchild = assert(native.window({ popup = true, parent = child, width = 80, height = 40 }))
+                return parent, child, grandchild
+                "#,
+            )
+            .eval()
+            .expect("eval");
+
+        let parent_idx = WindowId::decode(parent_raw).expect("parent id").index as usize;
+        let child_idx = WindowId::decode(child_raw).expect("child id").index as usize;
+        let grandchild_idx = WindowId::decode(grandchild_raw)
+            .expect("grandchild id")
+            .index as usize;
+
+        mgr.borrow_mut().drain_commands();
+        mgr.borrow_mut().delete_window(parent_idx);
+        let deleted: Vec<usize> = mgr
+            .borrow_mut()
+            .drain_commands()
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                UiCommand::WindowDeleted { index } => Some(index),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(deleted, vec![grandchild_idx, child_idx, parent_idx]);
     }
 }

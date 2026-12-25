@@ -30,6 +30,7 @@ pub struct Surface {
     fscale: Option<WpFractionalScaleV1>,
     frame_cb: Option<WlCallback>,
     pub scale_num: u32,
+    destroyed: bool,
 }
 
 impl Surface {
@@ -61,6 +62,7 @@ impl Surface {
             } else {
                 initial_scale_num
             },
+            destroyed: false,
         }
     }
 
@@ -101,6 +103,20 @@ impl Surface {
         self.frame_cb = None;
     }
 
+    pub fn cancel_frame(&mut self) {
+        // wl_callback has no destroy request; dropping the handle clears pending state
+        // and stale done events are ignored by proxy id comparison.
+        self.frame_cb.take();
+    }
+
+    pub fn matches_frame_callback(&self, cb: &WlCallback) -> bool {
+        self.frame_cb.as_ref().is_some_and(|h| h.id() == cb.id())
+    }
+
+    pub fn matches_fractional_scale(&self, fscale: &WpFractionalScaleV1) -> bool {
+        self.fscale.as_ref().is_some_and(|h| h.id() == fscale.id())
+    }
+
     pub fn has_pending_frame(&self) -> bool {
         self.frame_cb.is_some()
     }
@@ -109,7 +125,11 @@ impl Surface {
         self.surface.commit();
     }
 
-    pub fn destroy(mut self) {
+    fn destroy_inner(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
         self.frame_cb.take();
         if let Some(fs) = self.fscale.take() {
             fs.destroy();
@@ -118,5 +138,15 @@ impl Surface {
             vp.destroy();
         }
         self.surface.destroy();
+    }
+
+    pub fn destroy(mut self) {
+        self.destroy_inner();
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        self.destroy_inner();
     }
 }

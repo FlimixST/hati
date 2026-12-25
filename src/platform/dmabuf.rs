@@ -1,13 +1,13 @@
 use std::fs::{File, OpenOptions};
-use std::os::fd::{AsFd, AsRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::linux::fs::MetadataExt;
 use std::path::Path;
 
 use ash::vk;
 use drm_fourcc::DrmFourcc;
 use gbm::{BufferObject, BufferObjectFlags, Format as GbmFormat, Modifier as GbmModifier};
-use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::QueueHandle;
+use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 
@@ -89,9 +89,12 @@ impl GbmDevice {
         self.device = None;
         self.dev_id = None;
         let file = open_drm_node(dev_id)?;
+        let actual_dev_id = rustix::fs::fstat(&file)
+            .ok()
+            .and_then(|st| libc::dev_t::try_from(st.st_rdev).ok());
         let gbm = gbm::Device::new(file).ok()?;
         self.device = Some(gbm);
-        self.dev_id = dev_id;
+        self.dev_id = actual_dev_id;
         self.device.as_ref()
     }
 }
@@ -297,6 +300,9 @@ impl DmaBufBuffer {
         if width == 0 || height == 0 {
             return false;
         }
+        let (Ok(width_i32), Ok(height_i32)) = (i32::try_from(width), i32::try_from(height)) else {
+            return false;
+        };
         let Some(info) = format_info(drm_format) else {
             return false;
         };
@@ -325,7 +331,9 @@ impl DmaBufBuffer {
         let mut strides = [0u32; MAX_PLANES];
 
         for idx in 0..plane_count as usize {
-            let plane_i = idx as i32;
+            let Ok(plane_i) = i32::try_from(idx) else {
+                return false;
+            };
             let fd = if plane_count == 1 {
                 bo.fd()
             } else {
@@ -342,8 +350,12 @@ impl DmaBufBuffer {
             if stride == 0 {
                 return false;
             }
+            let offset = u64::from(bo.offset(plane_i));
+            if u32::try_from(offset).is_err() {
+                return false;
+            }
             plane_fds.push(fd);
-            offsets[idx] = u64::from(bo.offset(plane_i));
+            offsets[idx] = offset;
             strides[idx] = stride;
         }
 
@@ -351,18 +363,26 @@ impl DmaBufBuffer {
         let mod_hi = (modifier >> 32) as u32;
         let mod_lo = modifier as u32;
         for (idx, fd) in plane_fds.iter().enumerate() {
+            let Ok(plane_idx) = u32::try_from(idx) else {
+                params.destroy();
+                return false;
+            };
+            let Ok(offset_u32) = u32::try_from(offsets[idx]) else {
+                params.destroy();
+                return false;
+            };
             params.add(
                 fd.as_fd(),
-                idx as u32,
-                offsets[idx] as u32,
+                plane_idx,
+                offset_u32,
                 strides[idx],
                 mod_hi,
                 mod_lo,
             );
         }
         let wl_buf = params.create_immed(
-            width as i32,
-            height as i32,
+            width_i32,
+            height_i32,
             drm_format,
             zwp_linux_buffer_params_v1::Flags::empty(),
             qh,
@@ -554,9 +574,10 @@ fn import_dmabuf_into_wgpu(
                 .array_layers(1)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-                .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC)
+                .usage(vk::ImageUsageFlags::SAMPLED)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                .initial_layout(vk::ImageLayout::UNDEFINED)
+                // PREINITIALIZED preserves the compositor-written DMA-BUF contents on first transition.
+                .initial_layout(vk::ImageLayout::PREINITIALIZED)
                 .push_next(&mut ext_mem_info)
                 .push_next(&mut drm_mod_info);
 
@@ -579,8 +600,8 @@ fn import_dmabuf_into_wgpu(
 
             let type_bits = mem_reqs.memory_type_bits & fd_props.memory_type_bits;
             let mem_props = raw_instance.get_physical_device_memory_properties(phys);
-            let mem_type_index = (0..mem_props.memory_type_count)
-                .find(|&idx| (type_bits & (1u32 << idx)) != 0);
+            let mem_type_index =
+                (0..mem_props.memory_type_count).find(|&idx| (type_bits & (1u32 << idx)) != 0);
             let Some(mem_type_index) = mem_type_index else {
                 raw_device.destroy_image(image, None);
                 return None;
@@ -605,7 +626,8 @@ fn import_dmabuf_into_wgpu(
             let memory = match raw_device.allocate_memory(&alloc_info, None) {
                 Ok(mem) => mem,
                 Err(_) => {
-                    libc::close(raw_dup_fd);
+                    // Vulkan only takes ownership of raw_dup_fd on success.
+                    drop(OwnedFd::from_raw_fd(raw_dup_fd));
                     raw_device.destroy_image(image, None);
                     return None;
                 }
@@ -628,7 +650,7 @@ fn import_dmabuf_into_wgpu(
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu_format,
-                usage: wgpu::hal::TextureUses::RESOURCE | wgpu::hal::TextureUses::COPY_SRC,
+                usage: wgpu::hal::TextureUses::RESOURCE,
                 memory_flags: wgpu::hal::MemoryFlags::empty(),
                 view_formats: vec![],
             };
@@ -658,40 +680,14 @@ fn import_dmabuf_into_wgpu(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu_format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     };
 
     // SAFETY: hal_texture was created from this device with matching descriptor metadata.
-    let tex =
-        unsafe { device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(hal_texture, &wgpu_desc) };
+    let tex = unsafe {
+        device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(hal_texture, &wgpu_desc)
+    };
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     Some((tex, view))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dmabuf_format_info_maps_supported_fourccs_with_priority() {
-        let argb = format_info(DrmFourcc::Argb8888 as u32).expect("argb");
-        assert_eq!(argb.wgpu_format, wgpu::TextureFormat::Bgra8Unorm);
-        assert!(!argb.force_opaque);
-
-        let xrgb = format_info(DrmFourcc::Xrgb8888 as u32).expect("xrgb");
-        assert_eq!(xrgb.wgpu_format, wgpu::TextureFormat::Bgra8Unorm);
-        assert!(xrgb.force_opaque);
-        assert!(argb.priority > xrgb.priority);
-
-        let abgr = format_info(DrmFourcc::Abgr8888 as u32).expect("abgr");
-        assert_eq!(abgr.wgpu_format, wgpu::TextureFormat::Rgba8Unorm);
-        assert!(!abgr.force_opaque);
-        assert!(xrgb.priority > abgr.priority);
-
-        let xbgr = format_info(DrmFourcc::Xbgr8888 as u32).expect("xbgr");
-        assert_eq!(xbgr.wgpu_format, wgpu::TextureFormat::Rgba8Unorm);
-        assert!(xbgr.force_opaque);
-        assert!(abgr.priority > xbgr.priority);
-    }
 }

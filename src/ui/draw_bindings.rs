@@ -3,8 +3,7 @@ use std::fs;
 use std::rc::Rc;
 
 use mani::ui::{
-    ClipRect, GradientDesc, IconDesc, RectDesc, ShadowDesc, SvgCache, SvgError, UiDrawList,
-    UiLayer,
+    ClipRect, GradientDesc, IconDesc, RectDesc, ShadowDesc, SvgCache, SvgError, UiDrawList, UiLayer,
 };
 use mlua::{Lua, MultiValue, Result as LuaResult, Table, Value};
 
@@ -74,12 +73,17 @@ fn rgba_norm(r: f64, g: f64, b: f64, a: f64) -> [f32; 4] {
     ]
 }
 
-fn read_rect(args: &MultiValue) -> Result<(f64, f64, f64, f64), &'static str> {
+fn arg_f32(args: &MultiValue, idx: usize) -> Option<f32> {
+    let v = arg_num(args, idx)? as f32;
+    v.is_finite().then_some(v)
+}
+
+fn read_rect(args: &MultiValue) -> Result<(f32, f32, f32, f32), &'static str> {
     Ok((
-        arg_num(args, 1).ok_or("invalid x")?,
-        arg_num(args, 2).ok_or("invalid y")?,
-        arg_num(args, 3).ok_or("invalid width")?,
-        arg_num(args, 4).ok_or("invalid height")?,
+        arg_f32(args, 1).ok_or("invalid x")?,
+        arg_f32(args, 2).ok_or("invalid y")?,
+        arg_f32(args, 3).ok_or("invalid width")?,
+        arg_f32(args, 4).ok_or("invalid height")?,
     ))
 }
 
@@ -92,7 +96,10 @@ fn read_radii(args: &MultiValue, idx: usize, scale: f32) -> [f32; 4] {
         let mut out = [0.0f32; 4];
         for (i, slot) in out.iter_mut().enumerate() {
             let v = match tbl.raw_get::<Value>(i + 1) {
-                Ok(Value::Number(n)) if n.is_finite() => n as f32,
+                Ok(Value::Number(n)) => {
+                    let f = n as f32;
+                    if f.is_finite() { f } else { 0.0 }
+                }
                 Ok(Value::Integer(n)) => n as f32,
                 _ => 0.0,
             };
@@ -100,7 +107,7 @@ fn read_radii(args: &MultiValue, idx: usize, scale: f32) -> [f32; 4] {
         }
         return out;
     }
-    let r = (arg_num(args, idx).unwrap_or(0.0) as f32) * scale;
+    let r = arg_f32(args, idx).unwrap_or(0.0) * scale;
     [r, r, r, r]
 }
 
@@ -152,7 +159,7 @@ fn lua_window_rect(
         return vm::nil_err(lua, "invalid color");
     };
     let a = arg_num(&args, 8).unwrap_or(255.0);
-    let bw = arg_num(&args, 10).unwrap_or(0.0) as f32;
+    let bw = arg_f32(&args, 10).unwrap_or(0.0);
     let br = arg_num(&args, 11).unwrap_or(0.0);
     let bg = arg_num(&args, 12).unwrap_or(0.0);
     let bb = arg_num(&args, 13).unwrap_or(0.0);
@@ -164,10 +171,10 @@ fn lua_window_rect(
     };
     let radii = read_radii(&args, 9, s);
     dl.add_rect(RectDesc {
-        x: (x as f32) * s,
-        y: (y as f32) * s,
-        w: (w as f32) * s,
-        h: (h as f32) * s,
+        x: x * s,
+        y: y * s,
+        w: w * s,
+        h: h * s,
         color: rgba_norm(r, g, b, a),
         radii,
         border_width: bw * s,
@@ -185,8 +192,8 @@ fn lua_window_shadow(
         Ok(rect) => rect,
         Err(err) => return vm::nil_err(lua, err),
     };
-    let blur = arg_num(&args, 6).unwrap_or(12.0) as f32;
-    let spread = arg_num(&args, 7).unwrap_or(0.0) as f32;
+    let blur = arg_f32(&args, 6).unwrap_or(12.0);
+    let spread = arg_f32(&args, 7).unwrap_or(0.0);
     let r = arg_num(&args, 8).unwrap_or(0.0);
     let g = arg_num(&args, 9).unwrap_or(0.0);
     let b = arg_num(&args, 10).unwrap_or(0.0);
@@ -198,10 +205,10 @@ fn lua_window_shadow(
     };
     let radii = read_radii(&args, 5, s);
     dl.add_shadow(ShadowDesc {
-        x: (x as f32) * s,
-        y: (y as f32) * s,
-        w: (w as f32) * s,
-        h: (h as f32) * s,
+        x: x * s,
+        y: y * s,
+        w: w * s,
+        h: h * s,
         color: rgba_norm(r, g, b, a),
         radii,
         blur: blur * s,
@@ -227,7 +234,7 @@ fn lua_window_gradient(
     let g1 = arg_num(&args, 10).unwrap_or(0.0);
     let b1 = arg_num(&args, 11).unwrap_or(0.0);
     let a1 = arg_num(&args, 12).unwrap_or(255.0);
-    let angle = arg_num(&args, 13).unwrap_or(0.0) as f32;
+    let angle = arg_f32(&args, 13).unwrap_or(0.0);
     let radial = arg_bool(&args, 14);
 
     let mut mgr = mgr_rc.borrow_mut();
@@ -236,10 +243,10 @@ fn lua_window_gradient(
     };
     let radii = read_radii(&args, 15, s);
     dl.add_gradient(GradientDesc {
-        x: (x as f32) * s,
-        y: (y as f32) * s,
-        w: (w as f32) * s,
-        h: (h as f32) * s,
+        x: x * s,
+        y: y * s,
+        w: w * s,
+        h: h * s,
         start_color: rgba_norm(r0, g0, b0, a0),
         end_color: rgba_norm(r1, g1, b1, a1),
         angle_rad: angle,
@@ -254,16 +261,16 @@ fn lua_window_text(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let Some(x) = arg_num(&args, 1) else {
+    let Some(x) = arg_f32(&args, 1) else {
         return vm::nil_err(lua, "invalid x");
     };
-    let Some(y) = arg_num(&args, 2) else {
+    let Some(y) = arg_f32(&args, 2) else {
         return vm::nil_err(lua, "invalid y");
     };
     let Some(value) = arg_str(&args, 3) else {
         return vm::nil_err(lua, "expected text");
     };
-    let Some(size) = arg_num(&args, 4) else {
+    let Some(size) = arg_f32(&args, 4) else {
         return vm::nil_err(lua, "invalid size");
     };
     let (Some(r), Some(g), Some(b)) = (arg_num(&args, 5), arg_num(&args, 6), arg_num(&args, 7))
@@ -284,7 +291,7 @@ fn lua_window_text(
     let Some((dl, s, _)) = resolve_target(&mut mgr, &args) else {
         return vm::nil_err(lua, "invalid window");
     };
-    let px_size = ((size as f32) * s).round().clamp(4.0, 512.0) as u16;
+    let px_size = (size * s).round().clamp(4.0, 512.0) as u16;
     let assets_mut = &mut *assets;
     let Some(fonts) = assets_mut.fonts.as_mut() else {
         return ok_bool(true);
@@ -295,7 +302,7 @@ fn lua_window_text(
         svgs,
         font_id,
         px_size,
-        [(x as f32) * s, (y as f32) * s],
+        [x * s, y * s],
         &value,
         rgba_norm(r, g, b, a),
     );
@@ -314,7 +321,7 @@ fn parse_viewbox_size(src: &str) -> Option<(u16, u16)> {
     let _ = parts.next()?;
     let w: f32 = parts.next()?.parse().ok()?;
     let h: f32 = parts.next()?.parse().ok()?;
-    if w <= 0.0 || h <= 0.0 {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return None;
     }
     Some((
@@ -374,10 +381,10 @@ fn lua_window_svg(
         return vm::nil_err(lua, "invalid window");
     };
     let desc = IconDesc {
-        x: (x as f32) * s,
-        y: (y as f32) * s,
-        w: (w as f32) * s,
-        h: (h as f32) * s,
+        x: x * s,
+        y: y * s,
+        w: w * s,
+        h: h * s,
         tint: rgba_norm(r, g, b, a),
         radii: read_radii(&args, 10, s),
     };
@@ -397,6 +404,8 @@ fn lua_window_svg(
                 dl.add_svg_file(svgs, &src, desc)
             };
             mgr.svg_atlas_reset = true;
+            // Invalidate all active windows because they share this SVG atlas.
+            mgr.mark_all_windows_dirty();
             if let Err(retry_err) = retry {
                 return vm::nil_err(lua, retry_err.to_string());
             }
@@ -432,13 +441,11 @@ fn lua_window_image(
         return vm::nil_err(lua, "invalid window");
     };
 
-    let req_max = ((w as f32) * s)
-        .max((h as f32) * s)
-        .clamp(1.0, 8192.0) as u32;
-    let mut dx = (x as f32) * s;
-    let mut dy = (y as f32) * s;
-    let mut dw = (w as f32) * s;
-    let mut dh = (h as f32) * s;
+    let req_max = (w * s).max(h * s).clamp(1.0, 8192.0) as u32;
+    let mut dx = x * s;
+    let mut dy = y * s;
+    let mut dw = w * s;
+    let mut dh = h * s;
 
     let acquired = if path.starts_with(PIXMAP_URI_PREFIX) {
         let mut comp = comp_rc.borrow_mut();
@@ -536,10 +543,10 @@ fn lua_window_preview(
         return ok_bool(false);
     };
 
-    let mut dx = (x as f32) * s;
-    let mut dy = (y as f32) * s;
-    let mut dw = (w as f32) * s;
-    let mut dh = (h as f32) * s;
+    let mut dx = x * s;
+    let mut dy = y * s;
+    let mut dw = w * s;
+    let mut dh = h * s;
     let mut uv = [0.0f32, 0.0, 1.0, 1.0];
     apply_fit(
         fit_opt.as_deref(),
@@ -591,8 +598,8 @@ fn lua_window_viewport(
         return vm::nil_err(lua, "invalid window");
     };
 
-    let pw = ((w as f32) * s).round().clamp(1.0, 8192.0) as u32;
-    let ph = ((h as f32) * s).round().clamp(1.0, 8192.0) as u32;
+    let pw = (w * s).round().clamp(1.0, 8192.0) as u32;
+    let ph = (h * s).round().clamp(1.0, 8192.0) as u32;
 
     let Ok((view, force_opaque)) = scenes_rc
         .borrow_mut()
@@ -606,10 +613,10 @@ fn lua_window_viewport(
         view,
         [0.0, 0.0, 1.0, 1.0],
         IconDesc {
-            x: (x as f32) * s,
-            y: (y as f32) * s,
-            w: (w as f32) * s,
-            h: (h as f32) * s,
+            x: x * s,
+            y: y * s,
+            w: w * s,
+            h: h * s,
             tint: rgba_norm(r, g, b, a),
             radii,
         },
@@ -678,10 +685,10 @@ fn lua_window_push_clip(
     };
     let radii = read_radii(&args, 5, s);
     dl.push_clip(ClipRect {
-        x: (x as f32) * s,
-        y: (y as f32) * s,
-        w: (w as f32) * s,
-        h: (h as f32) * s,
+        x: x * s,
+        y: y * s,
+        w: w * s,
+        h: h * s,
         radii,
     });
     ok_bool(true)
@@ -705,19 +712,16 @@ fn lua_window_clear(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let Some(raw) = arg_i32(&args, 0, i32::MIN, i32::MAX) else {
-        return vm::nil_err(lua, "invalid window");
-    };
     let mut mgr = mgr_rc.borrow_mut();
     let assets_rc = Rc::clone(&mgr.assets);
-    let Some(win) = mgr.resolve_raw_mut(raw) else {
+    let Some((dl, _, _)) = resolve_target(&mut mgr, &args) else {
         return vm::nil_err(lua, "invalid window");
-    };
-    let Some(dl) = win.draw_list.as_mut() else {
-        return vm::nil_err(lua, "window is closed");
     };
     let recycled = assets_rc.borrow_mut().maybe_recycle_svgs();
     dl.clear();
+    if recycled {
+        mgr.mark_all_windows_dirty();
+    }
     Ok(MultiValue::from_vec(vec![
         Value::Boolean(true),
         Value::Boolean(recycled),
@@ -772,7 +776,7 @@ fn lua_measure_text(
     let Some(value) = arg_str(&args, 0) else {
         return vm::nil_err(lua, "expected text");
     };
-    let size = arg_num(&args, 1).unwrap_or(14.0) as f32;
+    let size = arg_f32(&args, 1).unwrap_or(14.0);
     let font_opt = arg_str(&args, 2);
 
     let assets_rc = Rc::clone(&mgr_rc.borrow().assets);
@@ -941,7 +945,13 @@ fn lua_offscreen_begin(
     lua: &Lua,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
-    let scale = arg_num(&args, 0).unwrap_or(1.0) as f32;
+    let scale = match args.front() {
+        None | Some(Value::Nil) => 1.0f32,
+        _ => match arg_f32(&args, 0) {
+            Some(s) => s,
+            None => return vm::nil_err(lua, "invalid scale"),
+        },
+    };
     if scale <= 0.0 || scale > 8.0 {
         return vm::nil_err(lua, "invalid scale");
     }
@@ -987,11 +997,11 @@ fn lua_offscreen_export(
             fonts: assets.fonts.as_ref(),
             svgs: assets.svgs.as_ref(),
         };
-        match mgr
-            .compositor
-            .borrow_mut()
-            .render_offscreen_rgba(ui_layer, width as u32, height as u32)
-        {
+        match mgr.compositor.borrow_mut().render_offscreen_rgba(
+            ui_layer,
+            width as u32,
+            height as u32,
+        ) {
             Ok(bytes) => bytes,
             Err(err) => return vm::nil_err(lua, err.to_string()),
         }

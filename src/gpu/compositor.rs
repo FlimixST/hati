@@ -15,6 +15,8 @@ pub enum CompositorError {
     Gpu(#[from] GpuError),
     #[error("invalid render dimensions")]
     InvalidDimensions,
+    #[error("null native surface handle")]
+    NullSurfaceHandle,
     #[error("gpu readback failed")]
     ReadbackFailed,
     #[error("layer hook failed: {0}")]
@@ -22,13 +24,14 @@ pub enum CompositorError {
 }
 
 pub(crate) type LayerEncoder<'a> = dyn FnMut(
-    &Device,
-    &mut wgpu::CommandEncoder,
-    &wgpu::TextureView,
-    u32,
-    u32,
-    bool,
-) -> Result<(), CompositorError> + 'a;
+        &Device,
+        &mut wgpu::CommandEncoder,
+        &wgpu::TextureView,
+        u32,
+        u32,
+        bool,
+    ) -> Result<(), CompositorError>
+    + 'a;
 
 /// Shared WebGPU device and 2D UI renderer backing all Wayland windows.
 pub struct Compositor {
@@ -81,9 +84,13 @@ impl Compositor {
         width_px: u32,
         height_px: u32,
     ) -> Result<&'a mut SurfaceTarget, CompositorError> {
-        let w = width_px.max(1);
-        let h = height_px.max(1);
+        if wayland_display.is_null() || wayland_surface.is_null() {
+            return Err(CompositorError::NullSurfaceHandle);
+        }
         let dev = self.ensure_device()?;
+        let max_dim = dev.device.limits().max_texture_dimension_2d.max(1);
+        let w = width_px.clamp(1, max_dim);
+        let h = height_px.clamp(1, max_dim);
         let target = match slot {
             Some(existing) => existing,
             None => {
@@ -197,6 +204,10 @@ impl Compositor {
             .ok_or(CompositorError::InvalidDimensions)?;
 
         let (dev, ur) = self.ensure_ui_renderer()?;
+        let max_dim = OFFSCREEN_DIM_MAX.min(dev.device.limits().max_texture_dimension_2d);
+        if width_px > max_dim || height_px > max_dim {
+            return Err(CompositorError::InvalidDimensions);
+        }
         let format = Device::swapchain_format();
 
         let tex = dev.device.create_texture(&wgpu::TextureDescriptor {

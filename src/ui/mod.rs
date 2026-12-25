@@ -5,6 +5,4 @@ pub mod manager;
 
 pub use handle::WindowId;
 pub use layout::LayoutEngine;
-pub use manager::{
-    PopupInfo, PreviewTexture, UiCommand, UiWindow, WINDOWS_MAX, WindowManager,
-};
+pub use manager::{PopupInfo, PreviewTexture, UiCommand, UiWindow, WINDOWS_MAX, WindowManager};

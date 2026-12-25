@@ -172,7 +172,10 @@ fn write_luaurc(dir: &Path, types_dir: &Path) -> Result<PathBuf, String> {
             luaurc_path.display()
         ));
     };
-    aliases_map.insert("hati".to_owned(), Value::String(luaurc_alias_path(types_dir)));
+    aliases_map.insert(
+        "hati".to_owned(),
+        Value::String(luaurc_alias_path(types_dir)),
+    );
 
     let mut serialized = serde_json::to_string_pretty(&Value::Object(root))
         .map_err(|err| format!("failed to serialize {}: {err}", luaurc_path.display()))?;
@@ -185,8 +188,7 @@ fn write_luaurc(dir: &Path, types_dir: &Path) -> Result<PathBuf, String> {
 fn init_project(dir: &Path, types_dir: &Path) -> Result<InitReport, String> {
     export_types(types_dir)
         .map_err(|err| format!("types export failed for {}: {err}", types_dir.display()))?;
-    fs::create_dir_all(dir)
-        .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
 
     let luaurc_path = write_luaurc(dir, types_dir)?;
     let entry_path = dir.join("main.luau");
@@ -213,11 +215,9 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or(
-            "info,wgpu_hal=warn,wgpu_hal::vulkan::conv=error,wgpu_core=warn,naga=warn,usvg=error",
-        ),
-    )
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
+        "info,wgpu_hal=warn,wgpu_hal::vulkan::conv=error,wgpu_core=warn,naga=warn,usvg=error",
+    ))
     .init();
 
     let mut command = Command::Run;
@@ -254,6 +254,11 @@ fn main() -> ExitCode {
                 path_arg = Some(arg);
             }
         }
+    }
+
+    if !hot_reload && !matches!(command, Command::Run) {
+        eprint!("{USAGE}");
+        return ExitCode::FAILURE;
     }
 
     if matches!(command, Command::Init) {
@@ -355,11 +360,12 @@ mod tests {
         assert!(types_dir.join("ui.luau").exists());
         assert!(types_dir.join("m3e.luau").exists());
 
+        let expected_alias = luaurc_alias_path(&types_dir);
         let luaurc: Value =
             serde_json::from_str(&fs::read_to_string(&first.luaurc_path).expect("read luaurc"))
                 .expect("parse luaurc");
         assert_eq!(luaurc["languageMode"], "strict");
-        assert_eq!(luaurc["aliases"]["hati"], types_dir.to_string_lossy().as_ref());
+        assert_eq!(luaurc["aliases"]["hati"], expected_alias.as_str());
 
         fs::write(&first.entry_path, "-- custom config\n").expect("overwrite main");
         fs::write(
@@ -380,7 +386,7 @@ mod tests {
                 .expect("parse merged luaurc");
         assert_eq!(merged["languageMode"], "nonstrict");
         assert_eq!(merged["aliases"]["local"], "./lib");
-        assert_eq!(merged["aliases"]["hati"], types_dir.to_string_lossy().as_ref());
+        assert_eq!(merged["aliases"]["hati"], expected_alias.as_str());
 
         let _ = fs::remove_dir_all(&root);
     }

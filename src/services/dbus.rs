@@ -5,12 +5,11 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
-use mlua::{
-    Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value as LuaValue,
-};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
+use mlua::{Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value as LuaValue};
+use zbus::MatchRule;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::{Message, Type as MsgType};
 use zbus::zvariant::{
@@ -22,7 +21,13 @@ use crate::services::{lua_to_f64, next_id, next_id_u64};
 
 const OWN_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECT_BACKOFF: Duration = Duration::from_secs(5);
 const CALL_WORKERS: usize = 2;
+const CMD_CHANNEL_CAP: usize = 256;
+const CALL_CHANNEL_CAP: usize = 256;
+const EVT_CHANNEL_CAP: usize = 512;
+const MAX_IN_FLIGHT_CALLS: usize = 64;
+const MAX_VARIANT_DEPTH: u32 = 64;
 const NAME_OWNER_CHANGED_RULE: &str = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -120,6 +125,7 @@ enum BusCmd {
     OwnName {
         name: String,
         reply: Sender<Result<(), String>>,
+        cancelled: Arc<AtomicBool>,
     },
     EmitSignal {
         path: String,
@@ -198,7 +204,7 @@ struct ExportEntry {
 }
 
 struct BusHandle {
-    cmd_tx: Sender<BusCmd>,
+    cmd_tx: Option<Sender<BusCmd>>,
     call_tx: Option<Sender<CallJob>>,
     shared: Arc<SharedBusState>,
     next_match_id: u32,
@@ -212,9 +218,9 @@ struct BusHandle {
 
 impl BusHandle {
     fn open(kind: BusKind, evt_tx: Sender<BusEvent>, waker: Waker) -> Result<Self, String> {
-        let (ready_tx, ready_rx) = unbounded::<Result<(), String>>();
-        let (cmd_tx, cmd_rx) = unbounded::<BusCmd>();
-        let (call_tx, call_rx) = unbounded::<CallJob>();
+        let (ready_tx, ready_rx) = bounded::<Result<(), String>>(1);
+        let (cmd_tx, cmd_rx) = bounded::<BusCmd>(CMD_CHANNEL_CAP);
+        let (call_tx, call_rx) = bounded::<CallJob>(CALL_CHANNEL_CAP);
         let shared = Arc::new(SharedBusState {
             filters: Mutex::new(Vec::new()),
             exports: Mutex::new(Vec::new()),
@@ -237,7 +243,7 @@ impl BusHandle {
 
         match ready_rx.recv_timeout(CONNECT_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
-                cmd_tx: cmd_tx_c,
+                cmd_tx: Some(cmd_tx_c),
                 call_tx: Some(call_tx),
                 shared,
                 next_match_id: 1,
@@ -255,7 +261,7 @@ impl BusHandle {
             }
             Err(RecvTimeoutError::Timeout) => {
                 shared.shutdown.store(true, Ordering::SeqCst);
-                let _ = cmd_tx_c.send(BusCmd::Shutdown);
+                let _ = cmd_tx_c.try_send(BusCmd::Shutdown);
                 Err("dbus connect timeout".to_string())
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -266,10 +272,23 @@ impl BusHandle {
         }
     }
 
+    fn send_cmd(&self, cmd: BusCmd) -> Result<(), &'static str> {
+        let Some(tx) = &self.cmd_tx else {
+            return Err("DbusClosed");
+        };
+        match tx.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err("DbusBusy"),
+            Err(TrySendError::Disconnected(_)) => Err("DbusClosed"),
+        }
+    }
+
     fn shutdown(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
         self.call_tx.take();
-        let _ = self.cmd_tx.send(BusCmd::Shutdown);
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.try_send(BusCmd::Shutdown);
+        }
         self.matches.clear();
         self.calls.clear();
         self.exports.clear();
@@ -285,6 +304,8 @@ struct DbusInner {
     evt_rx: Receiver<BusEvent>,
     session: Option<BusHandle>,
     system: Option<BusHandle>,
+    session_backoff: Option<Instant>,
+    system_backoff: Option<Instant>,
 }
 
 impl DbusInner {
@@ -307,16 +328,27 @@ impl DbusInner {
     }
 
     fn ensure_bus(&mut self, kind: BusKind) -> Result<(), String> {
-        let slot = match kind {
-            BusKind::Session => &mut self.session,
-            BusKind::System => &mut self.system,
+        let (slot, backoff) = match kind {
+            BusKind::Session => (&mut self.session, &mut self.session_backoff),
+            BusKind::System => (&mut self.system, &mut self.system_backoff),
         };
         if slot.is_some() {
             return Ok(());
         }
-        let handle = BusHandle::open(kind, self.evt_tx.clone(), self.waker.clone())?;
-        *slot = Some(handle);
-        Ok(())
+        if backoff.is_some_and(|t| t.elapsed() < CONNECT_BACKOFF) {
+            return Err("dbus connect backoff".to_string());
+        }
+        match BusHandle::open(kind, self.evt_tx.clone(), self.waker.clone()) {
+            Ok(handle) => {
+                *backoff = None;
+                *slot = Some(handle);
+                Ok(())
+            }
+            Err(err) => {
+                *backoff = Some(Instant::now());
+                Err(err)
+            }
+        }
     }
     fn take_buses(&mut self) -> (Option<BusHandle>, Option<BusHandle>) {
         (self.session.take(), self.system.take())
@@ -371,7 +403,7 @@ type EmitSignalArgs = (
 
 impl DbusService {
     pub fn new(waker: Waker) -> Self {
-        let (evt_tx, evt_rx) = unbounded();
+        let (evt_tx, evt_rx) = bounded(EVT_CHANNEL_CAP);
         Self {
             inner: Rc::new(RefCell::new(DbusInner {
                 waker,
@@ -379,6 +411,8 @@ impl DbusService {
                 evt_rx,
                 session: None,
                 system: None,
+                session_backoff: None,
+                system_backoff: None,
             })),
         }
     }
@@ -540,8 +574,10 @@ impl DbusService {
                 detail: detail.into(),
             },
         };
-        if let Some(bus) = self.inner.borrow().bus(bus) {
-            let _ = bus.cmd_tx.send(cmd);
+        if let Some(bus) = self.inner.borrow().bus(bus)
+            && let Err(err) = bus.send_cmd(cmd)
+        {
+            log::warn!("dbus reply send failed: {err}");
         }
     }
 
@@ -720,6 +756,9 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                 let Some(bus) = state.bus_mut(kind) else {
                     return vm::nil_err(lua, "DbusClosed");
                 };
+                if bus.calls.len() >= MAX_IN_FLIGHT_CALLS {
+                    return vm::nil_err(lua, "TooManyCalls");
+                }
                 let call_id = next_id_u64(&mut bus.next_call_id);
                 let job = CallJob {
                     call_id,
@@ -730,9 +769,17 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                     body,
                 };
                 let key = lua.create_registry_value(cb)?;
-                if !bus.call_tx.as_ref().is_some_and(|tx| tx.send(job).is_ok()) {
+                let send_res = match &bus.call_tx {
+                    Some(tx) => match tx.try_send(job) {
+                        Ok(()) => Ok(()),
+                        Err(TrySendError::Full(_)) => Err("DbusBusy"),
+                        Err(TrySendError::Disconnected(_)) => Err("DbusClosed"),
+                    },
+                    None => Err("DbusClosed"),
+                };
+                if let Err(err) = send_res {
                     lua.remove_registry_value(key)?;
-                    return vm::nil_err(lua, "DbusCallFailed");
+                    return vm::nil_err(lua, err);
                 }
                 bus.calls.insert(call_id, key);
                 args::ok_bool(true)
@@ -747,12 +794,15 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                 let Some(cb) = cb else {
                     return vm::nil_err(lua, "expected a callback");
                 };
-                let rule = build_match_rule(
+                let rule = match build_match_rule(
                     sender.as_deref(),
                     path.as_deref(),
                     iface.as_deref(),
                     member.as_deref(),
-                );
+                ) {
+                    Ok(rule) => rule,
+                    Err(err) => return vm::nil_err(lua, err),
+                };
                 let key = lua.create_registry_value(cb)?;
                 let match_id = {
                     let mut state = inner_c.borrow_mut();
@@ -761,20 +811,16 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                         return vm::nil_err(lua, "DbusClosed");
                     };
                     let id = next_id(&mut bus.next_match_id);
-                    if bus
-                        .cmd_tx
-                        .send(BusCmd::AddMatch {
-                            id,
-                            sender,
-                            path,
-                            interface: iface,
-                            member,
-                            rule,
-                        })
-                        .is_err()
-                    {
+                    if let Err(err) = bus.send_cmd(BusCmd::AddMatch {
+                        id,
+                        sender,
+                        path,
+                        interface: iface,
+                        member,
+                        rule,
+                    }) {
                         let _ = lua.remove_registry_value(key);
-                        return vm::nil_err(lua, "DbusClosed");
+                        return vm::nil_err(lua, err);
                     }
                     bus.matches.insert(id, key);
                     id
@@ -787,7 +833,7 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                         if let Some(k) = bus.matches.remove(&match_id) {
                             let _ = lua.remove_registry_value(k);
                         }
-                        let _ = bus.cmd_tx.send(BusCmd::RemoveMatch { id: match_id });
+                        let _ = bus.send_cmd(BusCmd::RemoveMatch { id: match_id });
                     }
                     Ok(())
                 })?;
@@ -803,27 +849,28 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
             let Some(name) = name else {
                 return vm::nil_err(lua, "expected a bus name");
             };
-            let (reply_tx, reply_rx) = unbounded();
+            let (reply_tx, reply_rx) = bounded(1);
+            let cancelled = Arc::new(AtomicBool::new(false));
             {
                 let mut state = inner_c.borrow_mut();
                 let Some(bus) = state.bus_mut(kind) else {
                     return vm::nil_err(lua, "DbusClosed");
                 };
-                if bus
-                    .cmd_tx
-                    .send(BusCmd::OwnName {
-                        name,
-                        reply: reply_tx,
-                    })
-                    .is_err()
-                {
-                    return vm::nil_err(lua, "DbusClosed");
+                if let Err(err) = bus.send_cmd(BusCmd::OwnName {
+                    name,
+                    reply: reply_tx,
+                    cancelled: Arc::clone(&cancelled),
+                }) {
+                    return vm::nil_err(lua, err);
                 }
             }
             match reply_rx.recv_timeout(OWN_TIMEOUT) {
                 Ok(Ok(())) => args::ok_bool(true),
                 Ok(Err(err)) => vm::nil_err(lua, err),
-                Err(_) => vm::nil_err(lua, "cannot own the bus name"),
+                Err(_) => {
+                    cancelled.store(true, Ordering::SeqCst);
+                    vm::nil_err(lua, "cannot own the bus name")
+                }
             }
         })?
     };
@@ -833,13 +880,7 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
         let inner_c = Rc::clone(&inner);
         lua.create_function(
             move |lua,
-                  (
-                _self,
-                path,
-                iface,
-                methods,
-                props,
-            ): (
+                  (_self, path, iface, methods, props): (
                 LuaValue,
                 Option<String>,
                 Option<String>,
@@ -911,7 +952,25 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                         .collect(),
                 };
 
+                if let Some(pos) = bus
+                    .exports
+                    .iter()
+                    .position(|e| e.path == path && e.interface == iface)
+                {
+                    let old = bus.exports.remove(pos);
+                    for m in old.methods {
+                        let _ = lua.remove_registry_value(m.callback);
+                    }
+                    for p in old.properties {
+                        let _ = lua.remove_registry_value(p.get_callback);
+                        if let Some(s) = p.set_callback {
+                            let _ = lua.remove_registry_value(s);
+                        }
+                    }
+                }
+
                 if let Ok(mut guard) = bus.shared.exports.lock() {
+                    guard.retain(|e| !(e.path == path && e.interface == iface));
                     guard.push(meta);
                 }
 
@@ -959,17 +1018,13 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                     let Some(bus) = state.bus(kind) else {
                         return vm::nil_err(lua, "DbusClosed");
                     };
-                    if bus
-                        .cmd_tx
-                        .send(BusCmd::EmitSignal {
-                            path,
-                            interface: iface,
-                            member,
-                            body,
-                        })
-                        .is_err()
-                    {
-                        return vm::nil_err(lua, "DbusSendFailed");
+                    if let Err(err) = bus.send_cmd(BusCmd::EmitSignal {
+                        path,
+                        interface: iface,
+                        member,
+                        body,
+                    }) {
+                        return vm::nil_err(lua, err);
                     }
                     args::ok_bool(true)
                 },
@@ -1003,7 +1058,10 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                     let len = names_tbl.raw_len();
                     for idx in 1..=len {
                         match names_tbl.raw_get::<LuaValue>(idx)? {
-                            LuaValue::String(s) => prop_names.push(s.to_str()?.to_string()),
+                            LuaValue::String(s) => match s.to_str() {
+                                Ok(name) => prop_names.push(name.to_string()),
+                                Err(_) => return vm::nil_err(lua, "invalid utf-8 property name"),
+                            },
                             _ => return vm::nil_err(lua, "expected string property names"),
                         }
                     }
@@ -1061,17 +1119,13 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                     let Some(bus) = state.bus(kind) else {
                         return vm::nil_err(lua, "DbusClosed");
                     };
-                    if bus
-                        .cmd_tx
-                        .send(BusCmd::EmitSignal {
-                            path,
-                            interface: "org.freedesktop.DBus.Properties".to_string(),
-                            member: "PropertiesChanged".to_string(),
-                            body,
-                        })
-                        .is_err()
-                    {
-                        return vm::nil_err(lua, "DbusEmitFailed");
+                    if let Err(err) = bus.send_cmd(BusCmd::EmitSignal {
+                        path,
+                        interface: "org.freedesktop.DBus.Properties".to_string(),
+                        member: "PropertiesChanged".to_string(),
+                        body,
+                    }) {
+                        return vm::nil_err(lua, err);
                     }
                     args::ok_bool(true)
                 },
@@ -1248,13 +1302,15 @@ fn run_bus_worker(
         }
     };
 
-    let _ = conn.call_method(
+    if let Err(err) = conn.call_method(
         Some("org.freedesktop.DBus"),
         "/org/freedesktop/DBus",
         Some("org.freedesktop.DBus"),
         "AddMatch",
         &(NAME_OWNER_CHANGED_RULE,),
-    );
+    ) {
+        log::warn!("dbus AddMatch NameOwnerChanged: {err}");
+    }
 
     let mut owned_names: Vec<String> = Vec::new();
     let mut call_workers = Vec::with_capacity(CALL_WORKERS);
@@ -1267,12 +1323,21 @@ fn run_bus_worker(
             .name(format!("hati-dbus-call-{idx}"))
             .spawn(move || {
                 while let Ok(job) = call_rx_c.recv() {
-                    let result = execute_call(&conn_c, job.destination, job.path, job.interface, job.member, job.body);
-                    let _ = evt_tx_c.send(BusEvent::CallReply {
+                    let result = execute_call(
+                        &conn_c,
+                        job.destination,
+                        job.path,
+                        job.interface,
+                        job.member,
+                        job.body,
+                    );
+                    if let Err(err) = evt_tx_c.try_send(BusEvent::CallReply {
                         bus: kind,
                         call_id: job.call_id,
                         result,
-                    });
+                    }) {
+                        log::warn!("dbus call reply channel full or closed: {err}");
+                    }
                     waker_c.wake();
                 }
             })
@@ -1318,6 +1383,9 @@ fn run_bus_worker(
         .ok();
 
     while let Ok(cmd) = cmd_rx.recv() {
+        if shared.shutdown.load(Ordering::Acquire) {
+            break;
+        }
         match cmd {
             BusCmd::AddMatch {
                 id,
@@ -1327,38 +1395,50 @@ fn run_bus_worker(
                 member,
                 rule,
             } => {
-                let _ = conn.call_method(
+                if let Err(err) = conn.call_method(
                     Some("org.freedesktop.DBus"),
                     "/org/freedesktop/DBus",
                     Some("org.freedesktop.DBus"),
                     "AddMatch",
                     &(rule.as_str(),),
-                );
-                let resolved_owner = sender.as_deref().and_then(|s| {
+                ) {
+                    log::warn!("dbus AddMatch {rule}: {err}");
+                }
+                let lookup_sender = sender.as_deref().and_then(|s| {
                     if s.starts_with(':') || s == "org.freedesktop.DBus" {
                         None
                     } else {
-                        conn.call_method(
-                            Some("org.freedesktop.DBus"),
-                            "/org/freedesktop/DBus",
-                            Some("org.freedesktop.DBus"),
-                            "GetNameOwner",
-                            &(s,),
-                        )
-                        .ok()
-                        .and_then(|reply| reply.body().deserialize::<String>().ok())
+                        Some(s.to_string())
                     }
                 });
+                // Register filter before GetNameOwner so NameOwnerChanged updates are not missed.
                 if let Ok(mut guard) = shared.filters.lock() {
                     guard.push(SignalFilter {
                         id,
                         sender,
-                        resolved_owner,
+                        resolved_owner: None,
                         path,
                         interface,
                         member,
                         rule,
                     });
+                }
+                if let Some(name) = lookup_sender
+                    && let Some(owner) = conn
+                        .call_method(
+                            Some("org.freedesktop.DBus"),
+                            "/org/freedesktop/DBus",
+                            Some("org.freedesktop.DBus"),
+                            "GetNameOwner",
+                            &(name.as_str(),),
+                        )
+                        .ok()
+                        .and_then(|reply| reply.body().deserialize::<String>().ok())
+                    && let Ok(mut guard) = shared.filters.lock()
+                    && let Some(filter) = guard.iter_mut().find(|f| f.id == id)
+                    && filter.resolved_owner.is_none()
+                {
+                    filter.resolved_owner = Some(owner);
                 }
             }
             BusCmd::RemoveMatch { id } => {
@@ -1376,14 +1456,25 @@ fn run_bus_worker(
                     );
                 }
             }
-            BusCmd::OwnName { name, reply } => {
+            BusCmd::OwnName {
+                name,
+                reply,
+                cancelled,
+            } => {
+                if cancelled.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let res = conn
                     .request_name(name.as_str())
                     .map(|_| {
-                        owned_names.push(name);
+                        if cancelled.load(Ordering::SeqCst) {
+                            let _ = conn.release_name(name.as_str());
+                        } else {
+                            owned_names.push(name);
+                        }
                     })
                     .map_err(|_| "cannot own the bus name".to_string());
-                let _ = reply.send(res);
+                let _ = reply.try_send(res);
             }
             BusCmd::EmitSignal {
                 path,
@@ -1391,9 +1482,10 @@ fn run_bus_worker(
                 member,
                 body,
             } => {
-                if let Ok(builder) = Message::signal(path.as_str(), interface.as_str(), member.as_str())
-                    .map_err(|e| e.to_string())
-                    .and_then(|b| body.build_message(b).map_err(|e| e.to_string()))
+                if let Ok(builder) =
+                    Message::signal(path.as_str(), interface.as_str(), member.as_str())
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| body.build_message(b).map_err(|e| e.to_string()))
                 {
                     let _ = conn.send(&builder);
                 }
@@ -1555,11 +1647,14 @@ fn dispatch_signal(
         return;
     }
     for match_id in matched_ids {
-        let _ = evt_tx.send(BusEvent::Signal {
+        if let Err(err) = evt_tx.try_send(BusEvent::Signal {
             bus: kind,
             match_id,
             msg: msg.clone(),
-        });
+        }) {
+            log::warn!("dbus signal event channel full or closed: {err}");
+            break;
+        }
     }
     waker.wake();
 }
@@ -1639,14 +1734,23 @@ fn dispatch_method_call(
                 });
                 match found {
                     Some((export_id, prop_sig)) => {
-                        let _ = evt_tx.send(BusEvent::IncomingPropGet {
+                        if let Err(err) = evt_tx.try_send(BusEvent::IncomingPropGet {
                             bus: kind,
                             export_id,
                             prop_name,
                             prop_sig,
-                            msg,
-                        });
-                        waker.wake();
+                            msg: msg.clone(),
+                        }) {
+                            log::warn!("dbus prop get event dropped: {err}");
+                            send_error_reply(
+                                conn,
+                                &msg,
+                                "org.freedesktop.DBus.Error.LimitsExceeded",
+                                "service busy",
+                            );
+                        } else {
+                            waker.wake();
+                        }
                     }
                     None => {
                         send_error_reply(
@@ -1696,13 +1800,22 @@ fn dispatch_method_call(
                 });
                 match found {
                     Some(export_id) => {
-                        let _ = evt_tx.send(BusEvent::IncomingPropSet {
+                        if let Err(err) = evt_tx.try_send(BusEvent::IncomingPropSet {
                             bus: kind,
                             export_id,
                             prop_name,
-                            msg,
-                        });
-                        waker.wake();
+                            msg: msg.clone(),
+                        }) {
+                            log::warn!("dbus prop set event dropped: {err}");
+                            send_error_reply(
+                                conn,
+                                &msg,
+                                "org.freedesktop.DBus.Error.LimitsExceeded",
+                                "service busy",
+                            );
+                        } else {
+                            waker.wake();
+                        }
                     }
                     None => {
                         send_error_reply(
@@ -1733,12 +1846,21 @@ fn dispatch_method_call(
                 });
                 match found {
                     Some(export_id) => {
-                        let _ = evt_tx.send(BusEvent::IncomingPropGetAll {
+                        if let Err(err) = evt_tx.try_send(BusEvent::IncomingPropGetAll {
                             bus: kind,
                             export_id,
-                            msg,
-                        });
-                        waker.wake();
+                            msg: msg.clone(),
+                        }) {
+                            log::warn!("dbus prop get_all event dropped: {err}");
+                            send_error_reply(
+                                conn,
+                                &msg,
+                                "org.freedesktop.DBus.Error.LimitsExceeded",
+                                "service busy",
+                            );
+                        } else {
+                            waker.wake();
+                        }
                     }
                     None => {
                         let empty: HashMap<String, zbus::zvariant::OwnedValue> = HashMap::new();
@@ -1758,8 +1880,8 @@ fn dispatch_method_call(
     let found = shared.exports.lock().ok().and_then(|guard| {
         guard
             .iter()
-            .find(|e| e.path == path && (iface.is_empty() || e.interface == iface))
-            .and_then(|e| {
+            .filter(|e| e.path == path && (iface.is_empty() || e.interface == iface))
+            .find_map(|e| {
                 e.methods
                     .iter()
                     .find(|m| m.name == member)
@@ -1769,14 +1891,23 @@ fn dispatch_method_call(
 
     match found {
         Some((export_id, method_name, output_sig)) => {
-            let _ = evt_tx.send(BusEvent::IncomingMethod {
+            if let Err(err) = evt_tx.try_send(BusEvent::IncomingMethod {
                 bus: kind,
                 export_id,
                 method_name,
                 output_sig,
-                msg,
-            });
-            waker.wake();
+                msg: msg.clone(),
+            }) {
+                log::warn!("dbus method event dropped: {err}");
+                send_error_reply(
+                    conn,
+                    &msg,
+                    "org.freedesktop.DBus.Error.LimitsExceeded",
+                    "service busy",
+                );
+            } else {
+                waker.wake();
+            }
         }
         None => {
             send_error_reply(
@@ -1795,7 +1926,9 @@ fn build_introspect_xml(path: &str, shared: &SharedBusState) -> String {
     );
     xml.push_str("  <interface name=\"org.freedesktop.DBus.Peer\">\n");
     xml.push_str("    <method name=\"Ping\"/>\n");
-    xml.push_str("    <method name=\"GetMachineId\"><arg type=\"s\" direction=\"out\"/></method>\n");
+    xml.push_str(
+        "    <method name=\"GetMachineId\"><arg type=\"s\" direction=\"out\"/></method>\n",
+    );
     xml.push_str("  </interface>\n");
     xml.push_str("  <interface name=\"org.freedesktop.DBus.Introspectable\">\n");
     xml.push_str("    <method name=\"Introspect\"><arg type=\"s\" direction=\"out\"/></method>\n");
@@ -1884,21 +2017,29 @@ fn build_match_rule(
     path: Option<&str>,
     iface: Option<&str>,
     member: Option<&str>,
-) -> String {
-    let mut parts = vec!["type='signal'".to_string()];
+) -> Result<String, String> {
+    let mut builder = MatchRule::builder().msg_type(MsgType::Signal);
     if let Some(s) = sender {
-        parts.push(format!("sender='{s}'"));
+        builder = builder
+            .sender(s)
+            .map_err(|_| "InvalidMatchRule".to_string())?;
     }
     if let Some(p) = path {
-        parts.push(format!("path='{p}'"));
+        builder = builder
+            .path(p)
+            .map_err(|_| "InvalidMatchRule".to_string())?;
     }
     if let Some(i) = iface {
-        parts.push(format!("interface='{i}'"));
+        builder = builder
+            .interface(i)
+            .map_err(|_| "InvalidMatchRule".to_string())?;
     }
     if let Some(m) = member {
-        parts.push(format!("member='{m}'"));
+        builder = builder
+            .member(m)
+            .map_err(|_| "InvalidMatchRule".to_string())?;
     }
-    parts.join(",")
+    Ok(builder.build().to_string())
 }
 
 fn decode_message_body(lua: &Lua, msg: &Message) -> LuaResult<Table> {
@@ -1919,14 +2060,17 @@ fn decode_message_body(lua: &Lua, msg: &Message) -> LuaResult<Table> {
     };
 
     for (idx, val) in fields.iter().enumerate() {
-        out.raw_set(idx + 1, zvalue_to_lua(lua, val)?)?;
+        out.raw_set(idx + 1, zvalue_to_lua(lua, val, 0)?)?;
     }
     Ok(out)
 }
 
-fn zvalue_to_lua(lua: &Lua, value: &ZValue<'_>) -> LuaResult<LuaValue> {
+fn zvalue_to_lua(lua: &Lua, value: &ZValue<'_>, depth: u32) -> LuaResult<LuaValue> {
+    if depth > MAX_VARIANT_DEPTH {
+        return Err(mlua::Error::external("DbusTooDeep"));
+    }
     match value {
-        ZValue::Value(inner) => zvalue_to_lua(lua, inner),
+        ZValue::Value(inner) => zvalue_to_lua(lua, inner, depth + 1),
         ZValue::Str(s) => Ok(LuaValue::String(lua.create_string(s.as_str())?)),
         ZValue::ObjectPath(p) => Ok(LuaValue::String(lua.create_string(p.as_str())?)),
         ZValue::Signature(sig) => Ok(LuaValue::String(lua.create_string(sig.to_string())?)),
@@ -1952,7 +2096,7 @@ fn zvalue_to_lua(lua: &Lua, value: &ZValue<'_>) -> LuaResult<LuaValue> {
             } else {
                 let tbl = lua.create_table_with_capacity(arr.len(), 0)?;
                 for (idx, elem) in arr.iter().enumerate() {
-                    tbl.raw_set(idx + 1, zvalue_to_lua(lua, elem)?)?;
+                    tbl.raw_set(idx + 1, zvalue_to_lua(lua, elem, depth + 1)?)?;
                 }
                 Ok(LuaValue::Table(tbl))
             }
@@ -1960,7 +2104,10 @@ fn zvalue_to_lua(lua: &Lua, value: &ZValue<'_>) -> LuaResult<LuaValue> {
         ZValue::Dict(dict) => {
             let tbl = lua.create_table()?;
             for (k, v) in dict.iter() {
-                tbl.raw_set(zvalue_to_lua(lua, k)?, zvalue_to_lua(lua, v)?)?;
+                tbl.raw_set(
+                    zvalue_to_lua(lua, k, depth + 1)?,
+                    zvalue_to_lua(lua, v, depth + 1)?,
+                )?;
             }
             Ok(LuaValue::Table(tbl))
         }
@@ -1968,7 +2115,7 @@ fn zvalue_to_lua(lua: &Lua, value: &ZValue<'_>) -> LuaResult<LuaValue> {
             let fields = st.fields();
             let tbl = lua.create_table_with_capacity(fields.len(), 0)?;
             for (idx, f) in fields.iter().enumerate() {
-                tbl.raw_set(idx + 1, zvalue_to_lua(lua, f)?)?;
+                tbl.raw_set(idx + 1, zvalue_to_lua(lua, f, depth + 1)?)?;
             }
             Ok(LuaValue::Table(tbl))
         }
@@ -2005,11 +2152,7 @@ fn encode_untyped_value(val: &LuaValue) -> Result<ZValue<'static>, String> {
         LuaValue::Boolean(b) => Ok(ZValue::Bool(*b)),
         LuaValue::Integer(i) => Ok(ZValue::I32(*i)),
         LuaValue::Number(n) => {
-            if n.is_finite()
-                && *n == n.trunc()
-                && *n >= i32::MIN as f64
-                && *n <= i32::MAX as f64
-            {
+            if n.is_finite() && *n == n.trunc() && *n >= i32::MIN as f64 && *n <= i32::MAX as f64 {
                 Ok(ZValue::I32(*n as i32))
             } else {
                 Ok(ZValue::F64(*n))
@@ -2035,12 +2178,20 @@ fn encode_typed_args(signature: &str, args: Option<&Table>) -> Result<BodyPayloa
     let mut values = Vec::new();
     for (i, sig) in fields.iter().enumerate() {
         let val = tbl.raw_get(i + 1).map_err(|_| "UnsupportedArgument")?;
-        values.push(encode_type(sig, &val)?);
+        values.push(encode_type(sig, &val, 0)?);
     }
     BodyPayload::from_values(values)
 }
 
 fn encode_single(signature: &str, val: &LuaValue) -> Result<ZValue<'static>, String> {
+    encode_single_depth(signature, val, 0)
+}
+
+fn encode_single_depth(
+    signature: &str,
+    val: &LuaValue,
+    depth: u32,
+) -> Result<ZValue<'static>, String> {
     let Signature::Structure(fields) = argument_signature(signature)? else {
         return Err("ShortSignature".into());
     };
@@ -2049,10 +2200,13 @@ fn encode_single(signature: &str, val: &LuaValue) -> Result<ZValue<'static>, Str
     if iter.next().is_some() {
         return Err("BadSignature".into());
     }
-    encode_type(sig, val)
+    encode_type(sig, val, depth)
 }
 
-fn encode_type(sig: &Signature, val: &LuaValue) -> Result<ZValue<'static>, String> {
+fn encode_type(sig: &Signature, val: &LuaValue, depth: u32) -> Result<ZValue<'static>, String> {
+    if depth > MAX_VARIANT_DEPTH {
+        return Err("DbusTooDeep".to_string());
+    }
     match sig {
         Signature::Array(inner) => {
             let mut arr = Array::new(inner);
@@ -2067,7 +2221,7 @@ fn encode_type(sig: &Signature, val: &LuaValue) -> Result<ZValue<'static>, Strin
                 let tbl = val.as_table().ok_or("UnsupportedArgument")?;
                 for i in 1..=tbl.raw_len() {
                     let item = tbl.raw_get(i).map_err(|_| "UnsupportedArgument")?;
-                    arr.append(encode_type(inner, &item)?)
+                    arr.append(encode_type(inner, &item, depth + 1)?)
                         .map_err(|_| "DbusWriteFailed")?;
                 }
             }
@@ -2078,8 +2232,11 @@ fn encode_type(sig: &Signature, val: &LuaValue) -> Result<ZValue<'static>, Strin
             let mut dict = Dict::new(key, value);
             for pair in tbl.pairs::<LuaValue, LuaValue>() {
                 let (k, v) = pair.map_err(|_| "UnsupportedArgument")?;
-                dict.append(encode_type(key, &k)?, encode_type(value, &v)?)
-                    .map_err(|_| "DbusWriteFailed")?;
+                dict.append(
+                    encode_type(key, &k, depth + 1)?,
+                    encode_type(value, &v, depth + 1)?,
+                )
+                .map_err(|_| "DbusWriteFailed")?;
             }
             Ok(ZValue::Dict(dict))
         }
@@ -2088,7 +2245,7 @@ fn encode_type(sig: &Signature, val: &LuaValue) -> Result<ZValue<'static>, Strin
             let mut builder = StructureBuilder::new();
             for (i, field) in fields.iter().enumerate() {
                 let item = tbl.raw_get(i + 1).map_err(|_| "UnsupportedArgument")?;
-                builder.push_value(encode_type(field, &item)?);
+                builder.push_value(encode_type(field, &item, depth + 1)?);
             }
             builder
                 .build()
@@ -2104,7 +2261,11 @@ fn encode_type(sig: &Signature, val: &LuaValue) -> Result<ZValue<'static>, Strin
             };
             let value = tbl.get("value").map_err(|_| "UnsupportedArgument")?;
             let sig = inner.to_str().map_err(|_| "UnsupportedArgument")?;
-            Ok(ZValue::Value(Box::new(encode_single(&sig, &value)?)))
+            Ok(ZValue::Value(Box::new(encode_single_depth(
+                &sig,
+                &value,
+                depth + 1,
+            )?)))
         }
         _ => encode_basic(sig, val),
     }
@@ -2137,9 +2298,7 @@ fn encode_basic(kind: &Signature, val: &LuaValue) -> Result<ZValue<'static>, Str
             let LuaValue::String(s) = val else {
                 return Err("UnsupportedArgument".to_string());
             };
-            let text = s
-                .to_str()
-                .map_err(|_| "UnsupportedArgument".to_string())?;
+            let text = s.to_str().map_err(|_| "UnsupportedArgument".to_string())?;
             let sig = Signature::from_str(&text).map_err(|_| "UnsupportedArgument".to_string())?;
             Ok(ZValue::Signature(sig))
         }
@@ -2203,6 +2362,31 @@ mod tests {
             panic!("empty body")
         };
         assert_eq!(single.signature().to_string(), "((su))");
+        Ok(())
+    }
+
+    #[test]
+    fn encode_rejects_cyclic_and_deep_variants() -> LuaResult<()> {
+        let lua = Lua::new();
+        let cyclic = lua
+            .load(
+                r#"
+                local v = { signature = "v" }
+                v.value = v
+                return { v }
+                "#,
+            )
+            .eval::<Table>()?;
+        assert_eq!(
+            encode_typed_args("v", Some(&cyclic)).err().as_deref(),
+            Some("DbusTooDeep")
+        );
+
+        let mut deep = ZValue::U8(1);
+        for _ in 0..=MAX_VARIANT_DEPTH {
+            deep = ZValue::Value(Box::new(deep));
+        }
+        assert!(zvalue_to_lua(&lua, &deep, 0).is_err());
         Ok(())
     }
 }

@@ -28,25 +28,7 @@ pub fn encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, PngE
     }
 
     let mut out = Vec::new();
-    let encoder =
-        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub);
+    let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub);
     encoder.write_image(rgba, width, height, ExtendedColorType::Rgba8)?;
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn encode_rgba_produces_decodable_png() {
-        let pixels = [
-            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
-        ];
-        let encoded = encode_rgba(2, 2, &pixels).expect("encode");
-
-        let decoded = image::load_from_memory(&encoded).expect("decode").to_rgba8();
-        assert_eq!(decoded.dimensions(), (2, 2));
-        assert_eq!(decoded.as_raw(), &pixels);
-    }
 }

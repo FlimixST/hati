@@ -1,7 +1,8 @@
 use std::io;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use thiserror::Error;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_output::WlOutput;
@@ -20,12 +21,10 @@ use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_captu
     self, ExtImageCopyCaptureSessionV1,
 };
 
-use crate::platform::capture::{
-    classify_shm_format, MappedShm, ShmFormatInfo, MAX_CAPTURE_DIM_PX,
-};
+use crate::platform::capture::{MAX_CAPTURE_DIM_PX, MappedShm, ShmFormatInfo, classify_shm_format};
 use crate::platform::types::CapturedImage;
 
-const MAX_DISPATCH_ITERS: usize = 256;
+const MAX_DISPATCH_ITERS: usize = 16_384;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
@@ -92,27 +91,37 @@ impl CaptureState {
             return;
         }
 
-        let stride = self.width * u32::from(choice.bpp);
-        let byte_len = (stride as usize) * (self.height as usize);
+        let Some(stride) = self.width.checked_mul(u32::from(choice.bpp)) else {
+            self.done = true;
+            return;
+        };
+        let Some(byte_len) = (stride as usize).checked_mul(self.height as usize) else {
+            self.done = true;
+            return;
+        };
+        let (Ok(byte_len_i32), Ok(width_i32), Ok(height_i32), Ok(stride_i32)) = (
+            i32::try_from(byte_len),
+            i32::try_from(self.width),
+            i32::try_from(self.height),
+            i32::try_from(stride),
+        ) else {
+            self.done = true;
+            return;
+        };
         let Some(mapped) = MappedShm::create(c"hati-capture", byte_len) else {
             log::warn!("output_capture: shm allocation failed");
             self.done = true;
             return;
         };
 
-        let pool = self.shm.create_pool(mapped.fd().as_fd(), byte_len as i32, qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            self.width as i32,
-            self.height as i32,
-            stride as i32,
-            choice.format,
-            qh,
-            (),
-        );
+        let pool = self
+            .shm
+            .create_pool(mapped.fd().as_fd(), byte_len_i32, qh, ());
+        let buffer =
+            pool.create_buffer(0, width_i32, height_i32, stride_i32, choice.format, qh, ());
         let frame = session.create_frame(qh, ());
         frame.attach_buffer(&buffer);
-        frame.damage_buffer(0, 0, self.width as i32, self.height as i32);
+        frame.damage_buffer(0, 0, width_i32, height_i32);
         frame.capture();
 
         self.stride = stride;
@@ -215,6 +224,54 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for CaptureState {
     }
 }
 
+fn poll_fd_until(
+    fd: std::os::fd::BorrowedFd<'_>,
+    events: PollFlags,
+    deadline: Instant,
+) -> Result<Option<PollFlags>, OutputCaptureError> {
+    for _ in 0..MAX_DISPATCH_ITERS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        let timeout = Timespec {
+            tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(remaining.subsec_nanos()),
+        };
+        let mut pfd = [PollFd::new(&fd, events)];
+        match poll(&mut pfd, Some(&timeout)) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(pfd[0].revents())),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return Err(OutputCaptureError::DispatchFailed),
+        }
+    }
+    Ok(None)
+}
+
+fn flush_with_deadline(conn: &Connection, deadline: Instant) -> Result<(), OutputCaptureError> {
+    for _ in 0..MAX_DISPATCH_ITERS {
+        match conn.flush() {
+            Ok(()) => return Ok(()),
+            Err(wayland_client::backend::WaylandError::Io(ref err))
+                if err.kind() == io::ErrorKind::WouldBlock =>
+            {
+                let Some(revents) = poll_fd_until(conn.as_fd(), PollFlags::OUT, deadline)? else {
+                    return Err(OutputCaptureError::CaptureFailed);
+                };
+                if revents.intersects(PollFlags::ERR | PollFlags::HUP) {
+                    return Err(OutputCaptureError::DispatchFailed);
+                }
+            }
+            Err(err) => {
+                log::warn!("output_capture: wayland flush failed: {err}");
+                return Err(OutputCaptureError::DispatchFailed);
+            }
+        }
+    }
+    Err(OutputCaptureError::CaptureFailed)
+}
+
 /// Captures a single frame from a Wayland output into tightly packed 8-bit RGBA pixels.
 pub fn capture_output_rgba(
     conn: &Connection,
@@ -237,9 +294,9 @@ pub fn capture_output_rgba(
     state.session = Some(session);
 
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
-    let _ = conn.flush();
+    flush_with_deadline(conn, deadline)?;
     for _ in 0..MAX_DISPATCH_ITERS {
-        if state.done {
+        if state.done || Instant::now() >= deadline {
             break;
         }
         queue
@@ -248,29 +305,18 @@ pub fn capture_output_rgba(
         if state.done {
             break;
         }
-        let _ = conn.flush();
+        flush_with_deadline(conn, deadline)?;
         if let Some(guard) = queue.prepare_read() {
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break 0;
-                }
-                let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
-                // SAFETY: pfd points to a valid pollfd for 1 descriptor.
-                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break rc;
-            };
-            if ready <= 0 {
+            let ready = poll_fd_until(guard.connection_fd(), PollFlags::IN, deadline)?;
+            let Some(revents) = ready else {
                 drop(guard);
                 return Err(OutputCaptureError::CaptureFailed);
+            };
+            if revents.intersects(PollFlags::ERR | PollFlags::HUP)
+                && !revents.contains(PollFlags::IN)
+            {
+                drop(guard);
+                return Err(OutputCaptureError::DispatchFailed);
             }
             if let Err(err) = guard.read()
                 && !matches!(
@@ -281,7 +327,15 @@ pub fn capture_output_rgba(
             {
                 return Err(OutputCaptureError::DispatchFailed);
             }
+            queue
+                .dispatch_pending(&mut state)
+                .map_err(|_| OutputCaptureError::DispatchFailed)?;
         }
+    }
+    if !state.done {
+        queue
+            .dispatch_pending(&mut state)
+            .map_err(|_| OutputCaptureError::DispatchFailed)?;
     }
 
     if !state.ok {
@@ -289,15 +343,25 @@ pub fn capture_output_rgba(
     }
 
     let choice = state.choice.ok_or(OutputCaptureError::CaptureFailed)?;
-    let mapped = state.mapped.as_ref().ok_or(OutputCaptureError::CaptureFailed)?;
+    let mapped = state
+        .mapped
+        .as_ref()
+        .ok_or(OutputCaptureError::CaptureFailed)?;
     let src = mapped.as_slice();
-    let src_len = (state.stride as usize) * (state.height as usize);
-    let pixel_count = (state.width as usize) * (state.height as usize);
+    let src_len = (state.stride as usize)
+        .checked_mul(state.height as usize)
+        .ok_or(OutputCaptureError::CaptureFailed)?;
+    let pixel_count = (state.width as usize)
+        .checked_mul(state.height as usize)
+        .ok_or(OutputCaptureError::CaptureFailed)?;
+    let rgba_len = pixel_count
+        .checked_mul(4)
+        .ok_or(OutputCaptureError::CaptureFailed)?;
     if src.len() < src_len {
         return Err(OutputCaptureError::CaptureFailed);
     }
 
-    let mut pixels = vec![0u8; pixel_count * 4];
+    let mut pixels = vec![0u8; rgba_len];
     if choice.bpp == 4 {
         for i in (0..pixel_count * 4).step_by(4) {
             if choice.bgra {

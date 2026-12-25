@@ -6,9 +6,16 @@ use super::nodes::NodeMaterial;
 use crate::runtime::args::arg_num;
 pub(super) use crate::runtime::args::{arg_str, ok_bool, tbl_bool, tbl_num, tbl_str};
 
+const U32_ID_MAX: u32 = i32::MAX as u32;
+
 pub(super) fn next_u32_id(counter: &mut u32) -> u32 {
-    let id = *counter;
-    *counter = counter.wrapping_add(1).max(1);
+    // Keep IDs within positive i32 range so Luau integer handles never wrap negative.
+    let id = if *counter == 0 || *counter > U32_ID_MAX {
+        1
+    } else {
+        *counter
+    };
+    *counter = if id >= U32_ID_MAX { 1 } else { id + 1 };
     id
 }
 
@@ -20,7 +27,10 @@ pub(super) fn next_u64_id(counter: &mut u64) -> u64 {
 
 pub(super) fn value_f32(v: &Value) -> Option<f32> {
     match v {
-        Value::Number(n) if n.is_finite() => Some(*n as f32),
+        Value::Number(n) => {
+            let f = *n as f32;
+            f.is_finite().then_some(f)
+        }
         Value::Integer(i) => Some(*i as f32),
         _ => None,
     }
@@ -45,7 +55,10 @@ pub(super) fn arg_u32(args: &MultiValue, idx: usize) -> Option<u32> {
 }
 
 pub(super) fn arg_f32(args: &MultiValue, idx: usize) -> Option<f32> {
-    arg_num(args, idx).map(|n| n as f32)
+    arg_num(args, idx).and_then(|n| {
+        let f = n as f32;
+        f.is_finite().then_some(f)
+    })
 }
 
 pub(super) fn arg_bool(args: &MultiValue, idx: usize) -> Option<bool> {
@@ -63,7 +76,10 @@ pub(super) fn arg_table(args: &MultiValue, idx: usize) -> Option<&Table> {
 }
 
 pub(super) fn tbl_f32(tbl: &Table, key: &str) -> Option<f32> {
-    tbl_num(tbl, key).map(|n| n as f32)
+    tbl_num(tbl, key).and_then(|n| {
+        let f = n as f32;
+        f.is_finite().then_some(f)
+    })
 }
 
 pub(super) fn tbl_u32(tbl: &Table, key: &str) -> Option<u32> {
@@ -214,26 +230,52 @@ pub(super) fn tbl_scale(tbl: &Table, key: &str) -> Option<Vec3> {
     None
 }
 
-pub(super) fn read_f32_array(tbl: &Table, key: &str) -> Option<Vec<f32>> {
-    let Value::Table(arr) = tbl.raw_get::<Value>(key).ok()? else {
-        return None;
+pub(super) fn read_f32_array(
+    tbl: &Table,
+    key: &str,
+    max_len: usize,
+) -> Result<Option<Vec<f32>>, &'static str> {
+    let Ok(Value::Table(arr)) = tbl.raw_get::<Value>(key) else {
+        return Ok(None);
     };
     let len = arr.raw_len();
+    if len > max_len {
+        return Err("array exceeds maximum length");
+    }
     let mut out = Vec::with_capacity(len);
     for i in 1..=len {
-        out.push(value_f32(&arr.raw_get::<Value>(i).ok()?)?);
+        let Ok(val) = arr.raw_get::<Value>(i) else {
+            return Ok(None);
+        };
+        let Some(f) = value_f32(&val) else {
+            return Ok(None);
+        };
+        out.push(f);
     }
-    Some(out)
+    Ok(Some(out))
 }
 
-pub(super) fn read_u32_array(tbl: &Table, key: &str) -> Option<Vec<u32>> {
-    let Value::Table(arr) = tbl.raw_get::<Value>(key).ok()? else {
-        return None;
+pub(super) fn read_u32_array(
+    tbl: &Table,
+    key: &str,
+    max_len: usize,
+) -> Result<Option<Vec<u32>>, &'static str> {
+    let Ok(Value::Table(arr)) = tbl.raw_get::<Value>(key) else {
+        return Ok(None);
     };
     let len = arr.raw_len();
+    if len > max_len {
+        return Err("array exceeds maximum length");
+    }
     let mut out = Vec::with_capacity(len);
     for i in 1..=len {
-        out.push(value_u32(&arr.raw_get::<Value>(i).ok()?)?);
+        let Ok(val) = arr.raw_get::<Value>(i) else {
+            return Ok(None);
+        };
+        let Some(u) = value_u32(&val) else {
+            return Ok(None);
+        };
+        out.push(u);
     }
-    Some(out)
+    Ok(Some(out))
 }

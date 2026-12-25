@@ -27,15 +27,6 @@ pub(crate) fn arg_str(args: &MultiValue, idx: usize) -> Option<String> {
     }
 }
 
-// Shared helper for Luau binding modules.
-#[allow(dead_code)]
-pub(crate) fn arg_bool(args: &MultiValue, idx: usize) -> Option<bool> {
-    match args.get(idx)? {
-        Value::Boolean(b) => Some(*b),
-        _ => None,
-    }
-}
-
 pub(crate) fn tbl_str(tbl: &Table, key: &str) -> Option<String> {
     match tbl.raw_get::<Value>(key) {
         Ok(Value::String(s)) => s.to_str().ok().map(|s| s.to_string()),
@@ -58,8 +49,6 @@ pub(crate) fn tbl_num(tbl: &Table, key: &str) -> Option<f64> {
     }
 }
 
-// Shared helper for Luau binding modules.
-#[allow(dead_code)]
 pub(crate) fn tbl_i32(tbl: &Table, key: &str, min: i32, max: i32) -> Option<i32> {
     let v = tbl_num(tbl, key)?;
     if v.fract() != 0.0 || v < f64::from(min) || v > f64::from(max) {

@@ -1,10 +1,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::CString;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::rc::Rc;
 
 use mlua::{Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
@@ -16,6 +15,7 @@ use crate::sys::inotify::Inotify;
 
 const READ_BYTES_MAX: usize = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
+const MAX_DIR_ENTRIES: usize = 65_536;
 
 struct WatchEntry {
     wd: i32,
@@ -37,10 +37,12 @@ impl FsInner {
             return Ok(());
         }
         let inotify = Inotify::new()?;
-        let token = self
-            .reactor
-            .borrow_mut()
-            .add_fd(inotify.as_raw_fd(), EventFlags::IN)?;
+        // SAFETY: inotify stays owned by self.inotify until shutdown removes the token.
+        let token = unsafe {
+            self.reactor
+                .borrow_mut()
+                .add_fd(inotify.as_raw_fd(), EventFlags::IN)?
+        };
         self.inotify = Some(inotify);
         self.inotify_token = Some(token);
         Ok(())
@@ -200,16 +202,28 @@ impl FsService {
 }
 
 // Sequential read avoids fstat().st_size, which is 0 for /proc and /sys files.
+// O_NONBLOCK prevents opening a FIFO from hanging the UI thread.
 fn read_file_all(path: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
     if path.contains('\0') {
         return Err("InvalidPath");
     }
-    let mut file = File::open(path).map_err(|err| match err.kind() {
-        ErrorKind::NotFound => "FileNotFound",
-        ErrorKind::PermissionDenied => "AccessDenied",
-        ErrorKind::IsADirectory => "IsDir",
-        _ => "OpenFailed",
-    })?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| match err.kind() {
+            ErrorKind::NotFound => "FileNotFound",
+            ErrorKind::PermissionDenied => "AccessDenied",
+            ErrorKind::IsADirectory => "IsDir",
+            _ => "OpenFailed",
+        })?;
+
+    if let Ok(meta) = file.metadata() {
+        let ft = meta.file_type();
+        if ft.is_fifo() || ft.is_socket() {
+            return Err("UnsupportedFileType");
+        }
+    }
 
     let mut out = Vec::new();
     let mut chunk = [0u8; READ_CHUNK_BYTES];
@@ -231,6 +245,7 @@ fn read_file_all(path: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> 
                     return Err("ReadFailed");
                 }
             }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return Err("WouldBlock"),
             Err(_) => return Err("ReadFailed"),
         }
     }
@@ -345,25 +360,19 @@ fn lua_statvfs(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
     if raw.is_empty() || raw.contains(&0) {
         return vm::nil_err(lua, "InvalidPath");
     }
-    let Ok(path_z) = CString::new(&raw[..]) else {
-        return vm::nil_err(lua, "InvalidPath");
-    };
 
-    // SAFETY: zeroed statvfs is valid and filled by libc::statvfs.
-    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(path_z.as_ptr(), &mut vfs) };
-    if rc != 0 {
+    let Ok(vfs) = rustix::fs::statvfs(&raw[..]) else {
         return vm::nil_err(lua, "StatvfsFailed");
-    }
+    };
 
     let unit: u64 = if vfs.f_frsize > 0 {
-        vfs.f_frsize as u64
+        vfs.f_frsize
     } else {
-        vfs.f_bsize as u64
+        vfs.f_bsize
     };
-    let total = (vfs.f_blocks as u64).saturating_mul(unit);
-    let free = (vfs.f_bfree as u64).saturating_mul(unit);
-    let avail = (vfs.f_bavail as u64).saturating_mul(unit);
+    let total = vfs.f_blocks.saturating_mul(unit);
+    let free = vfs.f_bfree.saturating_mul(unit);
+    let avail = vfs.f_bavail.saturating_mul(unit);
     let used = total.saturating_sub(free);
 
     let tbl = lua.create_table_with_capacity(0, 4)?;
@@ -387,6 +396,9 @@ fn lua_list(lua: &Lua, path: Value) -> LuaResult<MultiValue> {
     };
     let tbl = lua.create_table()?;
     for (idx, entry) in (1usize..).zip(entries.flatten()) {
+        if idx > MAX_DIR_ENTRIES {
+            return vm::nil_err(lua, "TooManyEntries");
+        }
         let name = entry.file_name();
         tbl.raw_set(idx, lua.create_string(name.as_bytes())?)?;
     }
