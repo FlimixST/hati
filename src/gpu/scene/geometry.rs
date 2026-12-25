@@ -316,12 +316,20 @@ fn build_plane_asset(w: f32, d: f32, mut mat: Material) -> AssetData {
 }
 
 fn build_sphere_asset(radius: f32, segs: u32, rings: u32, mat: Material) -> AssetData {
+    assert!(radius > 0.0);
+    assert!(segs >= 3);
+    assert!(rings >= 2);
     let mut vertices = Vec::with_capacity(((rings + 1) * (segs + 1)) as usize);
     let mut indices = Vec::with_capacity((rings * segs * 6) as usize);
     for r in 0..=rings {
         let v = (r as f32) / (rings as f32);
-        let theta = v * std::f32::consts::PI;
-        let (st, ct) = theta.sin_cos();
+        let (st, ct) = if r == 0 {
+            (0.0, 1.0)
+        } else if r == rings {
+            (0.0, -1.0)
+        } else {
+            (v * std::f32::consts::PI).sin_cos()
+        };
         for s in 0..=segs {
             let u = (s as f32) / (segs as f32);
             let phi = u * std::f32::consts::TAU;
@@ -342,7 +350,12 @@ fn build_sphere_asset(radius: f32, segs: u32, rings: u32, mat: Material) -> Asse
         for s in 0..segs {
             let a = r * stride + s;
             let b = a + stride;
-            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            if r > 0 {
+                indices.extend_from_slice(&[a, a + 1, b]);
+            }
+            if r + 1 < rings {
+                indices.extend_from_slice(&[a + 1, b + 1, b]);
+            }
         }
     }
     let bounds = AssetData::compute_bounds(&vertices);
@@ -621,4 +634,39 @@ pub(super) fn lua_add_mesh(
     }
 
     upload_geometry(mgr_rc, lua, scene_id, msaa, asset, nm, Some(opts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sphere_triangles_are_outward_ccw_and_non_degenerate() {
+        let asset = build_sphere_asset(0.5, 24, 16, Material::default());
+        assert!(!asset.indices.is_empty());
+        let (tris, rem) = asset.indices.as_chunks::<3>();
+        assert!(rem.is_empty());
+        for tri in tris {
+            let p0 = Vec3::from_array(asset.vertices[tri[0] as usize].position);
+            let p1 = Vec3::from_array(asset.vertices[tri[1] as usize].position);
+            let p2 = Vec3::from_array(asset.vertices[tri[2] as usize].position);
+            let cross = (p1 - p0).cross(p2 - p0);
+            let center = (p0 + p1 + p2) / 3.0;
+            assert!(
+                cross.dot(center) > 0.0,
+                "triangle {tri:?} is degenerate or inward-facing"
+            );
+        }
+
+        let stride = 25usize;
+        let south_start = 16 * stride;
+        for v in &asset.vertices[..stride] {
+            assert_eq!(v.position, [0.0, 0.5, 0.0]);
+            assert_eq!(v.normal, [0.0, 1.0, 0.0]);
+        }
+        for v in &asset.vertices[south_start..] {
+            assert_eq!(v.position, [0.0, -0.5, 0.0]);
+            assert_eq!(v.normal, [0.0, -1.0, 0.0]);
+        }
+    }
 }
