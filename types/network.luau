@@ -6,7 +6,7 @@ export type NetworkState = {
     available: boolean,
     connected: boolean,
     kind: "wifi" | "ethernet" | "none",
-    ssid: string,
+    ssid: string?,
     strength: number,
     wifi_enabled: boolean,
 }

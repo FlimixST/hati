@@ -14,7 +14,7 @@ export type AudioDevice = {
     id: number,
     name: string,
     title: string,
-    sub: string,
+    sub: string?,
     icon: string,
     vol: number,
     muted: boolean,
@@ -25,8 +25,8 @@ export type AudioDevice = {
 export type AudioApp = {
     id: number,
     name: string,
-    icon: string,
-    media: string,
+    icon: string?,
+    media: string?,
     vol: number,
     muted: boolean,
     corked: boolean,
@@ -98,7 +98,7 @@ end
 local mixer_sig = state.signal(empty_mixer())
 local mixer_unwatch: (() -> ())? = nil
 
-local function device_tags_and_icon(node: MixerNode, is_sink: boolean): (string, string)
+local function device_tags_and_icon(node: MixerNode, is_sink: boolean): (string?, string)
     local name = node.name:lower()
     local desc = node.description:lower()
     local form = node.form_factor:lower()
@@ -120,7 +120,7 @@ local function device_tags_and_icon(node: MixerNode, is_sink: boolean): (string,
         icon = "headphones"
     end
 
-    return table.concat(tags, " - "), icon
+    return if #tags > 0 then table.concat(tags, " - ") else nil, icon
 end
 
 local function clean_device_title(node: MixerNode): string
@@ -167,14 +167,13 @@ local function build_mixer_state(snap: MixerSnapshot): AudioMixerState
                 then node.app_name
                 elseif #node.name > 0 then node.name
                 else "App"
-            local media_name = node.media_name
-            if media_name == app_name then
-                media_name = ""
-            end
+            local media_name: string? = if #node.media_name > 0 and node.media_name ~= app_name
+                then node.media_name
+                else nil
             apps[#apps + 1] = {
                 id = node.id,
                 name = app_name,
-                icon = node.icon,
+                icon = if #node.icon > 0 then node.icon else nil,
                 media = media_name,
                 vol = math.clamp(math.floor(node.volume + 0.5), 0, 150),
                 muted = node.muted,
@@ -291,8 +290,9 @@ function mixer.toggle_app_mute(id: number)
     end
 end
 
-function mixer.start()
+function mixer.start(): (boolean, string?)
     ensure_mixer_started()
+    return true, nil
 end
 
 function mixer.stop()

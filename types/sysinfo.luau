@@ -40,7 +40,7 @@ export type SysInfo = {
     state: state.ReadonlySignal<SysSnapshot>,
     set_interval: (ms: number) -> (),
     refresh: () -> (),
-    start: () -> (),
+    start: () -> (boolean, string?),
     stop: () -> (),
 }
 

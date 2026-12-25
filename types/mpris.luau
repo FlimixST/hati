@@ -7,16 +7,16 @@ export type Player = {
     name: string,
     status: string,
     playing: boolean,
-    title: string,
-    clean_title: string,
-    artist: string,
-    art_url: string,
-    art_path: string,
+    title: string?,
+    clean_title: string?,
+    artist: string?,
+    art_url: string?,
+    art_path: string?,
     position_s: number,
     position_ts: number,
     length_s: number,
     volume: number,
-    track_id: string,
+    track_id: string?,
 }
 
 export type Mpris = {
@@ -29,7 +29,7 @@ export type Mpris = {
     set_volume: (vol: number, player_name: string?) -> (),
     seek_ratio: (ratio: number, player_name: string?) -> (),
     format_time: (seconds: number) -> string,
-    start: () -> (),
+    start: () -> (boolean, string?),
     stop: () -> (),
 }
 

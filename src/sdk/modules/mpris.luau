@@ -13,16 +13,16 @@ export type Player = {
     name: string,
     status: string,
     playing: boolean,
-    title: string,
-    clean_title: string,
-    artist: string,
-    art_url: string,
-    art_path: string,
+    title: string?,
+    clean_title: string?,
+    artist: string?,
+    art_url: string?,
+    art_path: string?,
     position_s: number,
     position_ts: number,
     length_s: number,
     volume: number,
-    track_id: string,
+    track_id: string?,
 }
 
 local PREFIX = "org.mpris.MediaPlayer2."
@@ -31,16 +31,19 @@ local PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
 local PROPS_IFACE = dbus_util.PROPS_IFACE
 local MAX_CACHED_COVERS = 48
 
-local function clean_music_title(raw: string): string
-    if raw == "" then
-        return ""
+local function clean_music_title(raw: string?): string?
+    if raw == nil or raw == "" then
+        return nil
     end
     local s = raw:gsub("%s*%b()", ""):gsub("%s*%b[]", "")
     s = s:gsub("^%s+", ""):gsub("%s+$", "")
     return if s ~= "" then s else raw
 end
 
-local function norm_title(raw: string): string
+local function norm_title(raw: string?): string
+    if raw == nil or raw == "" then
+        return ""
+    end
     local s = raw:lower():gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
     return s
 end
@@ -167,15 +170,16 @@ local function prune_art_cache(cache_dir: string, keep_path: string)
     end
 end
 
-local function resolve_art_path(url: string): string
-    if url == "" then
-        return ""
+local function resolve_art_path(url: string?): string?
+    if url == nil or url == "" then
+        return nil
     end
     if url:sub(1, 7) == "file://" then
         local local_path = url:sub(8)
-        return (local_path:gsub("%%(%x%x)", function(hex: string)
+        local decoded = (local_path:gsub("%%(%x%x)", function(hex: string)
             return string.char(tonumber(hex, 16) or 32)
         end))
+        return if #decoded > 0 then decoded else nil
     end
     if url:sub(1, 1) == "/" then
         return url
@@ -213,7 +217,7 @@ local function resolve_art_path(url: string): string
             end
         end
     end
-    return ""
+    return nil
 end
 
 local function poll_positions()
@@ -262,7 +266,7 @@ local function filter_duplicates(list: { Player }): { Player }
             local chosen = group[1]
             for _, idx in ipairs(group) do
                 used[idx] = true
-                if list[idx].art_url ~= "" and list[chosen].art_url == "" then
+                if list[idx].art_url ~= nil and list[chosen].art_url == nil then
                     chosen = idx
                 end
             end
@@ -311,26 +315,28 @@ local function refresh_players_from_dbus()
                     local props = props_raw :: { [string]: unknown }
                     local meta: { [string]: unknown } = if type(props.Metadata) == "table" then props.Metadata :: { [string]: unknown } else {}
                     local artist_raw = meta["xesam:artist"]
-                    local artist = ""
-                    if type(artist_raw) == "string" then
+                    local artist: string? = nil
+                    if type(artist_raw) == "string" and #artist_raw > 0 then
                         artist = artist_raw
                     elseif type(artist_raw) == "table" then
                         local parts: { string } = {}
                         for _, entry in ipairs(artist_raw :: { unknown }) do
-                            if type(entry) == "string" then
+                            if type(entry) == "string" and #entry > 0 then
                                 parts[#parts + 1] = entry
                             end
                         end
-                        artist = table.concat(parts, ", ")
+                        if #parts > 0 then
+                            artist = table.concat(parts, ", ")
+                        end
                     end
                     local title_raw = meta["xesam:title"]
-                    local title = if type(title_raw) == "string" then title_raw else ""
+                    local title: string? = if type(title_raw) == "string" and #title_raw > 0 then title_raw else nil
                     local status_raw = props.PlaybackStatus
-                    local status = if type(status_raw) == "string" then status_raw else "Stopped"
+                    local status = if type(status_raw) == "string" and #status_raw > 0 then status_raw else "Stopped"
                     local art_url_raw = meta["mpris:artUrl"]
-                    local art_url = if type(art_url_raw) == "string" then art_url_raw else ""
+                    local art_url: string? = if type(art_url_raw) == "string" and #art_url_raw > 0 then art_url_raw else nil
                     local track_id = meta["mpris:trackid"]
-                    local tid = if type(track_id) == "string" and track_id:sub(1, 1) == "/" then track_id else ""
+                    local tid: string? = if type(track_id) == "string" and track_id:sub(1, 1) == "/" then track_id else nil
                     local pos_us = tonumber(props.Position)
                     local len_us = tonumber(meta["mpris:length"])
                     local vol_raw = tonumber(props.Volume)
@@ -374,7 +380,7 @@ local function refresh_players_from_dbus()
                         position_ts = pos_ts,
                         length_s = len_s,
                         volume = vol,
-                        track_id = if tid ~= "" then tid elseif prev ~= nil then prev.track_id else "",
+                        track_id = if tid ~= nil then tid elseif prev ~= nil then prev.track_id else nil,
                     }
                 end
 
@@ -444,13 +450,13 @@ local function schedule_refresh(delay_ms: number?)
     end)
 end
 
-local function start_watcher()
+local function start_watcher(): (boolean, string?)
     if running then
-        return
+        return true, nil
     end
-    local bus = get_bus()
+    local bus, err = get_bus()
     if not bus then
-        return
+        return false, err or "dbus session unavailable"
     end
     bus_ref = bus
     running = true
@@ -480,6 +486,11 @@ local function start_watcher()
             poll_positions()
         end
     end)
+    return true, nil
+end
+
+local function on_lazy()
+    start_watcher()
 end
 
 local function find_player(player_name: string?): Player?
@@ -510,9 +521,9 @@ end
 
 local mpris = {}
 
-mpris.player = state.lazy(player_sig, start_watcher)
-mpris.players = state.lazy(players_sig, start_watcher)
-mpris.available = state.lazy(available_sig, start_watcher)
+mpris.player = state.lazy(player_sig, on_lazy)
+mpris.players = state.lazy(players_sig, on_lazy)
+mpris.available = state.lazy(available_sig, on_lazy)
 mpris.format_time = format_time
 
 function mpris.play_pause(player_name: string?): boolean
@@ -573,7 +584,7 @@ function mpris.seek_ratio(ratio: number, player_name: string?)
         end)
     end
 
-    if target.track_id ~= "" then
+    if target.track_id ~= nil then
         bus:call_typed(
             tname,
             PLAYER_PATH,
@@ -599,8 +610,8 @@ function mpris.seek_ratio(ratio: number, player_name: string?)
     end)
 end
 
-function mpris.start()
-    start_watcher()
+function mpris.start(): (boolean, string?)
+    return start_watcher()
 end
 
 function mpris.stop()

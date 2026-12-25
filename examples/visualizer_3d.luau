@@ -154,7 +154,7 @@ local function apply_palette(a: Rgb, b: Rgb, c: Rgb)
 end
 
 local function sync_cover(player: mpris.Player?)
-    local art = if player and player.active and player.art_path ~= "" and fs.exists(player.art_path)
+    local art = if player and player.active and player.art_path and fs.exists(player.art_path)
         then player.art_path
         else ""
     if art == current_art then return end

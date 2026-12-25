@@ -12,7 +12,7 @@ export type AudioDevice = {
     id: number,
     name: string,
     title: string,
-    sub: string,
+    sub: string?,
     icon: string,
     vol: number,
     muted: boolean,
@@ -23,8 +23,8 @@ export type AudioDevice = {
 export type AudioApp = {
     id: number,
     name: string,
-    icon: string,
-    media: string,
+    icon: string?,
+    media: string?,
     vol: number,
     muted: boolean,
     corked: boolean,
@@ -48,7 +48,7 @@ export type AudioMixer = {
     toggle_source_mute: (name: string) -> (),
     set_app_volume: (id: number, pct: number) -> (),
     toggle_app_mute: (id: number) -> (),
-    start: () -> (),
+    start: () -> (boolean, string?),
     stop: () -> (),
 }
 

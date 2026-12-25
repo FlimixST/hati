@@ -17,8 +17,8 @@ export type TrayMenuItem = {
     kind: string,
     enabled: boolean,
     visible: boolean,
-    icon: string,
-    toggle_type: string,
+    icon: string?,
+    toggle_type: string?,
     toggle_state: number,
     children: { TrayMenuItem },
 }
@@ -29,10 +29,10 @@ export type TrayItem = {
     path: string,
     title: string,
     status: string,
-    icon: string,
-    icon_theme_path: string,
+    icon: string?,
+    icon_theme_path: string?,
     icon_pixmap: string?,
-    tooltip: string,
+    tooltip: string?,
     menu_path: string?,
 }
 
@@ -182,14 +182,17 @@ probe_item = function(service: string, path: string)
         local props_raw = dbus_util.first_reply(ok, res)
         if type(props_raw) ~= "table" then return end
         local p = props_raw :: { [string]: unknown }
-        local tip = ""
+        local tip: string? = nil
         if type(p.ToolTip) == "table" then
             local tt = p.ToolTip :: { unknown }
-            tip = tostring(tt[3] or tt[4] or "")
+            local raw_tip = tt[3] or tt[4]
+            if type(raw_tip) == "string" and #raw_tip > 0 then
+                tip = raw_tip
+            end
         end
 
         local status = tostring(p.Status or "Active")
-        local icon = tostring(p.IconName or "")
+        local icon: string? = if type(p.IconName) == "string" and #p.IconName > 0 then p.IconName else nil
         local pix_list: unknown = p.IconPixmap
         if status == "NeedsAttention" then
             if type(p.AttentionIconName) == "string" and #p.AttentionIconName > 0 then
@@ -211,6 +214,7 @@ probe_item = function(service: string, path: string)
             unregister_item_pixmap(key)
         end
 
+        local theme_raw = p.IconThemePath
         local menu_raw = p.Menu
         registered[key] = {
             id = tostring(p.Id or service),
@@ -219,7 +223,7 @@ probe_item = function(service: string, path: string)
             title = tostring(p.Title or p.Id or service),
             status = status,
             icon = icon,
-            icon_theme_path = tostring(p.IconThemePath or ""),
+            icon_theme_path = if type(theme_raw) == "string" and #theme_raw > 0 then theme_raw else nil,
             icon_pixmap = pix_uri,
             tooltip = tip,
             menu_path = if type(menu_raw) == "string" and #menu_raw > 0 then menu_raw else nil,
@@ -377,9 +381,9 @@ local function parse_menu_node(node_raw: unknown, depth: number): TrayMenuItem?
     local label_raw = props.label
     local label = if type(label_raw) == "string" then strip_mnemonic(label_raw) else ""
     local icon_raw = props["icon-name"]
-    local icon = if type(icon_raw) == "string" then icon_raw else ""
+    local icon: string? = if type(icon_raw) == "string" and #icon_raw > 0 then icon_raw else nil
     local toggle_type_raw = props["toggle-type"]
-    local toggle_type = if type(toggle_type_raw) == "string" then toggle_type_raw else ""
+    local toggle_type: string? = if type(toggle_type_raw) == "string" and #toggle_type_raw > 0 then toggle_type_raw else nil
     local toggle_state_raw = props["toggle-state"]
     local toggle_state = if type(toggle_state_raw) == "number" then toggle_state_raw else -1
 

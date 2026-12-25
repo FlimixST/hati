@@ -10,7 +10,7 @@ export type NetworkState = {
     available: boolean,
     connected: boolean,
     kind: "wifi" | "ethernet" | "none",
-    ssid: string,
+    ssid: string?,
     strength: number,
     wifi_enabled: boolean,
 }
@@ -37,7 +37,7 @@ local initial: NetworkState = {
     available = false,
     connected = false,
     kind = "none",
-    ssid = "",
+    ssid = nil,
     strength = 0,
     wifi_enabled = false,
 }
@@ -51,25 +51,29 @@ local wifi_dev_path: string? = nil
 local active_ap_path: string? = nil
 local initialized = false
 
-local function decode_ssid(raw: unknown): string
+local function decode_ssid(raw: unknown): string?
     if type(raw) == "string" then
-        return raw
+        return if #raw > 0 then raw else nil
     end
     if type(raw) == "table" then
         local bytes = raw :: { unknown }
+        if #bytes == 0 then
+            return nil
+        end
         local chars = table.create(#bytes)
         for i = 1, #bytes do
             chars[i] = string.char(bit32.band(tonumber(bytes[i]) or 0, 0xff))
         end
-        return table.concat(chars)
+        local s = table.concat(chars)
+        return if #s > 0 then s else nil
     end
-    return ""
+    return nil
 end
 
 local function fetch_active_ap(ap_path: string)
     if not sys_bus or ap_path == "/" or #ap_path == 0 then
         local cur = table.clone(state_sig:peek())
-        cur.ssid = ""
+        cur.ssid = nil
         cur.strength = 0
         state_sig:set(cur)
         return
@@ -125,7 +129,7 @@ local function refresh_access_points()
                 if type(raw_ap) == "table" then
                     local p = raw_ap :: { [string]: unknown }
                     local ssid = decode_ssid(p.Ssid)
-                    if #ssid > 0 then
+                    if ssid ~= nil then
                         local strength = tonumber(p.Strength) or 0
                         local secured = (tonumber(p.Flags) or 0) > 0
                             or (tonumber(p.WpaFlags) or 0) > 0
@@ -176,12 +180,12 @@ local function probe_devices()
             elseif eth_connected then
                 cur.kind = "ethernet"
                 cur.connected = true
-                cur.ssid = ""
+                cur.ssid = nil
                 cur.strength = 100
             else
                 cur.kind = "none"
                 cur.connected = false
-                cur.ssid = ""
+                cur.ssid = nil
                 cur.strength = 0
             end
             state_sig:set(cur)

@@ -366,8 +366,9 @@ function sysinfo.refresh()
     sample_all()
 end
 
-function sysinfo.start()
+function sysinfo.start(): (boolean, string?)
     ensure_running()
+    return true, nil
 end
 
 function sysinfo.stop()

@@ -14,9 +14,9 @@ export type NotificationAction = {
 export type Notification = {
     id: number,
     app_name: string,
-    icon: string,
+    icon: string?,
     summary: string,
-    body: string,
+    body: string?,
     urgency: number,
     actions: { NotificationAction },
     timestamp: number,
@@ -134,9 +134,11 @@ local function start_daemon(): (boolean, string?)
             call = function(args: { unknown }): { unknown }
                 local app_name = tostring(args[1] or "")
                 local replaces_id = tonumber(args[2]) or 0
-                local icon = tostring(args[3] or "")
+                local icon_raw = args[3]
+                local icon: string? = if type(icon_raw) == "string" and #icon_raw > 0 then icon_raw else nil
                 local summary = tostring(args[4] or "")
-                local body = tostring(args[5] or "")
+                local body_raw = args[5]
+                local body: string? = if type(body_raw) == "string" and #body_raw > 0 then body_raw else nil
                 local actions = parse_actions(args[6])
                 local hints: { [string]: unknown } = if type(args[7]) == "table" then args[7] :: { [string]: unknown } else {}
                 local expire = tonumber(args[8]) or -1

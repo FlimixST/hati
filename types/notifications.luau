@@ -10,9 +10,9 @@ export type NotificationAction = {
 export type Notification = {
     id: number,
     app_name: string,
-    icon: string,
+    icon: string?,
     summary: string,
-    body: string,
+    body: string?,
     urgency: number,
     actions: { NotificationAction },
     timestamp: number,

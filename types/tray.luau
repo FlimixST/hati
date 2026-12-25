@@ -8,8 +8,8 @@ export type TrayMenuItem = {
     kind: string,
     enabled: boolean,
     visible: boolean,
-    icon: string,
-    toggle_type: string,
+    icon: string?,
+    toggle_type: string?,
     toggle_state: number,
     children: { TrayMenuItem },
 }
@@ -20,10 +20,10 @@ export type TrayItem = {
     path: string,
     title: string,
     status: string,
-    icon: string,
-    icon_theme_path: string,
+    icon: string?,
+    icon_theme_path: string?,
     icon_pixmap: string?,
-    tooltip: string,
+    tooltip: string?,
     menu_path: string?,
 }
 
