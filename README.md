@@ -30,7 +30,7 @@ Rewriting both the engine ([`mani`](https://github.com/FlimixST/mani)) and `hati
 
 ### Where this is going
 
-The feature I am most excited about is native 3D on the desktop. `hati` renders its 2D UI on top of [`mani`](https://github.com/FlimixST/mani) (`wgpu`) rather than a traditional widget toolkit, so 2D UI and 3D scenes share the same GPU pipeline. An initial `@hati/scene` API is now in place for 3D wallpapers, widgets (`ui.viewport`), and audio-reactive scenes (see `examples/visualizer_3d.luau`), though it is still experimental and work in progress.
+The feature I am most excited about is native 3D on the desktop. `hati` renders its 2D UI on top of [`mani`](https://github.com/FlimixST/mani) (`wgpu`) rather than a traditional widget toolkit, so 2D UI and 3D scenes share the same GPU pipeline. An initial `@hati/scene` API is now in place for 3D wallpapers, interactive physics scenes, widgets (`ui.viewport`), and audio-reactive visuals (see `examples/`), though it is still experimental and work in progress.
 
 ## What works today
 
@@ -162,10 +162,22 @@ Luau SDK batteries:
 
 Standalone Luau type definitions for all `@hati/*` modules are embedded in the binary. Run `hati init` (or `hati types` to export stubs only) to write them to `~/.local/share/hati/types` and point the `"hati"` alias in `.luaurc` there for `luau-lsp` autocomplete without cloning this repository.
 
+## Examples
+
+Run any example directly with the built binary:
+
+```sh
+./target/release/hati examples/physics_sandbox.luau
+./target/release/hati examples/visualizer_3d.luau
+```
+
+- `examples/physics_sandbox.luau` - interactive 3D rigid-body sandbox (`box`, `sphere`, `cylinder` colliders, raycast grab & throw with scroll depth, Earth/Moon/Zero-G gravity modes, GPU particle bursts, instanced floor grid, and a reactive HUD overlay)
+- `examples/visualizer_3d.luau` - audio-reactive 3D wallpaper using PipeWire FFT (`@hati/audio`), GPU instancing, and MPRIS cover-art palettes
+
 ## Testing
 
 ```sh
-luau-analyze src/sdk/ types/ examples/visualizer_3d.luau
+luau-analyze src/sdk/ types/ examples/
 cargo test
 cargo clippy --all-targets
 ```
