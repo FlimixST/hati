@@ -18,6 +18,7 @@ export type Modifiers = tree.Modifiers
 export type Box = tree.Box
 export type IconGlyph = tree.IconGlyph
 export type IconSource = tree.IconSource
+export type InputRect = window_mod.InputRect
 export type DrawCtx = draw_mod.DrawCtx
 export type Context<T> = { _default: T }
 export type Interaction = {

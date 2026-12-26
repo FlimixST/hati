@@ -63,6 +63,14 @@ pub enum InputMode {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WindowKind {
     #[default]
@@ -108,6 +116,7 @@ pub struct WindowOptions {
     pub exclusive_zone: i32,
     pub keyboard: Keyboard,
     pub input: InputMode,
+    pub input_region: Option<Vec<InputRect>>,
     pub namespace: String,
     pub title: String,
     pub app_id: String,
@@ -130,6 +139,7 @@ impl Default for WindowOptions {
             exclusive_zone: 0,
             keyboard: Keyboard::None,
             input: InputMode::Full,
+            input_region: None,
             namespace: "hati".to_string(),
             title: "Hati".to_string(),
             app_id: "hati".to_string(),

@@ -145,6 +145,7 @@ export type WindowCallback =
     | ((number) -> ())
     | ((number, number) -> ())
     | ((number, number, string) -> ())
+    | ((string, string, Modifiers) -> boolean?)
     | ((string, string, Modifiers) -> ())
 
 export type StyleProps = {
@@ -332,6 +333,13 @@ export type WindowMargins = {
     left: number?,
 }
 
+export type InputRect = {
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+}
+
 export type WindowOptions = {
     kind: ("layer" | "toplevel")?,
     layer: ("background" | "bottom" | "top" | "overlay")?,
@@ -346,6 +354,7 @@ export type WindowOptions = {
     exclusive_zone: number?,
     keyboard: ("none" | "exclusive" | "on_demand")?,
     input: ("normal" | "passthrough")?,
+    input_region: ({ InputRect } | false)?,
     namespace: string?,
     title: string?,
     app_id: string?,
@@ -359,7 +368,7 @@ export type WindowOptions = {
     on_leave: (() -> ())?,
     on_drag: ((x: number, y: number) -> ())?,
     on_scroll: ((dy: number, dx: number) -> ())?,
-    on_key: ((name: string, text: string, mods: Modifiers) -> ())?,
+    on_key: KeyHandler?,
     on_dismiss: (() -> ())?,
     on_close: (() -> ())?,
     on_frame: ((seconds: number, dt: number) -> ())?,
@@ -404,6 +413,7 @@ export type Window = {
     on: (self: Window, event: string, callback: WindowCallback?) -> Window,
     margin: (self: Window, top: number, right: number, bottom: number, left: number) -> Window,
     configure: (self: Window, opts: WindowOptions) -> Window,
+    input_region: (self: Window, rects: { InputRect }?) -> Window,
     scene: (self: Window, s: (SceneRef | false)?) -> Window,
     start_move: (self: Window) -> Window,
     show: (self: Window, x: number, y: number, w: number, h: number) -> Window,

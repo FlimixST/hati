@@ -14,11 +14,18 @@ local Window = {}
 Window.__index = Window
 
 type Node = tree.Node
+export type InputRect = {
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+}
 export type Options = {
     width: number?, height: number?, background: draw.Color?,
     scene: (draw.SceneRef | false)?, popup: boolean?, parent: number?,
+    input_region: ({ InputRect } | false)?,
     on_frame: ((number, number) -> ())?,
-    on_key: ((string, string, Modifiers) -> ())?,
+    on_key: ((string, string, Modifiers) -> boolean?)?,
     on_resize: ((number, number) -> ())?,
     on_scale: ((number) -> ())?,
     on_move: ((number, number) -> ())?,
@@ -34,6 +41,7 @@ export type WindowCallback =
     | ((number) -> ())
     | ((number, number) -> ())
     | ((number, number, string) -> ())
+    | ((string, string, Modifiers) -> boolean?)
     | ((string, string, Modifiers) -> ())
 type WindowData = {
     width: number, height: number,
@@ -49,7 +57,7 @@ type WindowData = {
     _pressed_button: string?, _focused_key: string?, _focus_visible: boolean,
     _dragging: boolean, _last_cursor: string, _waiting_images: boolean,
     _in_render: boolean, _hidden_in_render: boolean,
-    _user_frame: ((number, number) -> ())?, _user_key: ((string, string, Modifiers) -> ())?,
+    _user_frame: ((number, number) -> ())?, _user_key: ((string, string, Modifiers) -> boolean?)?,
     _user_resize: ((number, number) -> ())?, _user_leave: (() -> ())?,
     _user_move: ((number, number) -> ())?, _user_scale: ((number) -> ())?,
     _user_press: ((number, number, string) -> ())?,
@@ -377,7 +385,7 @@ function Window.on(self: WindowInstance, event: string, callback: WindowCallback
         return self
     end
     if event == "key" then
-        self._user_key = callback :: ((string, string, Modifiers) -> ())?
+        self._user_key = callback :: ((string, string, Modifiers) -> boolean?)?
         if self._input_hooked then return self end
     elseif event == "leave" then
         self._user_leave = callback :: (() -> ())?
@@ -417,6 +425,13 @@ function Window.configure(self: WindowInstance, opts: Options): WindowInstance
     if opts.scene ~= nil then
         self:scene(opts.scene)
     end
+    return self
+end
+
+function Window.input_region(self: WindowInstance, rects: { InputRect }?): WindowInstance
+    if not self._handle then return self end
+    local ok, err = native.window_input_region(self._handle, rects)
+    if not ok then error(err, 2) end
     return self
 end
 
@@ -774,6 +789,9 @@ attach_input_handlers = function(win: WindowInstance)
             end
 
             if is_tab then
+                if win._user_key and win._user_key(name, text, m) == true then
+                    return
+                end
                 local list: { string } = {}
                 tree.collect_focusables(win._tree, list)
                 if #list > 0 then
@@ -790,8 +808,8 @@ attach_input_handlers = function(win: WindowInstance)
                     end
                     win._focus_visible = true
                     win:schedule_redraw()
-                    return
                 end
+                return
             end
 
             if win._user_key then win._user_key(name, text, m) end

@@ -8,8 +8,8 @@ use mlua::{Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Table, V
 
 use crate::gpu::{Compositor, CompositorError, SceneManager, UiAssets};
 use crate::platform::{
-    AnchorRect, Anchors, CursorShape, InputMode, Keyboard, Layer, Margins, Modifiers, PopupAlign,
-    Position, WaylandConnection, WindowEvent, WindowKind, WindowOptions, XxModifiers,
+    AnchorRect, Anchors, CursorShape, InputMode, InputRect, Keyboard, Layer, Margins, Modifiers,
+    PopupAlign, Position, WaylandConnection, WindowEvent, WindowKind, WindowOptions, XxModifiers,
 };
 use crate::runtime::args::{arg_i32, arg_str, ok_bool, tbl_bool, tbl_i32, tbl_num, tbl_str};
 use crate::runtime::vm;
@@ -39,6 +39,11 @@ pub enum UiCommand {
     WindowConfigured {
         index: usize,
         options: WindowOptions,
+    },
+    WindowInputRegion {
+        index: usize,
+        input: InputMode,
+        rects: Option<Vec<InputRect>>,
     },
     WindowDeleted {
         index: usize,
@@ -512,6 +517,7 @@ impl WindowManager {
         bind!("window", lua_new_window);
         bind!("margin", lua_window_margin);
         bind!("window_configure", lua_window_configure);
+        bind!("window_input_region", lua_window_input_region);
         bind!("window_scene", lua_window_scene);
         bind!("window_start_move", lua_window_start_move);
         bind!("popup_show", lua_popup_show);
@@ -1048,6 +1054,43 @@ fn margin_field(tbl: &Table, key: &str) -> Result<i32, &'static str> {
     }
 }
 
+const INPUT_REGION_RECTS_MAX: usize = 64;
+
+fn rect_coord(tbl: &Table, key: &str, min: i32, max: i32) -> Result<i32, &'static str> {
+    match tbl.raw_get::<Value>(key) {
+        Ok(Value::Integer(i)) if (min..=max).contains(&i) => Ok(i),
+        Ok(Value::Number(n)) if n.is_finite() => {
+            let rounded = n.round();
+            if rounded < f64::from(min) || rounded > f64::from(max) {
+                return Err("InvalidInputRegion");
+            }
+            Ok(rounded as i32)
+        }
+        _ => Err("InvalidInputRegion"),
+    }
+}
+
+fn read_input_region(tbl: &Table) -> Result<Vec<InputRect>, &'static str> {
+    let count = tbl.raw_len();
+    if count > INPUT_REGION_RECTS_MAX {
+        return Err("InvalidInputRegion");
+    }
+    let mut rects = Vec::with_capacity(count);
+    for i in 1..=count {
+        let Ok(Value::Table(entry)) = tbl.raw_get::<Value>(i) else {
+            return Err("InvalidInputRegion");
+        };
+        let x = rect_coord(&entry, "x", -32768, 32768)?;
+        let y = rect_coord(&entry, "y", -32768, 32768)?;
+        let w = rect_coord(&entry, "w", 0, 32768)?;
+        let h = rect_coord(&entry, "h", 0, 32768)?;
+        if w > 0 && h > 0 {
+            rects.push(InputRect { x, y, w, h });
+        }
+    }
+    Ok(rects)
+}
+
 fn apply_configurable_options(opts: &mut WindowOptions, tbl: &Table) -> Result<(), &'static str> {
     if let Some(v) = tbl_i32(tbl, "width", 0, 32768) {
         opts.width = v as u32;
@@ -1075,6 +1118,14 @@ fn apply_configurable_options(opts: &mut WindowOptions, tbl: &Table) -> Result<(
     }
     if let Some(s) = tbl_str(tbl, "input") {
         opts.input = parse_input_mode(&s).ok_or("InvalidWindowInput")?;
+    }
+    if let Ok(val) = tbl.raw_get::<Value>("input_region") {
+        match val {
+            Value::Nil => {}
+            Value::Boolean(false) => opts.input_region = None,
+            Value::Table(r) => opts.input_region = Some(read_input_region(&r)?),
+            _ => return Err("InvalidInputRegion"),
+        }
     }
     if let Ok(Value::Table(m)) = tbl.raw_get::<Value>("margin") {
         opts.margins = read_margins(&m)?;
@@ -1364,6 +1415,44 @@ fn lua_window_configure(
     mgr.push_command(UiCommand::WindowConfigured {
         index: id.index as usize,
         options: opts,
+    });
+    mgr.wake();
+    ok_bool(true)
+}
+
+fn lua_window_input_region(
+    mgr_rc: &Rc<RefCell<WindowManager>>,
+    lua: &Lua,
+    args: MultiValue,
+) -> LuaResult<MultiValue> {
+    let Some(raw) = arg_window_raw(&args) else {
+        return vm::nil_err(lua, "invalid window");
+    };
+    let Some(id) = WindowId::decode(raw) else {
+        return vm::nil_err(lua, "invalid window");
+    };
+    let next = match args.get(1) {
+        None | Some(Value::Nil) => None,
+        Some(Value::Table(tbl)) => match read_input_region(tbl) {
+            Ok(rects) => Some(rects),
+            Err(msg) => return vm::nil_err(lua, msg),
+        },
+        _ => return vm::nil_err(lua, "InvalidInputRegion"),
+    };
+
+    let mut mgr = mgr_rc.borrow_mut();
+    let Some(win) = mgr.resolve_mut(id) else {
+        return vm::nil_err(lua, "invalid window");
+    };
+    if win.options.input_region == next {
+        return ok_bool(true);
+    }
+    let input = win.options.input;
+    win.options.input_region = next.clone();
+    mgr.push_command(UiCommand::WindowInputRegion {
+        index: id.index as usize,
+        input,
+        rects: next,
     });
     mgr.wake();
     ok_bool(true)

@@ -20,7 +20,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
 
 use crate::platform::surface::{SCALE_BASE, Surface};
 use crate::platform::types::{
-    InputMode, Keyboard, Layer, PopupAlign, PopupPlacement, Position, WindowKind, WindowOptions,
+    InputMode, InputRect, Keyboard, Layer, PopupAlign, PopupPlacement, Position, WindowKind,
+    WindowOptions,
 };
 use crate::platform::wayland::WaylandState;
 
@@ -384,7 +385,12 @@ impl PlatformWindow {
                     Keyboard::OnDemand => zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand,
                     Keyboard::Exclusive => zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
                 });
-                self.set_input(compositor, options.input, qh);
+                self.set_input(
+                    compositor,
+                    options.input,
+                    options.input_region.as_deref(),
+                    qh,
+                );
                 if let Some(surface) = &self.surface {
                     surface.commit();
                 }
@@ -396,14 +402,28 @@ impl PlatformWindow {
         &self,
         compositor: Option<&WlCompositor>,
         input: InputMode,
+        rects: Option<&[InputRect]>,
         qh: &QueueHandle<WaylandState>,
     ) {
         let Some(surface) = &self.surface else {
             return;
         };
-        match input {
-            InputMode::Full => surface.wl_surface().set_input_region(None),
-            InputMode::None => {
+        match (input, rects) {
+            (_, Some(rects)) => {
+                let Some(compositor) = compositor else {
+                    return;
+                };
+                let region = compositor.create_region(qh, ());
+                for rect in rects {
+                    if rect.w > 0 && rect.h > 0 {
+                        region.add(rect.x, rect.y, rect.w, rect.h);
+                    }
+                }
+                surface.wl_surface().set_input_region(Some(&region));
+                region.destroy();
+            }
+            (InputMode::Full, None) => surface.wl_surface().set_input_region(None),
+            (InputMode::None, None) => {
                 let Some(compositor) = compositor else {
                     return;
                 };

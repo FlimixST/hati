@@ -822,6 +822,96 @@ return {
     }
 
     #[test]
+    fn window_key_tab_intercept_and_input_region() {
+        use crate::platform::{InputRect, Modifiers};
+        use crate::ui::UiCommand;
+
+        let mut rt = test_runtime();
+
+        let source = r#"
+local ui = require("@hati/ui")
+
+local intercept = true
+local tab_calls = 0
+local win = ui.window({
+    width = 300,
+    height = 120,
+    input_region = { { x = 10, y = 20, w = 100, h = 40 } },
+}, function()
+    return ui.row({ width = 300, height = 120 }, {
+        ui.box({ key = "b1", width = 60, height = 30, focusable = true }),
+        ui.box({ key = "b2", width = 60, height = 30, focusable = true }),
+    })
+end)
+
+win:on("key", function(name)
+    if name == "Tab" then
+        tab_calls += 1
+        return intercept
+    end
+    return false
+end)
+
+return {
+    set_intercept = function(v) intercept = v end,
+    set_region = function(r) win:input_region(r) end,
+    state = function() return tab_calls, win._focused_key end,
+}
+"#;
+
+        let val = rt
+            .load_and_run_buffer(source, "=tab and input_region test")
+            .expect("script");
+        let tbl = val.as_table().expect("result table");
+        let set_intercept: mlua::Function = tbl.get("set_intercept").expect("set_intercept");
+        let set_region: mlua::Function = tbl.get("set_region").expect("set_region");
+        let read_state: mlua::Function = tbl.get("state").expect("state");
+
+        WindowManager::on_key(&rt.windows, &rt.lua, 0, "Tab", "\t", Modifiers::default());
+        let (calls_1, focused_1): (i32, Option<String>) = read_state.call(()).expect("state 1");
+        assert_eq!(calls_1, 1);
+        assert_eq!(focused_1, None);
+
+        set_intercept.call::<()>(false).expect("disable intercept");
+        WindowManager::on_key(&rt.windows, &rt.lua, 0, "Tab", "\t", Modifiers::default());
+        let (calls_2, focused_2): (i32, Option<String>) = read_state.call(()).expect("state 2");
+        assert_eq!(calls_2, 2);
+        assert_eq!(focused_2.as_deref(), Some("b1"));
+
+        let initial_cmds = rt.windows.borrow_mut().drain_commands();
+        assert!(initial_cmds.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::WindowCreated { options, .. }
+                if options.input_region.as_deref() == Some(&[InputRect { x: 10, y: 20, w: 100, h: 40 }])
+        )));
+
+        // Identical rects should be deduplicated without queuing a command.
+        let same_rect = rt.lua.create_table().expect("rect table");
+        let r1 = rt.lua.create_table().expect("r1");
+        r1.set("x", 10).unwrap();
+        r1.set("y", 20).unwrap();
+        r1.set("w", 100).unwrap();
+        r1.set("h", 40).unwrap();
+        same_rect.set(1, r1).unwrap();
+        set_region.call::<()>(same_rect).expect("same region");
+        assert!(rt.windows.borrow_mut().drain_commands().is_empty());
+
+        // Clearing with nil resets to full surface (None).
+        set_region
+            .call::<()>(mlua::Value::Nil)
+            .expect("clear region");
+        let clear_cmds = rt.windows.borrow_mut().drain_commands();
+        assert!(matches!(
+            clear_cmds.as_slice(),
+            [UiCommand::WindowInputRegion {
+                index: 0,
+                rects: None,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
     fn ipc_echo_and_chained_process_exec() {
         let mut rt = test_runtime();
 

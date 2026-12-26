@@ -349,6 +349,19 @@ impl App {
                             .apply_window_options(plat_id, &options);
                     }
                 }
+                UiCommand::WindowInputRegion {
+                    index,
+                    input,
+                    rects,
+                } => {
+                    if let Some(&plat_id) = self.window_map.get(&index) {
+                        self.conn.borrow_mut().set_window_input_region(
+                            plat_id,
+                            input,
+                            rects.as_deref(),
+                        );
+                    }
+                }
                 UiCommand::WindowDeleted { index } => {
                     self.conn
                         .borrow_mut()

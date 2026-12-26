@@ -95,8 +95,8 @@ use crate::platform::protocols::xx_hotkey_v1::xx_hotkey_manager_v1::XxHotkeyMana
 use crate::platform::protocols::xx_hotkey_v1::xx_hotkey_v1::{self, XxHotkeyV1};
 use crate::platform::surface::{FrameCallbackData, SurfaceScaleData, SCALE_BASE};
 use crate::platform::types::{
-    CapturedImage, CursorShape, Modifiers, OutputInfo, PopupPlacement, Position, WindowEvent,
-    WindowKind, WindowOptions, WmSnapshot,
+    CapturedImage, CursorShape, InputMode, InputRect, Modifiers, OutputInfo, PopupPlacement,
+    Position, WindowEvent, WindowKind, WindowOptions, WmSnapshot,
 };
 use crate::platform::window::{PlatformWindow, SurfaceEnv, WindowUserData};
 use crate::platform::wm_tracker::WmTracker;
@@ -731,6 +731,22 @@ impl WaylandConnection {
         let qh = self.event_queue.handle();
         if let Some(win) = self.window_mut(window_id) {
             win.apply_options(compositor.as_ref(), options, &qh);
+        }
+    }
+
+    pub fn set_window_input_region(
+        &mut self,
+        window_id: usize,
+        input: InputMode,
+        rects: Option<&[InputRect]>,
+    ) {
+        let compositor = self.state.compositor.clone();
+        let qh = self.event_queue.handle();
+        if let Some(win) = self.window_mut(window_id) {
+            win.set_input(compositor.as_ref(), input, rects, &qh);
+            if let Some(surface) = &win.surface {
+                surface.commit();
+            }
         }
     }
 
