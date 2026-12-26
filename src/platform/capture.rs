@@ -37,6 +37,7 @@ pub const MAX_CAPTURE_DIM_PX: u32 = 8192;
 
 const DMABUF_RING_LEN: usize = 3;
 const SHM_RING_LEN: usize = 2;
+const DAMAGE_RECTS_MAX: usize = 8;
 const RETRY_BACKOFF_MS: [u64; 5] = [0, 50, 100, 250, 500];
 
 fn force_shm_mode() -> bool {
@@ -331,11 +332,167 @@ impl WindowBitset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DamageRect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+impl DamageRect {
+    fn clamp_to_bounds(self, max_w: i32, max_h: i32) -> Option<Self> {
+        if max_w <= 0 || max_h <= 0 || self.width <= 0 || self.height <= 0 {
+            return None;
+        }
+        let x0 = self.x.clamp(0, max_w);
+        let y0 = self.y.clamp(0, max_h);
+        let x1 = self.x.saturating_add(self.width).clamp(0, max_w);
+        let y1 = self.y.saturating_add(self.height).clamp(0, max_h);
+        let width = x1 - x0;
+        let height = y1 - y0;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        Some(Self {
+            x: x0,
+            y: y0,
+            width,
+            height,
+        })
+    }
+
+    fn union(self, other: Self) -> Self {
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self
+            .x
+            .saturating_add(self.width)
+            .max(other.x.saturating_add(other.width));
+        let y1 = self
+            .y
+            .saturating_add(self.height)
+            .max(other.y.saturating_add(other.height));
+        Self {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0),
+            height: y1.saturating_sub(y0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BufferDamage {
+    full: bool,
+    len: usize,
+    rects: [DamageRect; DAMAGE_RECTS_MAX],
+}
+
+impl Default for BufferDamage {
+    fn default() -> Self {
+        Self::full()
+    }
+}
+
+impl BufferDamage {
+    const EMPTY_RECT: DamageRect = DamageRect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+
+    fn full() -> Self {
+        Self {
+            full: true,
+            len: 0,
+            rects: [Self::EMPTY_RECT; DAMAGE_RECTS_MAX],
+        }
+    }
+
+    fn clean() -> Self {
+        Self {
+            full: false,
+            len: 0,
+            rects: [Self::EMPTY_RECT; DAMAGE_RECTS_MAX],
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.full && self.len == 0
+    }
+
+    fn add_rect(&mut self, rect: DamageRect) {
+        if self.full || rect.width <= 0 || rect.height <= 0 {
+            return;
+        }
+        if self.rects[..self.len].contains(&rect) {
+            return;
+        }
+        if self.len < DAMAGE_RECTS_MAX {
+            self.rects[self.len] = rect;
+            self.len += 1;
+            return;
+        }
+        let mut bounds = rect;
+        for existing in &self.rects[..self.len] {
+            bounds = bounds.union(*existing);
+        }
+        self.rects[0] = bounds;
+        self.len = 1;
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        if self.full {
+            return;
+        }
+        if other.full {
+            *self = Self::full();
+            return;
+        }
+        for rect in &other.rects[..other.len] {
+            self.add_rect(*rect);
+        }
+    }
+
+    fn apply_to_frame(&self, frame: &ExtImageCopyCaptureFrameV1, width: i32, height: i32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        if self.full {
+            frame.damage_buffer(0, 0, width, height);
+            return;
+        }
+        for rect in &self.rects[..self.len] {
+            if let Some(clamped) = rect.clamp_to_bounds(width, height) {
+                frame.damage_buffer(clamped.x, clamped.y, clamped.width, clamped.height);
+            }
+        }
+    }
+}
+
+fn record_ready_damage(
+    ring_damage: &mut [BufferDamage],
+    captured_idx: usize,
+    frame_damage: &BufferDamage,
+) {
+    assert!(captured_idx < ring_damage.len());
+    for (idx, entry) in ring_damage.iter_mut().enumerate() {
+        if idx == captured_idx {
+            *entry = BufferDamage::clean();
+        } else {
+            entry.merge_from(frame_damage);
+        }
+    }
+}
+
 struct CaptureFrameBuffer<'a> {
     wl_buf: &'a WlBuffer,
     width: u32,
     height: u32,
     backend: BufferBackend,
+    damage: BufferDamage,
 }
 
 pub struct CaptureSlot {
@@ -353,6 +510,7 @@ pub struct CaptureSlot {
 
     // Triple-buffered DMA-BUF ring: front (current UI), prev (previous GPU submit), back (capture).
     dmabuf_buffers: [DmaBufBuffer; DMABUF_RING_LEN],
+    dmabuf_damage: [BufferDamage; DMABUF_RING_LEN],
     dmabuf_front_idx: usize,
     dmabuf_prev_idx: usize,
     dmabuf_capture_idx: usize,
@@ -363,9 +521,18 @@ pub struct CaptureSlot {
 
     // Double-buffered SHM fallback when DMA-BUF is unavailable or unsupported.
     shm_buffers: [ShmBuffer; SHM_RING_LEN],
+    shm_damage: [BufferDamage; SHM_RING_LEN],
     front_idx: usize,
     capture_idx: usize,
     has_front: bool,
+
+    pending_frame_damage: BufferDamage,
+    session_has_ready_frame: bool,
+    stats_ready_frames: u32,
+    stats_full_damage_sent: u32,
+    stats_partial_damage_sent: u32,
+    stats_clean_damage_sent: u32,
+    stats_empty_compositor_damage: u32,
 
     pub consumed: bool,
     drawn_windows: WindowBitset,
@@ -413,6 +580,7 @@ impl Default for CaptureSlot {
             active_backend: BufferBackend::None,
             capture_backend: BufferBackend::None,
             dmabuf_buffers: std::array::from_fn(|_| DmaBufBuffer::new()),
+            dmabuf_damage: [BufferDamage::full(); DMABUF_RING_LEN],
             dmabuf_front_idx: 0,
             dmabuf_prev_idx: 0,
             dmabuf_capture_idx: 0,
@@ -421,9 +589,17 @@ impl Default for CaptureSlot {
             dmabuf_linear_only: false,
             dmabuf_disabled: false,
             shm_buffers: std::array::from_fn(|_| ShmBuffer::default()),
+            shm_damage: [BufferDamage::full(); SHM_RING_LEN],
             front_idx: 0,
             capture_idx: 0,
             has_front: false,
+            pending_frame_damage: BufferDamage::clean(),
+            session_has_ready_frame: false,
+            stats_ready_frames: 0,
+            stats_full_damage_sent: 0,
+            stats_partial_damage_sent: 0,
+            stats_clean_damage_sent: 0,
+            stats_empty_compositor_damage: 0,
             consumed: false,
             drawn_windows: WindowBitset::default(),
             dmabuf_formats_in_batch: false,
@@ -683,6 +859,7 @@ impl CaptureSlot {
         for buf in &mut self.dmabuf_buffers {
             buf.deinit();
         }
+        self.dmabuf_damage.fill(BufferDamage::full());
         self.dmabuf_has_front = false;
         self.dmabuf_has_prev = false;
         self.dmabuf_front_idx = 0;
@@ -696,9 +873,17 @@ impl CaptureSlot {
         for buf in &mut self.shm_buffers {
             buf.deinit();
         }
+        self.shm_damage.fill(BufferDamage::full());
         self.has_front = false;
         self.front_idx = 0;
         self.capture_idx = 0;
+    }
+
+    fn invalidate_all_buffer_damage(&mut self) {
+        self.dmabuf_damage.fill(BufferDamage::full());
+        self.shm_damage.fill(BufferDamage::full());
+        self.pending_frame_damage = BufferDamage::clean();
+        self.session_has_ready_frame = false;
     }
 
     fn release_session_keep_front(&mut self) {
@@ -716,6 +901,7 @@ impl CaptureSlot {
         self.dmabuf_formats_in_batch = false;
         self.shm_formats_in_batch = false;
         self.constraints_dirty = false;
+        self.invalidate_all_buffer_damage();
         self.reset_pending_constraints();
         self.capturing = false;
     }
@@ -751,13 +937,22 @@ impl CaptureSlot {
         };
         let frame = session.create_frame(qh, slot_idx);
         frame.attach_buffer(buf.wl_buf);
-        frame.damage_buffer(0, 0, w_i32, h_i32);
+        buf.damage.apply_to_frame(&frame, w_i32, h_i32);
         frame.capture();
+
+        if buf.damage.full {
+            self.stats_full_damage_sent = self.stats_full_damage_sent.saturating_add(1);
+        } else if buf.damage.is_empty() {
+            self.stats_clean_damage_sent = self.stats_clean_damage_sent.saturating_add(1);
+        } else {
+            self.stats_partial_damage_sent = self.stats_partial_damage_sent.saturating_add(1);
+        }
 
         self.frame = Some(frame);
         self.capture_backend = buf.backend;
         self.in_flight_width = buf.width;
         self.in_flight_height = buf.height;
+        self.pending_frame_damage = BufferDamage::clean();
         self.capturing = true;
     }
 
@@ -790,6 +985,7 @@ pub struct ToplevelCapture {
     streaming: bool,
     ready_revision: u64,
     pub dirty: bool,
+    stats_last_log: Option<Instant>,
 }
 
 impl Default for ToplevelCapture {
@@ -814,6 +1010,7 @@ impl ToplevelCapture {
             streaming: false,
             ready_revision: 0,
             dirty: false,
+            stats_last_log: None,
         }
     }
 
@@ -981,6 +1178,71 @@ impl ToplevelCapture {
             self.slots[idx].consumed = false;
             self.slots[idx].constraints_dirty = false;
             self.submit_capture_frame(idx, qh);
+        }
+        self.maybe_log_stats(now);
+    }
+
+    fn maybe_log_stats(&mut self, now: Instant) {
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
+        let elapsed = match self.stats_last_log {
+            Some(prev) => now.saturating_duration_since(prev),
+            None => {
+                self.stats_last_log = Some(now);
+                return;
+            }
+        };
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        self.stats_last_log = Some(now);
+
+        let mut total_ready = 0u32;
+        for slot in &mut self.slots {
+            if slot.handle.is_none() {
+                continue;
+            }
+            let ready = std::mem::take(&mut slot.stats_ready_frames);
+            let sent_full = std::mem::take(&mut slot.stats_full_damage_sent);
+            let sent_part = std::mem::take(&mut slot.stats_partial_damage_sent);
+            let sent_clean = std::mem::take(&mut slot.stats_clean_damage_sent);
+            let empty_dmg = std::mem::take(&mut slot.stats_empty_compositor_damage);
+            if ready == 0 && sent_full == 0 && sent_part == 0 && sent_clean == 0 {
+                continue;
+            }
+            total_ready = total_ready.saturating_add(ready);
+            let (backend, w, h, modifier) = match slot.active_backend {
+                BufferBackend::DmaBuf => {
+                    let front = &slot.dmabuf_buffers[slot.dmabuf_front_idx];
+                    ("dmabuf", front.width, front.height, front.modifier)
+                }
+                BufferBackend::Shm => {
+                    let front = &slot.shm_buffers[slot.front_idx];
+                    ("shm", front.width, front.height, DRM_FORMAT_MOD_INVALID)
+                }
+                BufferBackend::None => ("none", slot.buf_width, slot.buf_height, 0),
+            };
+            log::debug!(
+                "capture: app={} size={}x{} backend={} mod=0x{:x} ready={} sent(full={},part={},clean={}) empty_comp_dmg={}",
+                slot.app_id,
+                w,
+                h,
+                backend,
+                modifier,
+                ready,
+                sent_full,
+                sent_part,
+                sent_clean,
+                empty_dmg,
+            );
+        }
+        if total_ready > 0 {
+            log::debug!(
+                "capture: total_ready={} over {:.2}s",
+                total_ready,
+                elapsed.as_secs_f64()
+            );
         }
     }
 
@@ -1218,6 +1480,25 @@ impl ToplevelCapture {
             return;
         }
         match event {
+            ext_image_copy_capture_frame_v1::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let slot = &mut self.slots[slot_idx];
+                if slot.frame.as_ref().is_none_or(|f| f.id() != frame.id()) {
+                    return;
+                }
+                if width > 0 && height > 0 {
+                    slot.pending_frame_damage.add_rect(DamageRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                }
+            }
             ext_image_copy_capture_frame_v1::Event::Ready => {
                 let slot = &mut self.slots[slot_idx];
                 if slot.frame.as_ref().is_none_or(|f| f.id() != frame.id()) {
@@ -1229,8 +1510,27 @@ impl ToplevelCapture {
                 slot.in_flight_width = 0;
                 slot.in_flight_height = 0;
 
+                let frame_damage =
+                    if !slot.session_has_ready_frame && slot.pending_frame_damage.is_empty() {
+                        BufferDamage::full()
+                    } else {
+                        slot.pending_frame_damage
+                    };
+                if slot.session_has_ready_frame && slot.pending_frame_damage.is_empty() {
+                    slot.stats_empty_compositor_damage =
+                        slot.stats_empty_compositor_damage.saturating_add(1);
+                }
+                slot.stats_ready_frames = slot.stats_ready_frames.saturating_add(1);
+                slot.session_has_ready_frame = true;
+                slot.pending_frame_damage = BufferDamage::clean();
+
                 match slot.capture_backend {
                     BufferBackend::DmaBuf => {
+                        record_ready_damage(
+                            &mut slot.dmabuf_damage,
+                            slot.dmabuf_capture_idx,
+                            &frame_damage,
+                        );
                         if slot.dmabuf_has_front {
                             slot.dmabuf_prev_idx = slot.dmabuf_front_idx;
                             slot.dmabuf_has_prev = true;
@@ -1240,6 +1540,7 @@ impl ToplevelCapture {
                         slot.active_backend = BufferBackend::DmaBuf;
                     }
                     BufferBackend::Shm => {
+                        record_ready_damage(&mut slot.shm_damage, slot.capture_idx, &frame_damage);
                         slot.front_idx = slot.capture_idx;
                         slot.capture_idx = (slot.capture_idx + 1) % SHM_RING_LEN;
                         slot.has_front = true;
@@ -1270,6 +1571,16 @@ impl ToplevelCapture {
                     }
                     slot.in_flight_width = 0;
                     slot.in_flight_height = 0;
+                    slot.pending_frame_damage = BufferDamage::clean();
+                    match slot.capture_backend {
+                        BufferBackend::DmaBuf => {
+                            slot.dmabuf_damage[slot.dmabuf_capture_idx] = BufferDamage::full();
+                        }
+                        BufferBackend::Shm => {
+                            slot.shm_damage[slot.capture_idx] = BufferDamage::full();
+                        }
+                        BufferBackend::None => {}
+                    }
                 }
 
                 let reason = match reason {
@@ -1329,6 +1640,7 @@ impl ToplevelCapture {
         }
         slot.in_flight_width = 0;
         slot.in_flight_height = 0;
+        slot.invalidate_all_buffer_damage();
         slot.reset_pending_constraints();
         slot.dmabuf_formats_in_batch = false;
         slot.shm_formats_in_batch = false;
@@ -1459,10 +1771,7 @@ impl ToplevelCapture {
             ) {
                 return false;
             }
-        } else {
-            // Drop cached Vulkan/wgpu import before the compositor overwrites this DMA-BUF
-            // so the next acquire_texture_view re-imports with PREINITIALIZED and a fresh barrier.
-            back.release_gpu();
+            slot.dmabuf_damage[capture_idx] = BufferDamage::full();
         }
 
         let Some(wl_buf) = back.wl_buffer.clone() else {
@@ -1470,6 +1779,7 @@ impl ToplevelCapture {
         };
         let bw = back.width;
         let bh = back.height;
+        let damage = slot.dmabuf_damage[capture_idx];
 
         slot.dmabuf_capture_idx = capture_idx;
         slot.attach_and_capture_frame(
@@ -1480,6 +1790,7 @@ impl ToplevelCapture {
                 width: bw,
                 height: bh,
                 backend: BufferBackend::DmaBuf,
+                damage,
             },
             qh,
         );
@@ -1505,9 +1816,12 @@ impl ToplevelCapture {
         let height = slot.buf_height;
 
         let back = &mut slot.shm_buffers[capture_idx];
-        if !back.matches(width, height, fmt) && !back.allocate(&shm, width, height, fmt, qh) {
-            slot.handle_capture_failure(self.streaming);
-            return;
+        if !back.matches(width, height, fmt) {
+            if !back.allocate(&shm, width, height, fmt, qh) {
+                slot.handle_capture_failure(self.streaming);
+                return;
+            }
+            slot.shm_damage[capture_idx] = BufferDamage::full();
         }
 
         let Some(wl_buf) = back.wl_buffer.clone() else {
@@ -1516,6 +1830,7 @@ impl ToplevelCapture {
         };
         let bw = back.width;
         let bh = back.height;
+        let damage = slot.shm_damage[capture_idx];
 
         slot.attach_and_capture_frame(
             slot_idx,
@@ -1525,6 +1840,7 @@ impl ToplevelCapture {
                 width: bw,
                 height: bh,
                 backend: BufferBackend::Shm,
+                damage,
             },
             qh,
         );
@@ -1645,5 +1961,97 @@ mod tests {
         assert_eq!(slot.dmabuf_format, Some(xrgb));
         assert_eq!(slot.dmabuf_modifiers.len(), 1);
         assert!(slot.dmabuf_has_linear);
+    }
+
+    #[test]
+    fn damage_rect_clamps_to_buffer_bounds() {
+        let clipped = DamageRect {
+            x: -10,
+            y: 5,
+            width: 30,
+            height: 200,
+        }
+        .clamp_to_bounds(100, 50);
+        assert_eq!(
+            clipped,
+            Some(DamageRect {
+                x: 0,
+                y: 5,
+                width: 20,
+                height: 45,
+            })
+        );
+
+        let outside = DamageRect {
+            x: 100,
+            y: 0,
+            width: 10,
+            height: 10,
+        }
+        .clamp_to_bounds(100, 50);
+        assert_eq!(outside, None);
+    }
+
+    #[test]
+    fn buffer_damage_collapses_past_capacity_into_bounding_box() {
+        let mut dmg = BufferDamage::clean();
+        for i in 0..=DAMAGE_RECTS_MAX {
+            let offset = (i as i32) * 10;
+            dmg.add_rect(DamageRect {
+                x: offset,
+                y: offset,
+                width: 5,
+                height: 5,
+            });
+        }
+        assert!(!dmg.full);
+        assert_eq!(dmg.len, 1);
+        assert_eq!(
+            dmg.rects[0],
+            DamageRect {
+                x: 0,
+                y: 0,
+                width: (DAMAGE_RECTS_MAX as i32) * 10 + 5,
+                height: (DAMAGE_RECTS_MAX as i32) * 10 + 5,
+            }
+        );
+    }
+
+    #[test]
+    fn record_ready_damage_cleans_captured_slot_and_accumulates_others() {
+        let mut ring = [BufferDamage::full(); DMABUF_RING_LEN];
+        let r1 = DamageRect {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        let mut frame1 = BufferDamage::clean();
+        frame1.add_rect(r1);
+
+        record_ready_damage(&mut ring, 0, &frame1);
+        assert!(ring[0].is_empty());
+        assert!(ring[1].full);
+        assert!(ring[2].full);
+
+        let r2 = DamageRect {
+            x: 50,
+            y: 60,
+            width: 12,
+            height: 16,
+        };
+        let mut frame2 = BufferDamage::clean();
+        frame2.add_rect(r2);
+
+        record_ready_damage(&mut ring, 1, &frame2);
+        assert_eq!(ring[0].len, 1);
+        assert_eq!(ring[0].rects[0], r2);
+        assert!(ring[1].is_empty());
+        assert!(ring[2].full);
+
+        record_ready_damage(&mut ring, 2, &BufferDamage::clean());
+        assert_eq!(ring[0].len, 1);
+        assert!(ring[1].is_empty());
+        assert!(ring[2].is_empty());
     }
 }
