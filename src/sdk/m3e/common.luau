@@ -96,6 +96,27 @@ function common.button_size(size: ButtonSize?): any
     return tokens.button.s
 end
 
+function common.render_icon(
+    theme: tokens.Theme,
+    src: ui.IconSource,
+    size: number,
+    col: ui.Color
+): ui.Node
+    if type(src) == "table" then
+        return ui.icon({
+            glyph = src.glyph,
+            font = src.font or theme.icon_font or theme.font,
+        }, {
+            size = size,
+            color = col,
+        })
+    end
+    return ui.icon(src, {
+        size = size,
+        color = col,
+    })
+end
+
 function common.normalize_children(children: any): { ui.Node }
     if children == nil then
         return {}

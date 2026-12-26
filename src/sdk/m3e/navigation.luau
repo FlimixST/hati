@@ -11,8 +11,7 @@ export type NavigationItem = {
     key: string?,
     selected: boolean?,
     label: string?,
-    icon: string?,
-    glyph: string?,
+    icon: ui.IconSource?,
     on_click: (() -> ())?,
 }
 
@@ -112,9 +111,7 @@ local function nav_item_content(
         })
     end
     if item.icon then
-        pill_kids[#pill_kids + 1] = ui.icon(item.icon, { size = spec.icon_size, color = fg })
-    elseif item.glyph then
-        pill_kids[#pill_kids + 1] = ui.text(item.glyph, { font_size = 18, color = fg, font = theme.font })
+        pill_kids[#pill_kids + 1] = common.render_icon(theme, item.icon, spec.icon_size, fg)
     end
 
     local kids: { ui.Node } = {
@@ -294,7 +291,7 @@ function navigation.tabs(theme: tokens.Theme, props: TabsProps?): ui.Node
         })
         local content: ui.Node = if item.icon
             then ui.row({ gap = 6, align = "center", justify = "center" }, {
-                ui.icon(item.icon, { size = 18, color = fg }),
+                common.render_icon(theme, item.icon, 18, fg),
                 label_node,
             })
             else label_node

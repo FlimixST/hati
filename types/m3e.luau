@@ -160,6 +160,7 @@ export type Theme = {
     state: StateTokens,
     font: string?,
     font_emphasized: string?,
+    icon_font: string?,
 }
 
 export type TokensModule = {
@@ -419,6 +420,7 @@ export type ThemeOptions = {
     motion: ("expressive" | "standard")?,
     font: string?,
     font_emphasized: string?,
+    icon_font: string?,
 }
 
 type M3EBoxProps = widgets.StyleProps & {
@@ -487,7 +489,7 @@ export type FabProps = {
     key: string?,
     size: ("s" | "m" | "l")?,
     variant: ("primary" | "secondary" | "tertiary" | "surface")?,
-    icon: string?,
+    icon: widgets.IconSource?,
     label: string?,
     disabled: boolean?,
     font: string?,
@@ -498,7 +500,7 @@ export type ChipProps = {
     theme: Theme?,
     key: string?,
     label: string?,
-    icon: string?,
+    icon: widgets.IconSource?,
     selected: boolean?,
     disabled: boolean?,
     font: string?,
@@ -555,7 +557,7 @@ export type ButtonProps = {
     key: string?,
     theme: Theme?,
     label: string?,
-    icon: string?,
+    icon: widgets.IconSource?,
     variant: ButtonVariant?,
     size: SizeToken?,
     shape: ShapeMode?,
@@ -574,8 +576,7 @@ export type ButtonProps = {
 export type IconButtonProps = {
     key: string?,
     theme: Theme?,
-    icon: string?,
-    glyph: string?,
+    icon: widgets.IconSource?,
     variant: IconButtonVariant?,
     size: (SizeToken | number)?,
     width_variant: WidthVariant?,
@@ -584,7 +585,6 @@ export type IconButtonProps = {
     width: number?,
     selected: boolean?,
     disabled: boolean?,
-    font: string?,
     on_click: (() -> ())?,
 }
 
@@ -691,7 +691,7 @@ export type SearchItem = {
     subtitle: string?,
     leading: widgets.Node?,
     trailing: widgets.Node?,
-    icon: string?,
+    icon: widgets.IconSource?,
     height: number?,
     on_click: (() -> ())?,
 }
@@ -725,7 +725,7 @@ export type SearchBarProps = {
     input_border_color: widgets.Color?,
     input_focus_border_color: widgets.Color?,
     leading: widgets.Node?,
-    leading_icon: string?,
+    leading_icon: widgets.IconSource?,
     icon_size: number?,
     trailing: widgets.Children?,
     show_clear: boolean?,
@@ -758,7 +758,7 @@ export type SearchViewProps<T> = {
     font: string?,
     font_size: number?,
     leading: widgets.Node?,
-    leading_icon: string?,
+    leading_icon: widgets.IconSource?,
     trailing: widgets.Children?,
     chips: { widgets.Node }?,
     footer: widgets.Node?,
@@ -782,7 +782,7 @@ export type SearchViewProps<T> = {
 export type MenuItemProps = {
     key: string?,
     label: string?,
-    icon: string?,
+    icon: widgets.IconSource?,
     trailing_text: string?,
     selected: boolean?,
     disabled: boolean?,
@@ -809,7 +809,7 @@ export type DialogProps = {
     theme: Theme?,
     key: string?,
     open: boolean?,
-    icon: string?,
+    icon: widgets.IconSource?,
     icon_color: widgets.Color?,
     title: string?,
     title_font: string?,
@@ -861,8 +861,7 @@ export type NavigationItem = {
     key: string?,
     selected: boolean?,
     label: string?,
-    icon: string?,
-    glyph: string?,
+    icon: widgets.IconSource?,
     on_click: (() -> ())?,
 }
 
@@ -938,7 +937,7 @@ export type DrawerItem = {
     divider: boolean?,
     selected: boolean?,
     label: string?,
-    icon: string?,
+    icon: widgets.IconSource?,
     badge: (number | string)?,
     on_click: (() -> ())?,
 }
@@ -1012,7 +1011,7 @@ export type ButtonItem = {
     id: ItemId?,
     key: string?,
     label: string?,
-    icon: string?,
+    icon: widgets.IconSource?,
     selected: boolean?,
     disabled: boolean?,
     on_click: (() -> ())?,
@@ -1053,8 +1052,8 @@ export type SplitButtonProps = {
     theme: Theme?,
     key: string?,
     label: string?,
-    icon: string?,
-    trailing_icon: string?,
+    icon: widgets.IconSource?,
+    trailing_icon: widgets.IconSource?,
     variant: ("filled" | "tonal")?,
     size: SizeToken?,
     height: number?,
@@ -1088,7 +1087,7 @@ export type FabMenuProps = {
     key: string?,
     expanded: boolean?,
     items: { ButtonItem }?,
-    icon: string?,
+    icon: widgets.IconSource?,
     on_toggle: ((boolean) -> ())?,
 }
 
@@ -1116,7 +1115,7 @@ export type M3EModule = {
     surface: (props: SurfaceProps?, children: (widgets.Children | (theme: Theme) -> widgets.Children?)?) -> widgets.Node,
     scroll: typeof(widgets.scroll),
     text: (value: unknown, props: (string | TextProps)?) -> widgets.Node,
-    icon: (src: string, props: IconProps?) -> widgets.Node,
+    icon: (src: widgets.IconSource, props: IconProps?) -> widgets.Node,
     shape: (name: string, props: ShapeProps?) -> widgets.Node,
     button: (props: ButtonProps) -> widgets.Node,
     icon_button: (props: IconButtonProps?) -> widgets.Node,

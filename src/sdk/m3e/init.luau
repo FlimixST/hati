@@ -105,6 +105,7 @@ export type ThemeOptions = {
     motion: ("expressive" | "standard")?,
     font: string?,
     font_emphasized: string?,
+    icon_font: string?,
 }
 
 local function seed_key(seed: string | color.RGBA): string
@@ -132,9 +133,10 @@ function m3e.theme(opts: (string | ThemeOptions)?): Theme
     local motion_name = if o.motion == "standard" then "standard" else "expressive"
     local font = o.font
     local font_emph = o.font_emphasized or font
+    local icon_font = o.icon_font
 
     local key = string.format(
-        "%s|%s|%s|%.2f|%s|%s|%s|%s",
+        "%s|%s|%s|%.2f|%s|%s|%s|%s|%s",
         seed_key(seed),
         mode,
         variant,
@@ -142,7 +144,8 @@ function m3e.theme(opts: (string | ThemeOptions)?): Theme
         spec,
         motion_name,
         font or "",
-        font_emph or ""
+        font_emph or "",
+        icon_font or ""
     )
     local cached = theme_cache[key]
     if cached ~= nil then
@@ -164,6 +167,7 @@ function m3e.theme(opts: (string | ThemeOptions)?): Theme
         state = tokens.state,
         font = font,
         font_emphasized = font_emph,
+        icon_font = icon_font,
     }
     if theme_cache_count >= THEME_CACHE_MAX then
         table.clear(theme_cache)
@@ -276,7 +280,7 @@ export type FabProps = {
     key: string?,
     size: ("s" | "m" | "l")?,
     variant: ("primary" | "secondary" | "tertiary" | "surface")?,
-    icon: string?,
+    icon: ui.IconSource?,
     label: string?,
     disabled: boolean?,
     font: string?,
@@ -287,7 +291,7 @@ export type ChipProps = {
     theme: Theme?,
     key: string?,
     label: string?,
-    icon: string?,
+    icon: ui.IconSource?,
     selected: boolean?,
     disabled: boolean?,
     font: string?,
@@ -401,10 +405,13 @@ function m3e.text(value: unknown, props: (string | TextProps)?): ui.Node
     })
 end
 
-function m3e.icon(src: string, props: IconProps?): ui.Node
+function m3e.icon(src: ui.IconSource, props: IconProps?): ui.Node
     local p: IconProps = props or {}
     local theme = resolve_theme(p)
-    return ui.icon(src, {
+    local resolved: ui.IconSource = if type(src) == "table" and src.font == nil
+        then { glyph = src.glyph, font = theme.icon_font or theme.font }
+        else src
+    return ui.icon(resolved, {
         key = p.key,
         size = p.size or 20,
         color = common.resolve_color(theme, p.color) or theme.colors.on_surface,
@@ -424,7 +431,7 @@ export type ButtonProps = {
     key: string?,
     theme: Theme?,
     label: string?,
-    icon: string?,
+    icon: ui.IconSource?,
     variant: ButtonVariant?,
     size: SizeToken?,
     shape: ShapeMode?,
@@ -443,8 +450,7 @@ export type ButtonProps = {
 export type IconButtonProps = {
     key: string?,
     theme: Theme?,
-    icon: string?,
-    glyph: string?,
+    icon: ui.IconSource?,
     variant: IconButtonVariant?,
     size: (SizeToken | number)?,
     width_variant: WidthVariant?,
@@ -453,7 +459,6 @@ export type IconButtonProps = {
     width: number?,
     selected: boolean?,
     disabled: boolean?,
-    font: string?,
     on_click: (() -> ())?,
 }
 
@@ -535,7 +540,7 @@ function m3e.button(props: ButtonProps): ui.Node
 
     local children = {}
     if p.icon then
-        children[#children + 1] = ui.icon(p.icon, { size = size_tok.icon_size, color = fg })
+        children[#children + 1] = common.render_icon(theme, p.icon, size_tok.icon_size, fg)
     end
     if p.label ~= nil then
         local tspec = theme.typography[size_tok.text] or theme.typography.label_large
@@ -645,8 +650,7 @@ function m3e.icon_button(props: IconButtonProps?): ui.Node
     end
 
     local child = if p.icon
-        then ui.icon(p.icon, { size = icon_sz, color = fg })
-        elseif p.glyph then ui.text(p.glyph, { font_size = math.floor(icon_sz * 0.78), color = fg, font = p.font or theme.font })
+        then common.render_icon(theme, p.icon, icon_sz, fg)
         else nil
 
     return ui.box({
@@ -709,7 +713,7 @@ function m3e.fab(props: FabProps?): ui.Node
 
     local children = {}
     if p.icon then
-        children[#children + 1] = ui.icon(p.icon, { size = tok.icon_size, color = fg })
+        children[#children + 1] = common.render_icon(theme, p.icon, tok.icon_size, fg)
     end
     if p.label then
         local tspec = theme.typography.label_large
@@ -950,7 +954,7 @@ function m3e.chip(props: ChipProps): ui.Node
 
     local children = {}
     if p.icon then
-        children[#children + 1] = ui.icon(p.icon, { size = tokens.chip.icon_size, color = fg })
+        children[#children + 1] = common.render_icon(theme, p.icon, tokens.chip.icon_size, fg)
     end
     if p.label ~= nil then
         local tspec = theme.typography.label_large

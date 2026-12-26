@@ -24,7 +24,7 @@
 - [ ] Add sub-rect Wayland `input_region` support to `ui.window` (removes manual pointer hit-testing in expanded overlays like dock).
 - [ ] Add path or concave-fillet primitives to `DrawCtx` (removes clipped thick-border ring workarounds).
 - [ ] Add built-in backdrop/image blur support in UI nodes (`ui.box` / `ui.image`).
-- [ ] Add `glyph` and `font` support to `m3e.button_group` items (for icon fonts like Material Symbols alongside `icon`).
+- [x] Add `glyph` and `font` support to `m3e.button_group` items (for icon fonts like Material Symbols alongside `icon`).
 - [ ] Surface config and hot-reload errors via desktop notification or fallback banner when running outside a terminal.
 - [ ] Add CLI `--log-level` flag for runtime diagnostics.
 

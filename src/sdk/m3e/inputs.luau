@@ -12,7 +12,7 @@ export type ButtonItem = {
     id: ItemId?,
     key: string?,
     label: string?,
-    icon: string?,
+    icon: ui.IconSource?,
     selected: boolean?,
     disabled: boolean?,
     on_click: (() -> ())?,
@@ -34,7 +34,7 @@ export type FabMenuProps = {
     key: string?,
     expanded: boolean?,
     items: { ButtonItem }?,
-    icon: string?,
+    icon: ui.IconSource?,
     on_toggle: ((boolean) -> ())?,
 }
 
@@ -81,8 +81,8 @@ export type SplitButtonProps = {
     theme: tokens.Theme?,
     key: string?,
     label: string?,
-    icon: string?,
-    trailing_icon: string?,
+    icon: ui.IconSource?,
+    trailing_icon: ui.IconSource?,
     variant: ("filled" | "tonal")?,
     size: ButtonSize?,
     height: number?,
@@ -394,7 +394,7 @@ function inputs.button_group(theme: tokens.Theme, props: ButtonGroupProps?): ui.
 
         local row_kids: { ui.Node } = {}
         if item.icon then
-            row_kids[#row_kids + 1] = ui.icon(item.icon, { size = 18, color = fg })
+            row_kids[#row_kids + 1] = common.render_icon(theme, item.icon, 18, fg)
         end
         if item.label ~= nil then
             local tspec = theme.typography.label_large
@@ -480,7 +480,7 @@ function inputs.split_button(theme: tokens.Theme, props: SplitButtonProps?): ui.
 
     local lead_kids: { ui.Node } = {}
     if p.icon then
-        lead_kids[#lead_kids + 1] = ui.icon(p.icon, { size = tok.icon_size, color = fg })
+        lead_kids[#lead_kids + 1] = common.render_icon(theme, p.icon, tok.icon_size, fg)
     end
     if p.label then
         local tmap: { [string]: { size: number, line_height: number, weight: number } } = theme.typography
@@ -530,7 +530,7 @@ function inputs.split_button(theme: tokens.Theme, props: SplitButtonProps?): ui.
             on_click = if not disabled and on_toggle then function()
                 on_toggle(not expanded)
             end else nil,
-        }, ui.icon(p.trailing_icon or CHEVRON_SVG, { size = tok.trailing_icon_size, color = fg })),
+        }, common.render_icon(theme, p.trailing_icon or CHEVRON_SVG, tok.trailing_icon_size, fg)),
     })
 end
 
@@ -560,7 +560,7 @@ function inputs.fab_menu(theme: tokens.Theme, props: FabMenuProps?): ui.Node
             local tspec = theme.typography.label_large
             local item_kids: { ui.Node } = {}
             if item.icon then
-                item_kids[#item_kids + 1] = ui.icon(item.icon, { size = 20, color = fg })
+                item_kids[#item_kids + 1] = common.render_icon(theme, item.icon, 20, fg)
             end
             item_kids[#item_kids + 1] = ui.text(item.label or "", {
                 font_size = tspec.size,
@@ -596,6 +596,10 @@ function inputs.fab_menu(theme: tokens.Theme, props: FabMenuProps?): ui.Node
     local toggle_r = ui.spring(key .. ":r", if expanded then 28 else 16, theme.motion.fast_spatial)
     local toggle_bg = if expanded then theme.colors.primary else theme.colors.primary_container
     local toggle_fg = if expanded then theme.colors.on_primary else theme.colors.on_primary_container
+    local toggle_icon: ui.Node = if expanded
+        then ui.text("x", { font_size = 22, color = toggle_fg, font = theme.font })
+        elseif p.icon then common.render_icon(theme, p.icon, 22, toggle_fg)
+        else ui.text("+", { font_size = 22, color = toggle_fg, font = theme.font })
     children[#children + 1] = ui.box({
         key = key .. ":fab",
         width = 56,
@@ -612,7 +616,7 @@ function inputs.fab_menu(theme: tokens.Theme, props: FabMenuProps?): ui.Node
                 p.on_toggle(not expanded)
             end
         end,
-    }, ui.text(if expanded then "x" else (p.icon or "+"), { font_size = 22, color = toggle_fg, font = theme.font }))
+    }, toggle_icon)
 
     return ui.column({ gap = 8, align = "end" }, children)
 end

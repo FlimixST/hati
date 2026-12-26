@@ -247,6 +247,13 @@ export type TextProps = StyleProps & {
     opacity: number?,
 }
 
+export type IconGlyph = {
+    glyph: string,
+    font: string?,
+}
+
+export type IconSource = string | IconGlyph
+
 export type IconProps = StyleProps & {
     key: string?,
     style: StyleProps?,
@@ -450,7 +457,7 @@ export type Ui = {
     scroll: (props: ScrollProps?, children: Children?) -> Node,
     virtual_list: <T>(props: VirtualListProps<T>) -> Node,
     text: (value: unknown, props: TextProps?) -> Node,
-    icon: (src: string, props: IconProps?) -> Node,
+    icon: (src: IconSource, props: IconProps?) -> Node,
     image: (src: string, props: ImageProps?, fallback: Children?) -> Node,
     window_preview: (target: WindowPreviewTarget, props: ImageProps?, fallback: Children?) -> Node,
     viewport: (scene: SceneRef, props: ViewportProps?, fallback: Children?) -> Node,

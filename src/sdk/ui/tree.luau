@@ -380,10 +380,30 @@ function tree.text(value: unknown, props: TextProps?): Node
     }
 end
 
-function tree.icon(src: string, props: IconProps?): Node
+export type IconGlyph = {
+    glyph: string,
+    font: string?,
+}
+export type IconSource = string | IconGlyph
+
+function tree.icon(src: IconSource, props: IconProps?): Node
     local p: IconProps = props or {}
     local size = p.size or 20
     local style = extract_style(p)
+    if type(src) == "table" then
+        return {
+            kind = "text",
+            key = p.key,
+            text = src.glyph,
+            font_size = size,
+            color = p.color or "#ffffff",
+            font = src.font,
+            text_align = "center",
+            opacity = p.opacity,
+            style = style,
+            children = {},
+        }
+    end
     if style.width == nil then style.width = size end
     if style.height == nil then style.height = size end
     return {

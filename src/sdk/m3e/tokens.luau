@@ -509,6 +509,7 @@ export type Theme = {
     state: typeof(tokens.state),
     font: string?,
     font_emphasized: string?,
+    icon_font: string?,
 }
 
 export type Shadow = {

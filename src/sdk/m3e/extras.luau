@@ -13,7 +13,7 @@ export type DrawerItem = {
     divider: boolean?,
     selected: boolean?,
     label: string?,
-    icon: string?,
+    icon: ui.IconSource?,
     badge: (number | string)?,
     on_click: (() -> ())?,
 }
@@ -129,7 +129,7 @@ function extras.navigation_drawer(theme: tokens.Theme, props: DrawerProps?): ui.
 
                 local row_kids: { ui.Node } = {}
                 if item.icon then
-                    row_kids[#row_kids + 1] = ui.icon(item.icon, { size = 22, color = fg })
+                    row_kids[#row_kids + 1] = common.render_icon(theme, item.icon, 22, fg)
                 end
                 row_kids[#row_kids + 1] = ui.text(item.label or "", {
                     flex_grow = 1,

@@ -12,7 +12,7 @@ export type SearchItem = {
     subtitle: string?,
     leading: ui.Node?,
     trailing: ui.Node?,
-    icon: string?,
+    icon: ui.IconSource?,
     height: number?,
     on_click: (() -> ())?,
 }
@@ -46,7 +46,7 @@ export type SearchBarProps = {
     input_border_color: ui.Color?,
     input_focus_border_color: ui.Color?,
     leading: ui.Node?,
-    leading_icon: string?,
+    leading_icon: ui.IconSource?,
     icon_size: number?,
     trailing: ui.Children?,
     show_clear: boolean?,
@@ -79,7 +79,7 @@ export type SearchViewProps<T> = {
     font: string?,
     font_size: number?,
     leading: ui.Node?,
-    leading_icon: string?,
+    leading_icon: ui.IconSource?,
     trailing: ui.Children?,
     chips: { ui.Node }?,
     footer: ui.Node?,
@@ -171,10 +171,12 @@ function search.search_bar(theme: tokens.Theme, props: SearchBarProps?): ui.Node
             on_click = p.on_back,
         }, ui.icon(BACK_SVG, { size = tokens.search_bar.icon_size, color = theme.colors.on_surface }))
     else
-        leading_node = ui.icon(p.leading_icon or SEARCH_SVG, {
-            size = p.icon_size or tokens.search_bar.icon_size,
-            color = if focused then theme.colors.primary else theme.colors.on_surface,
-        })
+        leading_node = common.render_icon(
+            theme,
+            p.leading_icon or SEARCH_SVG,
+            p.icon_size or tokens.search_bar.icon_size,
+            if focused then theme.colors.primary else theme.colors.on_surface
+        )
     end
 
     local input_node: ui.Node = input.canvas
@@ -294,6 +296,8 @@ local function default_result_row(
     local row_kids: { ui.Node } = {}
     if item.leading ~= nil then
         row_kids[#row_kids + 1] = item.leading
+    elseif type(item.icon) == "table" then
+        row_kids[#row_kids + 1] = common.render_icon(theme, item.icon, 24, fg)
     elseif type(item.icon) == "string" and #item.icon > 0 then
         row_kids[#row_kids + 1] = ui.icon(item.icon, {
             size = 24,

@@ -7,7 +7,7 @@ local common = require("@hati/m3e/common")
 export type MenuItemProps = {
     key: string?,
     label: string?,
-    icon: string?,
+    icon: ui.IconSource?,
     trailing_text: string?,
     selected: boolean?,
     disabled: boolean?,
@@ -34,7 +34,7 @@ export type DialogProps = {
     theme: tokens.Theme?,
     key: string?,
     open: boolean?,
-    icon: string?,
+    icon: ui.IconSource?,
     icon_color: ui.Color?,
     title: string?,
     title_font: string?,
@@ -112,7 +112,7 @@ function overlays.dialog(theme: tokens.Theme, props: DialogProps?): ui.Node?
                 align = "center",
                 gap = 12,
             }, {
-                ui.icon(p.icon, { size = 28, color = p.icon_color or theme.colors.secondary }),
+                common.render_icon(theme, p.icon, 28, p.icon_color or theme.colors.secondary),
                 ui.text(p.title, {
                     font_size = tspec.size,
                     line_height = tspec.line_height,
@@ -122,7 +122,7 @@ function overlays.dialog(theme: tokens.Theme, props: DialogProps?): ui.Node?
             })
         elseif p.icon then
             content_kids[#content_kids + 1] = ui.box({ align = "center" }, {
-                ui.icon(p.icon, { size = 28, color = p.icon_color or theme.colors.secondary }),
+                common.render_icon(theme, p.icon, 28, p.icon_color or theme.colors.secondary),
             })
         elseif p.title then
             content_kids[#content_kids + 1] = ui.text(p.title, {
@@ -274,7 +274,7 @@ function overlays.menu(theme: tokens.Theme, props: MenuProps?): ui.Node?
 
             local row_kids: { ui.Node } = {}
             if item.icon then
-                row_kids[#row_kids + 1] = ui.icon(item.icon, { size = 20, color = ic_c })
+                row_kids[#row_kids + 1] = common.render_icon(theme, item.icon, 20, ic_c)
             end
             row_kids[#row_kids + 1] = ui.text(item.label or "", {
                 flex_grow = 1,
