@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use rustix::event::epoll::EventFlags;
 use thiserror::Error;
 
+use crate::error_surface;
 use crate::platform::{
     PopupPlacement, SCALE_BASE, WaylandConnection, WaylandError, WindowEvent, WindowKind,
 };
@@ -70,7 +71,29 @@ pub fn run(options: RunOptions) -> Result<(), AppError> {
     rt.windows
         .borrow_mut()
         .set_outputs(&output_names, &output_scales, default_scale);
-    rt.load_file(&options.script_path)?;
+    let mut error_banner_active = false;
+    if let Err(err) = rt.load_file(&options.script_path) {
+        if error_surface::is_headless_stderr() {
+            let body = error_surface::format_error_body(&err.to_string());
+            if let Err(banner_err) =
+                error_surface::show_error_banner(&mut rt, "Config error", &body)
+            {
+                log::warn!("error banner failed: {banner_err}");
+                drop(rt);
+                host.shutdown();
+                let mut r = reactor.borrow_mut();
+                conn.borrow_mut().shutdown(&mut r);
+                return Err(err.into());
+            }
+            error_banner_active = true;
+        } else {
+            drop(rt);
+            host.shutdown();
+            let mut r = reactor.borrow_mut();
+            conn.borrow_mut().shutdown(&mut r);
+            return Err(err.into());
+        }
+    }
 
     let mut app = App {
         reactor: Rc::clone(&reactor),
@@ -78,6 +101,7 @@ pub fn run(options: RunOptions) -> Result<(), AppError> {
         conn: Rc::clone(&conn),
         rt,
         script_path: options.script_path,
+        error_banner_active,
         window_map: HashMap::new(),
         platform_to_ui: HashMap::new(),
         inotify: None,
@@ -118,6 +142,7 @@ struct App {
     conn: Rc<RefCell<WaylandConnection>>,
     rt: Runtime,
     script_path: String,
+    error_banner_active: bool,
     window_map: HashMap<usize, usize>,
     platform_to_ui: HashMap<usize, usize>,
     inotify: Option<Inotify>,
@@ -259,6 +284,7 @@ impl App {
             Ok(rt) => rt,
             Err(err) => {
                 log::warn!("script reload rejected: {err}");
+                self.surface_reload_error(&err.to_string());
                 return;
             }
         };
@@ -271,6 +297,7 @@ impl App {
             Ok(func) => func,
             Err(err) => {
                 log::warn!("script reload rejected: {err}");
+                self.surface_reload_error(&err.to_string());
                 return;
             }
         };
@@ -298,6 +325,8 @@ impl App {
             } else {
                 conn.stop_capture_streaming();
             }
+            drop(conn);
+            self.surface_reload_error(&err.to_string());
             return;
         }
 
@@ -306,10 +335,20 @@ impl App {
         let _ = self.conn.borrow_mut().drain_window_events();
         let old = std::mem::replace(&mut self.rt, next);
         drop(old);
+        self.error_banner_active = false;
 
         self.flush_commands();
         self.add_script_watches();
         log::info!("reloaded {}", self.script_path);
+    }
+
+    fn surface_reload_error(&mut self, raw_err: &str) {
+        let body = error_surface::format_error_body(raw_err);
+        if let Err(err) = error_surface::show_error_banner(&mut self.rt, "Reload failed", &body) {
+            log::warn!("error banner failed: {err}");
+            return;
+        }
+        self.flush_commands();
     }
 
     fn flush_commands(&mut self) {
@@ -385,6 +424,9 @@ impl App {
                         self.platform_to_ui.remove(&plat_id);
                         self.release_window_surface(index);
                         self.conn.borrow_mut().destroy_window(plat_id);
+                    }
+                    if self.error_banner_active && self.window_map.is_empty() {
+                        self.reactor.borrow_mut().set_running(false);
                     }
                 }
                 UiCommand::WindowStartMove { index } => {

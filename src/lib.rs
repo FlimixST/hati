@@ -1,4 +1,5 @@
 pub mod app;
+pub(crate) mod error_surface;
 pub mod gpu;
 pub mod platform;
 pub mod runtime;

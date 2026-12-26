@@ -269,8 +269,11 @@ impl Runtime {
         self.run_compiled_file(path, func)
     }
 
-    #[cfg(test)]
-    pub fn load_and_run_buffer(&mut self, source: &str, name: &str) -> Result<Value, RuntimeError> {
+    pub(crate) fn load_and_run_buffer(
+        &mut self,
+        source: &str,
+        name: &str,
+    ) -> Result<Value, RuntimeError> {
         let func = vm::load_chunk(&self.lua, source, name)?;
         let val: Value = func.call(())?;
         Ok(val)
@@ -1186,5 +1189,29 @@ end)
             assert!(!mgr.windows[0].dirty);
             assert!(mgr.windows[1].dirty);
         }
+    }
+
+    #[test]
+    fn error_banner_mounts_updates_in_place_and_dismisses_on_escape() {
+        use crate::error_surface;
+        use crate::platform::Modifiers;
+
+        let mut rt = test_runtime();
+        error_surface::show_error_banner(&mut rt, "Reload failed", "syntax error 1")
+            .expect("mount banner");
+
+        {
+            let mgr = rt.windows.borrow();
+            assert!(mgr.windows[0].active);
+            assert_eq!(mgr.count, 1);
+        }
+
+        // A second error updates the existing banner instead of spawning another window.
+        error_surface::show_error_banner(&mut rt, "Reload failed", "syntax error 2")
+            .expect("update banner");
+        assert_eq!(rt.windows.borrow().count, 1);
+
+        WindowManager::on_key(&rt.windows, &rt.lua, 0, "Escape", "", Modifiers::default());
+        assert!(!rt.windows.borrow().windows[0].active);
     }
 }
