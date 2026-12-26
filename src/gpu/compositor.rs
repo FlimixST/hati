@@ -92,7 +92,15 @@ impl Compositor {
         let w = width_px.clamp(1, max_dim);
         let h = height_px.clamp(1, max_dim);
         let target = match slot {
-            Some(existing) => existing,
+            Some(existing) => {
+                if existing.width_px != w || existing.height_px != h {
+                    // Drain in-flight presentation work before replacing the swapchain
+                    // so nvidia-drm releases old sync_file FDs instead of piling them up.
+                    dev.wait_idle();
+                    existing.resize(dev, w, h);
+                }
+                existing
+            }
             None => {
                 let config = SurfaceConfig {
                     width_px: w,
@@ -110,7 +118,6 @@ impl Compositor {
                 slot.insert(created)
             }
         };
-        target.resize(dev, w, h);
         Ok(target)
     }
 

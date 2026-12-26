@@ -434,15 +434,25 @@ impl PlatformWindow {
         self.surface.as_ref().map(Surface::wl_surface)
     }
 
-    pub fn scale_factor(&self) -> f64 {
+    pub fn effective_scale_num(&self) -> u32 {
         self.surface
             .as_ref()
-            .map(Surface::scale_factor)
-            .unwrap_or_else(|| f64::from(self.scale_num) / f64::from(SCALE_BASE))
+            .map(Surface::effective_scale_num)
+            .unwrap_or_else(|| {
+                if self.scale_num == 0 {
+                    SCALE_BASE
+                } else {
+                    self.scale_num
+                }
+            })
     }
 
-    pub fn set_viewport_destination(&self, width: i32, height: i32) {
-        if let Some(surface) = &self.surface {
+    pub fn scale_factor(&self) -> f64 {
+        f64::from(self.effective_scale_num()) / f64::from(SCALE_BASE)
+    }
+
+    pub fn set_viewport_destination(&mut self, width: i32, height: i32) {
+        if let Some(surface) = &mut self.surface {
             surface.set_viewport_destination(width, height);
         }
     }

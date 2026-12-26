@@ -1,7 +1,7 @@
 # TODO
 
 ## Bugs & Performance
-- [ ] Fix fractional scaling (`1.5x`) on dynamically created overlay windows (render at `1.0x` scale and misplace `anchor = { "bottom" }` surfaces like OSK and media controls) and check for swapchain/`sync_file` FD churn/leaks during fractional-scale reconfigure (`nvidia-drm` `EMFILE -24`).
+- [x] Fix fractional scaling (`1.5x`) on dynamically created overlay windows (render at `1.0x` scale and misplace `anchor = { "bottom" }` surfaces like OSK and media controls) and check for swapchain/`sync_file` FD churn/leaks during fractional-scale reconfigure (`nvidia-drm` `EMFILE -24`).
 - [ ] Fix hot-reload dropping `org.freedesktop.Notifications` on D-Bus (`notifications.start()` does not re-own the bus name after `.luau` reload, causing `notify-send` to hang).
 - [ ] Verify MMD model physics in `mani` (rigid bodies, joints, constraints, cloth/hair simulation stability).
 - [ ] Fix high GPU usage when application preview rendering is enabled.

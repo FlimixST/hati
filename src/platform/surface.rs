@@ -27,6 +27,7 @@ pub struct FrameCallbackData {
 pub struct Surface {
     surface: WlSurface,
     viewport: Option<WpViewport>,
+    viewport_size: Option<(i32, i32)>,
     fscale: Option<WpFractionalScaleV1>,
     frame_cb: Option<WlCallback>,
     pub scale_num: u32,
@@ -55,6 +56,7 @@ impl Surface {
         Self {
             surface,
             viewport,
+            viewport_size: None,
             fscale,
             frame_cb: None,
             scale_num: if initial_scale_num == 0 {
@@ -75,19 +77,25 @@ impl Surface {
         self.surface.id().as_ptr().cast()
     }
 
-    pub fn scale_factor(&self) -> f64 {
-        if self.viewport.is_none() {
-            return 1.0;
+    pub fn effective_scale_num(&self) -> u32 {
+        if self.viewport.is_none() || self.scale_num == 0 {
+            return SCALE_BASE;
         }
-        f64::from(self.scale_num) / f64::from(SCALE_BASE)
+        self.scale_num
     }
 
-    pub fn set_viewport_destination(&self, width: i32, height: i32) {
+    pub fn scale_factor(&self) -> f64 {
+        f64::from(self.effective_scale_num()) / f64::from(SCALE_BASE)
+    }
+
+    pub fn set_viewport_destination(&mut self, width: i32, height: i32) {
         if let Some(vp) = &self.viewport
             && width > 0
             && height > 0
+            && self.viewport_size != Some((width, height))
         {
             vp.set_destination(width, height);
+            self.viewport_size = Some((width, height));
         }
     }
 

@@ -71,6 +71,7 @@ pub struct UiWindow {
     pub surface_target: Option<SurfaceTarget>,
     pub backdrop_scene: Option<u32>,
     presented_scene_frame: u64,
+    render_retry_count: u8,
     pub on_press: Option<RegistryKey>,
     pub on_release: Option<RegistryKey>,
     pub on_move: Option<RegistryKey>,
@@ -102,6 +103,7 @@ impl UiWindow {
             surface_target: None,
             backdrop_scene: None,
             presented_scene_frame: 0,
+            render_retry_count: 0,
             on_press: None,
             on_release: None,
             on_move: None,
@@ -126,6 +128,7 @@ impl UiWindow {
         self.height = 0;
         self.dirty = false;
         self.pointer_down = false;
+        self.render_retry_count = 0;
         self.clear_callbacks();
     }
 
@@ -212,13 +215,24 @@ impl WindowManager {
         self.layout.clear_text_cache();
     }
 
-    pub fn set_window_surface(&mut self, index: usize, surface: Option<*mut c_void>) {
-        if let Some(win) = self.windows.get_mut(index) {
-            win.surface = surface;
-            if surface.is_none() {
-                win.surface_target = None;
-            }
+    pub fn set_window_surface(&mut self, index: usize, surface: Option<*mut c_void>) -> bool {
+        let Some(win) = self.windows.get_mut(index) else {
+            return false;
+        };
+        win.surface = surface;
+        if surface.is_none() {
+            win.render_retry_count = 0;
+            win.surface_target.take().is_some()
+        } else {
+            false
         }
+    }
+
+    pub fn window_scale_num(&self, index: usize) -> Option<u32> {
+        self.windows
+            .get(index)
+            .filter(|w| w.active)
+            .map(|w| w.scale_num)
     }
 
     fn wayland_display_ptr(&self) -> Option<*mut c_void> {
@@ -295,9 +309,12 @@ impl WindowManager {
         self.resolve_mut(id)
     }
 
-    pub fn set_outputs(&mut self, names: &[String], scales: &[u32]) {
+    pub fn set_outputs(&mut self, names: &[String], scales: &[u32], default_scale_num: u32) {
         self.outputs = names.to_vec();
         self.output_scales = scales.to_vec();
+        if default_scale_num != 0 {
+            self.scale_num = default_scale_num;
+        }
     }
 
     pub fn scale_for_output(&self, name: &str) -> u32 {
@@ -348,11 +365,14 @@ impl WindowManager {
         self.wake();
     }
 
-    pub fn reset_window_surface_target(&mut self, index: usize) {
-        if let Some(win) = self.windows.get_mut(index) {
-            win.surface_target = None;
-            win.dirty = true;
-        }
+    pub fn reset_window_surface_target(&mut self, index: usize) -> (bool, u8) {
+        let Some(win) = self.windows.get_mut(index) else {
+            return (false, 0);
+        };
+        let had_target = win.surface_target.take().is_some();
+        win.dirty = true;
+        win.render_retry_count = win.render_retry_count.saturating_add(1).min(6);
+        (had_target, win.render_retry_count)
     }
 
     pub fn has_frame_callback(&self, index: usize) -> bool {
@@ -452,6 +472,7 @@ impl WindowManager {
             comp.render_ui_with(target, ui_layer, None)?;
         }
         win.dirty = false;
+        win.render_retry_count = 0;
         Ok(())
     }
 
@@ -1187,6 +1208,7 @@ fn lua_new_window(
         surface_target: None,
         backdrop_scene: None,
         presented_scene_frame: 0,
+        render_retry_count: 0,
         on_press: read_hook(lua, &opts_tbl, "on_press")?,
         on_release: read_hook(lua, &opts_tbl, "on_release")?,
         on_move: read_hook(lua, &opts_tbl, "on_move")?,
@@ -1948,5 +1970,58 @@ mod tests {
             .collect();
 
         assert_eq!(deleted, vec![grandchild_idx, child_idx, parent_idx]);
+    }
+
+    #[test]
+    fn dynamic_overlay_inherits_updated_default_fractional_scale() {
+        let rt = crate::runtime::test_runtime();
+        let mgr = &rt.windows;
+        let lua = &rt.lua;
+        let native = WindowManager::create_native_table(Rc::clone(mgr), lua).expect("table");
+        lua.globals().set("native", native).expect("set");
+
+        mgr.borrow_mut()
+            .set_outputs(&["DP-1".to_string()], &[180], 180);
+
+        let (raw_id, initial_scale, seen): (i32, f64, Table) = lua
+            .load(
+                r#"
+                local seen = {}
+                local id, scale = assert(native.window({
+                    layer = "overlay",
+                    anchor = { "bottom" },
+                    width = 600,
+                    height = 240,
+                    on_scale = function(next_scale)
+                        seen.scale = next_scale
+                    end,
+                }))
+                return id, scale, seen
+                "#,
+            )
+            .eval()
+            .expect("eval");
+
+        let idx = WindowId::decode(raw_id).expect("decode").index as usize;
+        assert!((initial_scale - 1.5).abs() < 1e-6);
+        assert_eq!(mgr.borrow().window_scale_num(idx), Some(180));
+        assert_eq!(mgr.borrow().windows[idx].width, 900);
+        assert_eq!(mgr.borrow().windows[idx].height, 360);
+
+        mgr.borrow_mut().windows[idx].dirty = false;
+        WindowManager::on_scale(mgr, lua, idx, 240);
+        assert_eq!(mgr.borrow().window_scale_num(idx), Some(240));
+        assert!(mgr.borrow().windows[idx].dirty);
+        let updated_scale: f64 = seen.get("scale").expect("on_scale fired");
+        assert!((updated_scale - 2.0).abs() < 1e-6);
+
+        let mut last_count = 0;
+        for _ in 0..8 {
+            let (_, count) = mgr.borrow_mut().reset_window_surface_target(idx);
+            last_count = count;
+        }
+        assert_eq!(last_count, 6);
+        mgr.borrow_mut().set_window_surface(idx, None);
+        assert_eq!(mgr.borrow().windows[idx].render_retry_count, 0);
     }
 }

@@ -298,7 +298,14 @@ impl WaylandState {
         None
     }
 
+    fn supports_fractional_scale(&self) -> bool {
+        self.viewporter.is_some() && self.fractional_scale.is_some()
+    }
+
     fn scale_for_output(&self, output: Option<&WlOutput>) -> u32 {
+        if !self.supports_fractional_scale() {
+            return SCALE_BASE;
+        }
         match output {
             Some(target) => {
                 let target_id = target.id();
@@ -325,14 +332,30 @@ impl WaylandState {
                 let target_id = target.id();
                 for slot in self.outputs.iter_mut().flatten() {
                     if slot.handle.id() == target_id {
-                        slot.scale_num = scale_num;
+                        if slot.scale_num != scale_num {
+                            slot.scale_num = scale_num;
+                            self.scale_dirty = true;
+                        }
                         slot.has_fractional_scale = true;
                         return;
                     }
                 }
             }
             None => {
-                self.default_scale_num = scale_num;
+                if self.default_scale_num != scale_num {
+                    self.default_scale_num = scale_num;
+                    self.scale_dirty = true;
+                }
+                let mut active_outputs = self.outputs.iter_mut().flatten();
+                if let Some(single) = active_outputs.next()
+                    && active_outputs.next().is_none()
+                {
+                    if single.scale_num != scale_num {
+                        single.scale_num = scale_num;
+                        self.scale_dirty = true;
+                    }
+                    single.has_fractional_scale = true;
+                }
             }
         }
     }
@@ -647,10 +670,16 @@ impl WaylandConnection {
         parent_window_id: usize,
         placement: PopupPlacement,
     ) -> Result<(), WaylandError> {
-        let parent = self
-            .window(parent_window_id)
-            .and_then(|w| w.layer_surface.clone())
-            .ok_or(WaylandError::InvalidWindow("parent has no layer surface"))?;
+        let (parent, parent_scale) = {
+            let parent_win = self
+                .window(parent_window_id)
+                .ok_or(WaylandError::InvalidWindow("parent window not found"))?;
+            let layer = parent_win
+                .layer_surface
+                .clone()
+                .ok_or(WaylandError::InvalidWindow("parent has no layer surface"))?;
+            (layer, parent_win.effective_scale_num())
+        };
         let compositor = self
             .state
             .compositor
@@ -679,6 +708,7 @@ impl WaylandConnection {
         let win = self
             .window_mut(popup_id)
             .ok_or(WaylandError::InvalidWindow("popup window not found"))?;
+        win.scale_num = parent_scale;
         win.show_popup(&parent, placement, &env, &wm_base, &seat)
             .map_err(WaylandError::InvalidWindow)
     }
@@ -723,8 +753,8 @@ impl WaylandConnection {
         }
     }
 
-    pub fn set_window_viewport_destination(&self, window_id: usize, width: i32, height: i32) {
-        if let Some(win) = self.window(window_id) {
+    pub fn set_window_viewport_destination(&mut self, window_id: usize, width: i32, height: i32) {
+        if let Some(win) = self.window_mut(window_id) {
             win.set_viewport_destination(width, height);
         }
     }
@@ -909,16 +939,17 @@ impl WaylandConnection {
     }
 
     pub fn output_scales(&self) -> Vec<u32> {
+        let fractional = self.state.supports_fractional_scale();
         self.state
             .outputs
             .iter()
             .flatten()
-            .map(|o| o.scale_num)
+            .map(|o| if fractional { o.scale_num } else { SCALE_BASE })
             .collect()
     }
 
     pub fn default_scale_num(&self) -> u32 {
-        self.state.default_scale_num
+        self.state.scale_for_output(None)
     }
 
     pub fn take_outputs_dirty(&mut self) -> bool {
@@ -2144,20 +2175,20 @@ impl Dispatch<ZwlrLayerSurfaceV1, WindowUserData> for WaylandState {
                         return;
                     };
                     w
-                } else if win.width > 0 {
-                    win.width
-                } else {
+                } else if win.requested_width > 0 {
                     win.requested_width
+                } else {
+                    win.width
                 };
                 let resolved_h = if height != 0 {
                     let Ok(h) = i32::try_from(height) else {
                         return;
                     };
                     h
-                } else if win.height > 0 {
-                    win.height
-                } else {
+                } else if win.requested_height > 0 {
                     win.requested_height
+                } else {
+                    win.height
                 };
                 if resolved_w <= 0 || resolved_h <= 0 {
                     return;
