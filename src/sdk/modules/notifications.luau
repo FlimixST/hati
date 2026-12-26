@@ -161,7 +161,7 @@ local function start_daemon(): (boolean, string?)
                     body = body,
                     urgency = urgency,
                     actions = actions,
-                    timestamp = time.now(),
+                    timestamp = os.time(),
                     timeout_ms = timeout_ms,
                 }
 
@@ -239,6 +239,19 @@ end
 
 function notifications.set_dnd(enabled: boolean)
     dnd_sig:set(enabled == true)
+end
+
+function notifications.remove_history(id: number)
+    local removed = false
+    for i = #history_items, 1, -1 do
+        if history_items[i].id == id then
+            table.remove(history_items, i)
+            removed = true
+        end
+    end
+    if removed then
+        history_sig:set(table.clone(history_items))
+    end
 end
 
 function notifications.clear_history()

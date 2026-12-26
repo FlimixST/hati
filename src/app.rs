@@ -263,6 +263,7 @@ impl App {
 
         // Clear live bindings before running the new script so identical combos do not
         // collide on Wayland, but keep a snapshot to restore if the script fails at runtime.
+        let dbus_backup = self.rt.dbus.owned_names_snapshot();
         let (hotkey_backup, was_streaming) = {
             let mut conn = self.conn.borrow_mut();
             let backup = conn.hotkeys_mut().take_backup_and_clear();
@@ -273,6 +274,9 @@ impl App {
 
         if let Err(err) = next.run_compiled_file(&self.script_path, entry_fn) {
             log::warn!("script reload rejected: {err}");
+            // Drop the failed runtime first so any D-Bus names it claimed are released.
+            drop(next);
+            self.rt.dbus.restore_owned_names(dbus_backup);
             let mut conn = self.conn.borrow_mut();
             conn.restore_hotkeys(hotkey_backup);
             if was_streaming {

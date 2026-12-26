@@ -455,6 +455,119 @@ assert(win._tree._box.w == 320)
     }
 
     #[test]
+    #[ignore = "run under dbus-run-session with a private session bus"]
+    fn private_dbus_notifications_hot_reload() {
+        fn send_notify(summary: &'static str) -> std::thread::JoinHandle<u32> {
+            std::thread::spawn(move || {
+                let conn = zbus::blocking::Connection::session().expect("client session");
+                let reply = conn
+                    .call_method(
+                        Some("org.freedesktop.Notifications"),
+                        "/org/freedesktop/Notifications",
+                        Some("org.freedesktop.Notifications"),
+                        "Notify",
+                        &(
+                            "test-app",
+                            0u32,
+                            "",
+                            summary,
+                            "body",
+                            Vec::<&str>::new(),
+                            std::collections::HashMap::<&str, zbus::zvariant::Value<'_>>::new(),
+                            5000i32,
+                        ),
+                    )
+                    .expect("Notify call");
+                reply.body().deserialize::<u32>().expect("notify id")
+            })
+        }
+
+        let mut rt1 = test_runtime();
+        rt1.load_and_run_buffer(
+            r#"
+            local notifications = require("@hati/notifications")
+            local ok, err = notifications.start()
+            assert(ok, tostring(err))
+        "#,
+            "=notif rt1",
+        )
+        .unwrap();
+        run_reactor_for(&mut rt1, Duration::from_millis(100));
+
+        // Hot-reload takeover: rt2 claims the name while rt1 is alive, then rt1 drops.
+        let mut rt2 = test_runtime();
+        rt2.load_and_run_buffer(
+            r#"
+            notifications = require("@hati/notifications")
+            local ok, err = notifications.start()
+            assert(ok, tostring(err))
+        "#,
+            "=notif rt2",
+        )
+        .unwrap();
+        drop(rt1);
+
+        let h1 = send_notify("first");
+        let h2 = send_notify("second");
+        run_reactor_for(&mut rt2, Duration::from_millis(500));
+        let id1 = h1.join().expect("first notify");
+        let id2 = h2.join().expect("second notify");
+        assert!(id1 >= 1 && id2 >= 1 && id1 != id2);
+
+        rt2.load_and_run_buffer(
+            &format!(
+                r#"
+                local now = os.time()
+                local list = notifications.list:get()
+                assert(#list == 2, "expected 2 notifications, got " .. tostring(#list))
+                for _, item in ipairs(list) do
+                    assert(
+                        math.abs(item.timestamp - now) <= 5,
+                        "expected unix seconds timestamp, got " .. tostring(item.timestamp)
+                    )
+                end
+                notifications.remove_history({id1})
+                local hist = notifications.history:get()
+                assert(#hist == 1, "expected 1 history item, got " .. tostring(#hist))
+                assert(hist[1].id == {id2})
+            "#
+            ),
+            "=notif verify",
+        )
+        .unwrap();
+
+        // Failed hot-reload rollback: rt3 claims the name then errors; rt2 must re-own it.
+        let backup = rt2.dbus.owned_names_snapshot();
+        let mut rt3 = test_runtime();
+        let err = rt3.load_and_run_buffer(
+            r#"
+            local notifications = require("@hati/notifications")
+            local ok, err = notifications.start()
+            assert(ok, tostring(err))
+            error("simulated reload failure")
+        "#,
+            "=notif rt3",
+        );
+        assert!(err.is_err());
+        drop(rt3);
+        rt2.dbus.restore_owned_names(backup);
+
+        let h3 = send_notify("after rollback");
+        run_reactor_for(&mut rt2, Duration::from_millis(500));
+        let id3 = h3.join().expect("rollback notify");
+        assert!(id3 >= 1);
+        rt2.load_and_run_buffer(
+            r#"
+            local list = notifications.list:get()
+            assert(#list == 3, "expected 3 notifications after rollback, got " .. tostring(#list))
+            assert(list[1].summary == "after rollback")
+        "#,
+            "=notif rollback verify",
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn horizontal_scroll_and_virtual_list_clamp_offsets() {
         let mut rt = test_runtime();
         rt.load_and_run_buffer(

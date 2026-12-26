@@ -2,7 +2,7 @@
 
 ## Bugs & Performance
 - [x] Fix fractional scaling (`1.5x`) on dynamically created overlay windows (render at `1.0x` scale and misplace `anchor = { "bottom" }` surfaces like OSK and media controls) and check for swapchain/`sync_file` FD churn/leaks during fractional-scale reconfigure (`nvidia-drm` `EMFILE -24`).
-- [ ] Fix hot-reload dropping `org.freedesktop.Notifications` on D-Bus (`notifications.start()` does not re-own the bus name after `.luau` reload, causing `notify-send` to hang).
+- [x] Fix hot-reload dropping `org.freedesktop.Notifications` on D-Bus (`notifications.start()` does not re-own the bus name after `.luau` reload, causing `notify-send` to hang).
 - [ ] Verify MMD model physics in `mani` (rigid bodies, joints, constraints, cloth/hair simulation stability).
 - [ ] Fix high GPU usage when application preview rendering is enabled.
 - [ ] Profile idle power/CPU/GPU usage on static bars (verify zero unnecessary epoll wakeups).
@@ -16,8 +16,8 @@
 - [ ] Add Nix packaging (`flake.nix` with package, devShell, overlay, and Home Manager module).
 
 ## UX & Tooling
-- [ ] Store `Notification.timestamp` in Unix seconds (`os.time()`) instead of monotonic ms (`time.now()`).
-- [ ] Add per-item history removal to `@hati/notifications` (`remove_history(id)` or have `dismiss(id)` clear history).
+- [x] Store `Notification.timestamp` in Unix seconds (`os.time()`) instead of monotonic ms (`time.now()`).
+- [x] Add per-item history removal to `@hati/notifications` (`remove_history(id)` or have `dismiss(id)` clear history).
 - [ ] Add optional initial value to `ui.spring(key, target, spec, initial)` so entry animations do not need a 16ms launch timer.
 - [ ] Make `window:delete()` and `window:hide()` safe to call synchronously inside `render()` (removes `time.after(1, ...)` defers).
 - [ ] Allow `win:on("key", ...)` to intercept `Tab` before focus cycling (or support `focusable = false` on `m3e` buttons).

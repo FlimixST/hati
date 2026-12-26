@@ -29,6 +29,7 @@ export type Notifications = {
     dismiss_all: () -> (),
     invoke: (id: number, action_key: string) -> (),
     set_dnd: (enabled: boolean) -> (),
+    remove_history: (id: number) -> (),
     clear_history: () -> (),
 }
 

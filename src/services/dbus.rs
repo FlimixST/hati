@@ -11,6 +11,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounde
 use mlua::{Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value as LuaValue};
 use zbus::MatchRule;
 use zbus::blocking::{Connection, MessageIterator};
+use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::message::{Message, Type as MsgType};
 use zbus::zvariant::{
     Array, Dict, ObjectPath, Signature, Str, Structure, StructureBuilder, Value as ZValue,
@@ -127,6 +128,10 @@ enum BusCmd {
         reply: Sender<Result<(), String>>,
         cancelled: Arc<AtomicBool>,
     },
+    RestoreNames {
+        names: Vec<String>,
+        reply: Sender<()>,
+    },
     EmitSignal {
         path: String,
         interface: String,
@@ -213,6 +218,7 @@ struct BusHandle {
     matches: HashMap<u32, RegistryKey>,
     calls: HashMap<u64, RegistryKey>,
     exports: Vec<ExportEntry>,
+    owned_names: Vec<String>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -252,6 +258,7 @@ impl BusHandle {
                 matches: HashMap::new(),
                 calls: HashMap::new(),
                 exports: Vec::new(),
+                owned_names: Vec::new(),
                 thread: Some(worker),
             }),
             Ok(Err(err)) => {
@@ -292,6 +299,7 @@ impl BusHandle {
         self.matches.clear();
         self.calls.clear();
         self.exports.clear();
+        self.owned_names.clear();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -365,6 +373,11 @@ impl Drop for DbusInner {
             bus.shutdown();
         }
     }
+}
+
+/// Snapshot of D-Bus well-known names owned by a runtime, used to restore on reload failure.
+pub struct DbusOwnedNamesBackup {
+    entries: Vec<(BusKind, String)>,
 }
 
 /// D-Bus client and object server service backed by zbus worker threads.
@@ -562,6 +575,57 @@ impl DbusService {
         }
         if let Some(mut bus) = system {
             bus.shutdown();
+        }
+    }
+
+    pub fn owned_names_snapshot(&self) -> DbusOwnedNamesBackup {
+        let state = self.inner.borrow();
+        let mut entries = Vec::new();
+        for (kind, bus) in [
+            (BusKind::Session, state.session.as_ref()),
+            (BusKind::System, state.system.as_ref()),
+        ] {
+            if let Some(bus) = bus {
+                for name in &bus.owned_names {
+                    entries.push((kind, name.clone()));
+                }
+            }
+        }
+        DbusOwnedNamesBackup { entries }
+    }
+
+    pub fn restore_owned_names(&self, backup: DbusOwnedNamesBackup) {
+        if backup.entries.is_empty() {
+            return;
+        }
+        let mut by_kind: [(BusKind, Vec<String>); 2] = [
+            (BusKind::Session, Vec::new()),
+            (BusKind::System, Vec::new()),
+        ];
+        for (kind, name) in backup.entries {
+            match kind {
+                BusKind::Session => by_kind[0].1.push(name),
+                BusKind::System => by_kind[1].1.push(name),
+            }
+        }
+        for (kind, names) in by_kind {
+            if names.is_empty() {
+                continue;
+            }
+            let (reply_tx, reply_rx) = bounded(1);
+            let sent = {
+                let state = self.inner.borrow();
+                state.bus(kind).is_some_and(|bus| {
+                    bus.send_cmd(BusCmd::RestoreNames {
+                        names,
+                        reply: reply_tx,
+                    })
+                    .is_ok()
+                })
+            };
+            if sent {
+                let _ = reply_rx.recv_timeout(OWN_TIMEOUT);
+            }
         }
     }
 
@@ -857,7 +921,7 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                     return vm::nil_err(lua, "DbusClosed");
                 };
                 if let Err(err) = bus.send_cmd(BusCmd::OwnName {
-                    name,
+                    name: name.clone(),
                     reply: reply_tx,
                     cancelled: Arc::clone(&cancelled),
                 }) {
@@ -865,7 +929,14 @@ fn make_bus_table(lua: &Lua, inner: Rc<RefCell<DbusInner>>, kind: BusKind) -> Lu
                 }
             }
             match reply_rx.recv_timeout(OWN_TIMEOUT) {
-                Ok(Ok(())) => args::ok_bool(true),
+                Ok(Ok(())) => {
+                    if let Some(bus) = inner_c.borrow_mut().bus_mut(kind)
+                        && !bus.owned_names.iter().any(|existing| existing == &name)
+                    {
+                        bus.owned_names.push(name);
+                    }
+                    args::ok_bool(true)
+                }
                 Ok(Err(err)) => vm::nil_err(lua, err),
                 Err(_) => {
                     cancelled.store(true, Ordering::SeqCst);
@@ -1464,17 +1535,33 @@ fn run_bus_worker(
                 if cancelled.load(Ordering::SeqCst) {
                     continue;
                 }
-                let res = conn
-                    .request_name(name.as_str())
-                    .map(|_| {
-                        if cancelled.load(Ordering::SeqCst) {
-                            let _ = conn.release_name(name.as_str());
-                        } else {
-                            owned_names.push(name);
-                        }
-                    })
-                    .map_err(|_| "cannot own the bus name".to_string());
+                let res = request_bus_name(&conn, &name).map(|()| {
+                    if cancelled.load(Ordering::SeqCst) {
+                        let _ = conn.release_name(name.as_str());
+                    } else if !owned_names.iter().any(|existing| existing == &name) {
+                        owned_names.push(name);
+                    }
+                });
                 let _ = reply.try_send(res);
+            }
+            BusCmd::RestoreNames { names, reply } => {
+                let unique = conn.unique_name().map(|u| u.as_str().to_string());
+                for name in names {
+                    let already_owner = unique
+                        .as_deref()
+                        .is_some_and(|u| get_name_owner(&conn, &name).as_deref() == Some(u));
+                    if already_owner {
+                        continue;
+                    }
+                    // Clear any stale local zbus name state before re-requesting on the bus.
+                    let _ = conn.release_name(name.as_str());
+                    if let Err(err) = request_bus_name(&conn, &name) {
+                        log::warn!("dbus restore name {name}: {err}");
+                    } else if !owned_names.iter().any(|existing| existing == &name) {
+                        owned_names.push(name);
+                    }
+                }
+                let _ = reply.try_send(());
             }
             BusCmd::EmitSignal {
                 path,
@@ -1521,6 +1608,31 @@ fn run_bus_worker(
     if let Some(h) = reader {
         let _ = h.join();
     }
+}
+
+fn request_bus_name(conn: &Connection, name: &str) -> Result<(), String> {
+    let flags = RequestNameFlags::AllowReplacement
+        | RequestNameFlags::ReplaceExisting
+        | RequestNameFlags::DoNotQueue;
+    match conn.request_name_with_flags(name, flags) {
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(()),
+        Ok(RequestNameReply::Exists | RequestNameReply::InQueue) | Err(zbus::Error::NameTaken) => {
+            Err("bus name already owned".to_string())
+        }
+        Err(_) => Err("cannot own the bus name".to_string()),
+    }
+}
+
+fn get_name_owner(conn: &Connection, name: &str) -> Option<String> {
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "GetNameOwner",
+        &(name,),
+    )
+    .ok()
+    .and_then(|reply| reply.body().deserialize::<String>().ok())
 }
 
 fn update_name_owner(msg: &Message, shared: &SharedBusState) {
