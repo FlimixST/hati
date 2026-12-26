@@ -66,6 +66,7 @@ pub struct UiWindow {
     pub width: u32,
     pub height: u32,
     pub dirty: bool,
+    pub hidden: bool,
     pub pointer_down: bool,
     pub draw_list: Option<UiDrawList>,
     pub surface_target: Option<SurfaceTarget>,
@@ -98,6 +99,7 @@ impl UiWindow {
             width: 0,
             height: 0,
             dirty: false,
+            hidden: false,
             pointer_down: false,
             draw_list: None,
             surface_target: None,
@@ -127,6 +129,7 @@ impl UiWindow {
         self.width = 0;
         self.height = 0;
         self.dirty = false;
+        self.hidden = false;
         self.pointer_down = false;
         self.render_retry_count = 0;
         self.clear_callbacks();
@@ -386,7 +389,7 @@ impl WindowManager {
     }
 
     pub(crate) fn paint_deadline(&self, index: usize) -> Option<f64> {
-        let w = self.windows.get(index).filter(|w| w.active)?;
+        let w = self.windows.get(index).filter(|w| w.active && !w.hidden)?;
         if w.dirty {
             return Some(0.0);
         }
@@ -1203,6 +1206,7 @@ fn lua_new_window(
         width: pw,
         height: ph,
         dirty: true,
+        hidden: false,
         pointer_down: false,
         draw_list: Some(UiDrawList::new()),
         surface_target: None,
@@ -1418,6 +1422,7 @@ fn lua_popup_show(
     if win.popup.is_none() {
         return vm::nil_err(lua, "not a popup");
     }
+    win.hidden = false;
     let anchor = AnchorRect {
         x,
         y,
@@ -1450,6 +1455,8 @@ fn lua_popup_hide(
     if win.popup.is_none() {
         return vm::nil_err(lua, "not a popup");
     }
+    win.hidden = true;
+    win.dirty = false;
     mgr.push_command(UiCommand::PopupHide {
         index: id.index as usize,
     });

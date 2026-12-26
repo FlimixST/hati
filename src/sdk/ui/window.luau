@@ -48,6 +48,7 @@ type WindowData = {
     _hovered_key: string?, _hovered_keys: { [string]: boolean }, _pressed_key: string?,
     _pressed_button: string?, _focused_key: string?, _focus_visible: boolean,
     _dragging: boolean, _last_cursor: string, _waiting_images: boolean,
+    _in_render: boolean, _hidden_in_render: boolean,
     _user_frame: ((number, number) -> ())?, _user_key: ((string, string, Modifiers) -> ())?,
     _user_resize: ((number, number) -> ())?, _user_leave: (() -> ())?,
     _user_move: ((number, number) -> ())?, _user_scale: ((number) -> ())?,
@@ -204,7 +205,8 @@ local function sync_frame_hook(self: WindowInstance)
                 self:redraw()
             end
             if not self._handle then return end
-            if not self._needs_redraw
+            if self._frame_hooked
+                and not self._needs_redraw
                 and not self._has_active_springs
                 and not self._needs_clock
                 and not has_active_ripples(self)
@@ -251,6 +253,8 @@ function Window.redraw(self: WindowInstance): WindowInstance
         local render = self._render
         local root_node: Node? = nil
         local dispose: (() -> ())? = nil
+        self._in_render = true
+        self._hidden_in_render = false
         local ok_track, track_err = pcall(with_active, self, function()
             root_node, dispose = state.track(function()
                 return render(self)
@@ -259,9 +263,29 @@ function Window.redraw(self: WindowInstance): WindowInstance
             end)
         end)
 
+        self._in_render = false
         auto_id_counter = prev_counter
         if not ok_track then
+            self._hidden_in_render = false
             error(track_err, 0)
+        end
+        if not self._handle then
+            if dispose then dispose() end
+            return self
+        end
+        if self._hidden_in_render then
+            self._hidden_in_render = false
+            self._dispose_track = dispose
+            self._tree = nil
+            self._has_active_springs = false
+            self._needs_clock = false
+            self._needs_caret = false
+            self._needs_redraw = false
+            table.clear(self._ripples)
+            waiting_image_windows[self] = nil
+            stop_caret_timer(self)
+            sync_frame_hook(self)
+            return self
         end
         self._dispose_track = dispose
 
@@ -411,14 +435,29 @@ function Window:start_move()
 end
 
 function Window:show(x: number, y: number, w: number, h: number)
+    if not self._handle then return self end
+    self._hidden_in_render = false
     local ok, err = native.popup_show(self._handle, x, y, w, h)
     if not ok then error(err, 2) end
     return self
 end
 
 function Window:hide()
+    if not self._handle then return self end
     local ok, err = native.popup_hide(self._handle)
     if not ok then error(err, 2) end
+    if self._in_render then
+        self._hidden_in_render = true
+    else
+        self._has_active_springs = false
+        self._needs_clock = false
+        self._needs_caret = false
+        self._needs_redraw = false
+        table.clear(self._ripples)
+        waiting_image_windows[self] = nil
+        stop_caret_timer(self)
+        sync_frame_hook(self)
+    end
     return self
 end
 
@@ -481,6 +520,8 @@ function window_mod.create(options: Options?, render_fn: ((WindowInstance) -> No
         _caret_reset_ms = 0,
         _caret_timer = nil,
         _waiting_images = false,
+        _in_render = false,
+        _hidden_in_render = false,
         _needs_redraw = false,
         _clock_s = 0,
         _frame_hooked = false,
@@ -534,12 +575,12 @@ function window_mod.create(options: Options?, render_fn: ((WindowInstance) -> No
         sync_frame_hook(win)
     end
 
+    live_windows[win] = true
     if render_fn ~= nil then
         attach_input_handlers(win)
         win:redraw()
     end
 
-    live_windows[win] = true
     return win
 end
 
@@ -764,8 +805,10 @@ function window_mod.popup(parent: WindowInstance, options: Options?, render_fn: 
     opts.popup = true
     opts.parent = parent._handle
     local child = window_mod.create(opts, render_fn)
-    child._parent = parent
-    parent._children[child] = true
+    if child._handle then
+        child._parent = parent
+        parent._children[child] = true
+    end
     return child
 end
 

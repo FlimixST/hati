@@ -712,6 +712,116 @@ end
     }
 
     #[test]
+    fn window_delete_and_hide_inside_render_are_safe() {
+        let mut rt = test_runtime();
+
+        let source = r#"
+local state = require("@hati/state")
+local ui = require("@hati/ui")
+
+local should_delete = state.signal(false)
+local delete_renders = 0
+local del_win = ui.window({ width = 100, height = 50 }, function(w)
+    delete_renders += 1
+    if should_delete:get() then
+        w:delete()
+        return nil
+    end
+    return ui.box({ width = 100, height = 50 })
+end)
+
+local parent = ui.window({ width = 200, height = 60 }, function()
+    return ui.box({ width = 200, height = 60 })
+end)
+
+local popup_open = state.signal(true)
+local popup_renders = 0
+local pop = ui.popup(parent, { width = 120, height = 80 }, function(w)
+    popup_renders += 1
+    local open_now = popup_open:get()
+    local progress = ui.spring("pop_p", if open_now then 1 else 0, { damping = 1.0, stiffness = 500.0 }, 1)
+    if not open_now and progress < 0.05 then
+        w:hide()
+        return nil
+    end
+    return ui.box({ width = 120, height = 80 })
+end)
+
+return {
+    trigger_delete = function()
+        should_delete:set(true)
+    end,
+    bump_deleted_signal = function()
+        should_delete:set(false)
+        should_delete:set(true)
+    end,
+    close_popup = function()
+        popup_open:set(false)
+    end,
+    reopen_popup = function()
+        popup_open:set(true)
+        pop:show(10, 10, 20, 20)
+        pop:redraw()
+    end,
+    counts = function()
+        return delete_renders, popup_renders, del_win._handle ~= nil
+    end,
+}
+"#;
+
+        let val = rt
+            .load_and_run_buffer(source, "=render delete hide test")
+            .expect("render delete/hide script");
+        let tbl = val.as_table().expect("result table");
+        let trigger_delete: mlua::Function = tbl.get("trigger_delete").expect("trigger_delete");
+        let bump_deleted_signal: mlua::Function =
+            tbl.get("bump_deleted_signal").expect("bump_deleted_signal");
+        let close_popup: mlua::Function = tbl.get("close_popup").expect("close_popup");
+        let reopen_popup: mlua::Function = tbl.get("reopen_popup").expect("reopen_popup");
+        let counts: mlua::Function = tbl.get("counts").expect("counts");
+
+        trigger_delete.call::<()>(()).expect("trigger delete");
+        assert!(rt.windows.borrow().has_frame_callback(0));
+        WindowManager::on_frame(&rt.windows, &rt.lua, 0, 0.016);
+
+        assert!(!rt.windows.borrow().windows[0].active);
+        let (del_renders_after, _, has_handle): (i32, i32, bool) =
+            counts.call(()).expect("read counts");
+        assert_eq!(del_renders_after, 2);
+        assert!(!has_handle);
+
+        bump_deleted_signal
+            .call::<()>(())
+            .expect("bump signal after delete");
+        assert!(!rt.windows.borrow().has_frame_callback(0));
+
+        close_popup.call::<()>(()).expect("close popup");
+        let mut seconds = 0.016;
+        for _ in 0..180 {
+            if !rt.windows.borrow().has_frame_callback(2) {
+                break;
+            }
+            seconds += 0.016;
+            WindowManager::on_frame(&rt.windows, &rt.lua, 2, seconds);
+        }
+
+        {
+            let mgr = rt.windows.borrow();
+            assert!(mgr.windows[2].active);
+            assert!(mgr.windows[2].hidden);
+            assert!(!mgr.windows[2].dirty);
+            assert!(!mgr.has_frame_callback(2));
+        }
+
+        reopen_popup.call::<()>(()).expect("reopen popup");
+        {
+            let mgr = rt.windows.borrow();
+            assert!(!mgr.windows[2].hidden);
+            assert!(mgr.windows[2].dirty);
+        }
+    }
+
+    #[test]
     fn ipc_echo_and_chained_process_exec() {
         let mut rt = test_runtime();
 

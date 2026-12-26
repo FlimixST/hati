@@ -19,7 +19,7 @@
 - [x] Store `Notification.timestamp` in Unix seconds (`os.time()`) instead of monotonic ms (`time.now()`).
 - [x] Add per-item history removal to `@hati/notifications` (`remove_history(id)` or have `dismiss(id)` clear history).
 - [x] Add optional initial value to `ui.spring(key, target, spec, initial)` so entry animations do not need a 16ms launch timer.
-- [ ] Make `window:delete()` and `window:hide()` safe to call synchronously inside `render()` (removes `time.after(1, ...)` defers).
+- [x] Make `window:delete()` and `window:hide()` safe to call synchronously inside `render()` (removes `time.after(1, ...)` defers).
 - [ ] Allow `win:on("key", ...)` to intercept `Tab` before focus cycling (or support `focusable = false` on `m3e` buttons).
 - [ ] Add sub-rect Wayland `input_region` support to `ui.window` (removes manual pointer hit-testing in expanded overlays like dock).
 - [ ] Add path or concave-fillet primitives to `DrawCtx` (removes clipped thick-border ring workarounds).

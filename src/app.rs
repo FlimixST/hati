@@ -520,7 +520,7 @@ impl App {
                     .borrow()
                     .windows
                     .get(ui_idx)
-                    .is_some_and(|w| w.active && w.surface.is_some());
+                    .is_some_and(|w| w.active && !w.hidden && w.surface.is_some());
                 if !alive {
                     continue;
                 }
