@@ -7,6 +7,9 @@ use hati::app::{self, RunOptions};
 use hati::runtime::builtins::TYPE_FILES;
 use serde_json::{Map, Value};
 
+const DEFAULT_LOG_FILTER: &str =
+    "info,wgpu_hal=warn,wgpu_hal::vulkan::conv=error,wgpu_core=warn,naga=warn,usvg=error";
+
 const USAGE: &str = "\
 Usage:
   hati [options] [script.luau]
@@ -15,9 +18,10 @@ Usage:
   hati types [dir]
 
 Options:
-  --no-reload    Disable automatic reload on .luau file changes
-  -V, --version  Print version
-  -h, --help     Print this help
+  --no-reload          Disable automatic reload on .luau file changes
+  --log-level <level>  Set log level (off, error, warn, info, debug, trace)
+  -V, --version        Print version
+  -h, --help           Print this help
 
 If no script is given, hati loads $XDG_CONFIG_HOME/hati/main.luau
 or ~/.config/hati/main.luau.
@@ -207,6 +211,7 @@ fn init_project(dir: &Path, types_dir: &Path) -> Result<InitReport, String> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Run,
     Init,
@@ -214,28 +219,86 @@ enum Command {
     Types,
 }
 
-fn main() -> ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
-        "info,wgpu_hal=warn,wgpu_hal::vulkan::conv=error,wgpu_core=warn,naga=warn,usvg=error",
-    ))
-    .init();
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Version,
+    Execute {
+        command: Command,
+        hot_reload: bool,
+        log_level: Option<log::LevelFilter>,
+        path_arg: Option<String>,
+    },
+}
 
+fn parse_log_level(value: &str) -> Result<log::LevelFilter, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "off" => Ok(log::LevelFilter::Off),
+        "error" => Ok(log::LevelFilter::Error),
+        "warn" => Ok(log::LevelFilter::Warn),
+        "info" => Ok(log::LevelFilter::Info),
+        "debug" => Ok(log::LevelFilter::Debug),
+        "trace" => Ok(log::LevelFilter::Trace),
+        _ => Err(format!(
+            "invalid log level `{value}` (expected: off, error, warn, info, debug, trace)"
+        )),
+    }
+}
+
+fn log_filter_for_level(level: log::LevelFilter) -> &'static str {
+    match level {
+        log::LevelFilter::Off => "off",
+        log::LevelFilter::Error => "error",
+        log::LevelFilter::Warn => "warn,wgpu_hal::vulkan::conv=error,usvg=error",
+        log::LevelFilter::Info => DEFAULT_LOG_FILTER,
+        log::LevelFilter::Debug => {
+            "hati=debug,info,wgpu_hal=warn,wgpu_hal::vulkan::conv=error,wgpu_core=warn,naga=warn,usvg=error"
+        }
+        log::LevelFilter::Trace => {
+            "hati=trace,info,wgpu_hal=warn,wgpu_hal::vulkan::conv=error,wgpu_core=warn,naga=warn,usvg=error"
+        }
+    }
+}
+
+fn init_logging(level: Option<log::LevelFilter>) {
+    match level {
+        Some(lvl) => {
+            env_logger::Builder::new()
+                .parse_filters(log_filter_for_level(lvl))
+                .init();
+        }
+        None => {
+            env_logger::Builder::from_env(
+                env_logger::Env::default().default_filter_or(DEFAULT_LOG_FILTER),
+            )
+            .init();
+        }
+    }
+}
+
+fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Result<CliAction, Option<String>> {
     let mut command = Command::Run;
     let mut hot_reload = true;
+    let mut log_level: Option<log::LevelFilter> = None;
     let mut path_arg: Option<String> = None;
 
-    for arg in env::args().skip(1) {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if let Some(raw_level) = arg.strip_prefix("--log-level=") {
+            log_level = Some(parse_log_level(raw_level).map_err(Some)?);
+            continue;
+        }
         match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            "-V" | "--version" => {
-                println!("hati {}", hati::VERSION);
-                return ExitCode::SUCCESS;
-            }
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
             "--no-reload" => {
                 hot_reload = false;
+            }
+            "--log-level" => {
+                let Some(raw_level) = iter.next() else {
+                    return Err(Some("missing value for `--log-level`".to_owned()));
+                };
+                log_level = Some(parse_log_level(&raw_level).map_err(Some)?);
             }
             "init" if path_arg.is_none() && matches!(command, Command::Run) => {
                 command = Command::Init;
@@ -247,8 +310,7 @@ fn main() -> ExitCode {
                 command = Command::Types;
             }
             s if s.starts_with('-') || path_arg.is_some() => {
-                eprint!("{USAGE}");
-                return ExitCode::FAILURE;
+                return Err(None);
             }
             _ => {
                 path_arg = Some(arg);
@@ -257,9 +319,44 @@ fn main() -> ExitCode {
     }
 
     if !hot_reload && !matches!(command, Command::Run) {
-        eprint!("{USAGE}");
-        return ExitCode::FAILURE;
+        return Err(None);
     }
+
+    Ok(CliAction::Execute {
+        command,
+        hot_reload,
+        log_level,
+        path_arg,
+    })
+}
+
+fn main() -> ExitCode {
+    let (command, hot_reload, log_level, path_arg) = match parse_cli_args(env::args().skip(1)) {
+        Ok(CliAction::Help) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliAction::Version) => {
+            println!("hati {}", hati::VERSION);
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliAction::Execute {
+            command,
+            hot_reload,
+            log_level,
+            path_arg,
+        }) => (command, hot_reload, log_level, path_arg),
+        Err(Some(msg)) => {
+            eprintln!("{msg}\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+        Err(None) => {
+            eprint!("{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    init_logging(log_level);
 
     if matches!(command, Command::Init) {
         let Some(dir) = path_arg.map(PathBuf::from).or_else(default_config_dir) else {
@@ -389,5 +486,45 @@ mod tests {
         assert_eq!(merged["aliases"]["hati"], expected_alias.as_str());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_cli_args_handles_log_level_forms_and_rejects_invalid() {
+        let parsed = parse_cli_args(
+            ["--log-level", "DEBUG", "--no-reload", "shell.luau"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("separate flag");
+        assert_eq!(
+            parsed,
+            CliAction::Execute {
+                command: Command::Run,
+                hot_reload: false,
+                log_level: Some(log::LevelFilter::Debug),
+                path_arg: Some("shell.luau".to_owned()),
+            }
+        );
+
+        let eq_parsed = parse_cli_args(
+            ["--log-level=trace", "check", "shell.luau"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("equals flag");
+        assert_eq!(
+            eq_parsed,
+            CliAction::Execute {
+                command: Command::Check,
+                hot_reload: true,
+                log_level: Some(log::LevelFilter::Trace),
+                path_arg: Some("shell.luau".to_owned()),
+            }
+        );
+
+        assert!(parse_cli_args(["--log-level".to_owned()]).is_err());
+        assert!(parse_cli_args(["--log-level=verbose".to_owned()]).is_err());
+        assert!(log_filter_for_level(log::LevelFilter::Debug).contains("hati=debug"));
+        assert_eq!(log_filter_for_level(log::LevelFilter::Off), "off");
     }
 }
