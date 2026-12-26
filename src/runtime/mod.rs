@@ -651,6 +651,67 @@ return function() return clicks end
     }
 
     #[test]
+    fn spring_initial_value_animates_from_first_frame_and_settles() {
+        let mut rt = test_runtime();
+
+        let source = r#"
+local ui = require("@hati/ui")
+
+local entry_val = -1
+local anim_win = ui.window({ width = 120, height = 60 })
+anim_win:mount(function()
+    entry_val = ui.spring("entry", 1.0, { damping = 1.0, stiffness = 500.0 }, 0.0)
+    return ui.box({ width = 120, height = 60 })
+end)
+
+local settled_val = -1
+local default_val = -1
+local static_win = ui.window({ width = 120, height = 60 })
+static_win:mount(function()
+    settled_val = ui.spring("same", 1.0, nil, 1.0)
+    default_val = ui.spring("default", 0.5)
+    return ui.box({ width = 120, height = 60 })
+end)
+
+return function()
+    return entry_val, settled_val, default_val
+end
+"#;
+
+        let val = rt
+            .load_and_run_buffer(source, "=spring initial test")
+            .expect("spring script");
+        let read_vals = val.as_function().expect("getter function");
+
+        let (entry_0, settled_0, default_0): (f64, f64, f64) =
+            read_vals.call(()).expect("read initial spring values");
+        assert!((entry_0 - 0.0).abs() < 1e-6);
+        assert!((settled_0 - 1.0).abs() < 1e-6);
+        assert!((default_0 - 0.5).abs() < 1e-6);
+        assert!(rt.windows.borrow().has_frame_callback(0));
+        assert!(!rt.windows.borrow().has_frame_callback(1));
+
+        WindowManager::on_frame(&rt.windows, &rt.lua, 0, 0.016);
+        let (entry_1, _, _): (f64, f64, f64) =
+            read_vals.call(()).expect("read stepped spring value");
+        assert!(entry_1 > 0.0 && entry_1 < 1.0);
+
+        let mut seconds = 0.016;
+        for _ in 0..180 {
+            if !rt.windows.borrow().has_frame_callback(0) {
+                break;
+            }
+            seconds += 0.016;
+            WindowManager::on_frame(&rt.windows, &rt.lua, 0, seconds);
+        }
+
+        let (entry_final, _, _): (f64, f64, f64) =
+            read_vals.call(()).expect("read settled spring value");
+        assert!((entry_final - 1.0).abs() < 1e-6);
+        assert!(!rt.windows.borrow().has_frame_callback(0));
+    }
+
+    #[test]
     fn ipc_echo_and_chained_process_exec() {
         let mut rt = test_runtime();
 

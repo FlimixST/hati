@@ -206,23 +206,34 @@ function ui.cursor(shape: string)
     native.set_cursor(shape)
 end
 
-function ui.spring(key: string, target: number, spec: { damping: number, stiffness: number }?): number
+function ui.spring(
+    key: string,
+    target: number,
+    spec: { damping: number, stiffness: number }?,
+    initial: number?
+): number
     local win = window_mod.active()
     if not win then return target end
     local damping = if spec then spec.damping else 0.8
     local stiffness = if spec then spec.stiffness else 380.0
     local entry = win._springs[key]
     if not entry then
+        local start = if initial ~= nil then initial else target
+        local active = math.abs(start - target) > 1e-4
+        local value = if active then start else target
         win._springs[key] = {
-            value = target,
+            value = value,
             velocity = 0,
             target = target,
             damping = damping,
             stiffness = stiffness,
-            active = false,
+            active = active,
             seen = true,
         }
-        return target
+        if active then
+            win._has_active_springs = true
+        end
+        return value
     end
     entry.seen = true
     entry.damping = damping

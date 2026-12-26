@@ -438,7 +438,7 @@ export type Ui = {
     clock: () -> number,
     overlay: (node: Node?) -> (),
     cursor: (shape: CursorShape) -> (),
-    spring: (key: string, target: number, spec: SpringSpec?) -> number,
+    spring: (key: string, target: number, spec: SpringSpec?, initial: number?) -> number,
     local_state: <T>(key: string, initial: T) -> T,
     scroll_offset: (key: string) -> number,
     scroll_to: (key: string, offset: number) -> (),
