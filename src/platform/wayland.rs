@@ -100,7 +100,7 @@ use crate::platform::types::{
 };
 use crate::platform::window::{PlatformWindow, SurfaceEnv, WindowUserData};
 use crate::platform::wm_tracker::WmTracker;
-use crate::runtime::reactor::{FdToken, Reactor, TimerToken, Waker};
+use crate::runtime::reactor::{FdToken, Reactor, TimerToken};
 
 const CLIPBOARD_MAX_BYTES: usize = 4 * 1024 * 1024;
 const CLIPBOARD_RECV_TIMEOUT: Duration = Duration::from_millis(500);
@@ -172,7 +172,7 @@ struct RepeatInfo {
 
 /// Internal Wayland dispatch state owned by `WaylandConnection`.
 pub struct WaylandState {
-    waker: Waker,
+    needs_update: bool,
     pub(crate) compositor: Option<WlCompositor>,
     pub(crate) shm: Option<WlShm>,
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
@@ -219,9 +219,9 @@ pub struct WaylandState {
 }
 
 impl WaylandState {
-    fn new(waker: Waker) -> Self {
+    fn new() -> Self {
         Self {
-            waker,
+            needs_update: false,
             compositor: None,
             shm: None,
             dmabuf: None,
@@ -446,7 +446,7 @@ impl WaylandConnection {
             Connection::connect_to_env().map_err(|e| WaylandError::Connect(e.to_string()))?;
         let mut event_queue = conn.new_event_queue::<WaylandState>();
         let qh = event_queue.handle();
-        let mut state = WaylandState::new(reactor.waker());
+        let mut state = WaylandState::new();
         let registry = conn.display().get_registry(&qh, ());
 
         event_queue
@@ -500,7 +500,8 @@ impl WaylandConnection {
         self.fd_token
     }
 
-    pub fn prepare_wait(&mut self, reactor: &mut Reactor) -> Result<(), WaylandError> {
+    pub fn prepare_wait(&mut self, reactor: &mut Reactor) -> Result<bool, WaylandError> {
+        self.state.needs_update = false;
         self.sync_timers(reactor);
         loop {
             self.event_queue
@@ -515,7 +516,14 @@ impl WaylandConnection {
                 break;
             }
         }
-        Ok(())
+        let has_work = self.state.needs_update
+            || !self.state.window_events.is_empty()
+            || self.state.capture.dirty
+            || self.state.wm.dirty
+            || self.state.outputs_dirty
+            || self.state.scale_dirty;
+        self.state.needs_update = false;
+        Ok(has_work)
     }
 
     pub fn cancel_read(&mut self) {
@@ -2221,11 +2229,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, WindowUserData> for WaylandState {
                         height: resolved_h,
                     });
                 }
-                state.waker.wake();
+                state.needs_update = true;
             }
             zwlr_layer_surface_v1::Event::Closed => {
                 state.push_window_event(WindowEvent::Closed { window_id: win_id });
-                state.waker.wake();
+                state.needs_update = true;
             }
             _ => {}
         }
@@ -2256,7 +2264,7 @@ impl Dispatch<XdgSurface, WindowUserData> for WaylandState {
             if win.width > 0 && win.height > 0 {
                 surface.set_window_geometry(0, 0, win.width, win.height);
             }
-            state.waker.wake();
+            state.needs_update = true;
         }
     }
 }
@@ -2305,11 +2313,11 @@ impl Dispatch<XdgToplevel, WindowUserData> for WaylandState {
                         height: new_h,
                     });
                 }
-                state.waker.wake();
+                state.needs_update = true;
             }
             xdg_toplevel::Event::Close => {
                 state.push_window_event(WindowEvent::Closed { window_id: win_id });
-                state.waker.wake();
+                state.needs_update = true;
             }
             _ => {}
         }
@@ -2352,7 +2360,7 @@ impl Dispatch<XdgPopup, WindowUserData> for WaylandState {
                         height,
                     });
                 }
-                state.waker.wake();
+                state.needs_update = true;
             }
             xdg_popup::Event::PopupDone => {
                 win.configured = false;
@@ -2364,7 +2372,7 @@ impl Dispatch<XdgPopup, WindowUserData> for WaylandState {
                     state.keyboard_focus = None;
                 }
                 state.push_window_event(WindowEvent::PopupDone { window_id: win_id });
-                state.waker.wake();
+                state.needs_update = true;
             }
             _ => {}
         }
@@ -2409,7 +2417,7 @@ impl Dispatch<WpFractionalScaleV1, SurfaceScaleData> for WaylandState {
             window_id: win_id,
             scale_num: scale,
         });
-        state.waker.wake();
+        state.needs_update = true;
     }
 }
 
@@ -2428,7 +2436,7 @@ impl Dispatch<WlCallback, FrameCallbackData> for WaylandState {
             && surface.matches_frame_callback(cb)
         {
             surface.clear_frame_callback();
-            state.waker.wake();
+            state.needs_update = true;
         }
     }
 }
@@ -2595,7 +2603,7 @@ impl Dispatch<HyprlandGlobalShortcutV1, HotkeySlotData> for WaylandState {
         _: &QueueHandle<Self>,
     ) {
         state.hotkeys.on_hyprland_event(data.0, event);
-        state.waker.wake();
+        state.needs_update = true;
     }
 }
 
@@ -2609,7 +2617,7 @@ impl Dispatch<XxHotkeyV1, HotkeySlotData> for WaylandState {
         _: &QueueHandle<Self>,
     ) {
         state.hotkeys.on_xx_event(data.0, event);
-        state.waker.wake();
+        state.needs_update = true;
     }
 }
 

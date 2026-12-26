@@ -71,6 +71,7 @@ pub struct UiWindow {
     pub width: u32,
     pub height: u32,
     pub dirty: bool,
+    pub uses_svg: bool,
     pub hidden: bool,
     pub pointer_down: bool,
     pub draw_list: Option<UiDrawList>,
@@ -104,6 +105,7 @@ impl UiWindow {
             width: 0,
             height: 0,
             dirty: false,
+            uses_svg: false,
             hidden: false,
             pointer_down: false,
             draw_list: None,
@@ -134,6 +136,7 @@ impl UiWindow {
         self.width = 0;
         self.height = 0;
         self.dirty = false;
+        self.uses_svg = false;
         self.hidden = false;
         self.pointer_down = false;
         self.render_retry_count = 0;
@@ -254,8 +257,8 @@ impl WindowManager {
         self.wayland_display_ptr().is_some()
     }
 
-    pub fn wake(&self) {
-        self.assets.borrow().waker().wake();
+    pub fn has_pending_commands(&self) -> bool {
+        !self.commands.is_empty()
     }
 
     pub fn drain_commands(&mut self) -> Vec<UiCommand> {
@@ -271,9 +274,9 @@ impl WindowManager {
         }
     }
 
-    pub fn mark_all_windows_dirty(&mut self) {
+    pub fn mark_svg_windows_dirty(&mut self) {
         for win in &mut self.windows[..self.count] {
-            if win.active {
+            if win.active && win.uses_svg {
                 win.dirty = true;
             }
         }
@@ -370,7 +373,6 @@ impl WindowManager {
             return;
         }
         self.delete_window_recursive(index);
-        self.wake();
     }
 
     pub fn reset_window_surface_target(&mut self, index: usize) -> (bool, u8) {
@@ -1257,6 +1259,7 @@ fn lua_new_window(
         width: pw,
         height: ph,
         dirty: true,
+        uses_svg: false,
         hidden: false,
         pointer_down: false,
         draw_list: Some(UiDrawList::new()),
@@ -1285,7 +1288,6 @@ fn lua_new_window(
         options: cmd_options,
         popup,
     });
-    mgr.wake();
 
     let win_id = WindowId {
         index: pos as u16,
@@ -1344,7 +1346,6 @@ fn lua_window_scene(
     win.backdrop_scene = scene_opt;
     win.presented_scene_frame = 0;
     win.dirty = true;
-    mgr.wake();
     ok_bool(true)
 }
 
@@ -1383,7 +1384,6 @@ fn lua_window_margin(
         index: id.index as usize,
         options: opts,
     });
-    mgr.wake();
     ok_bool(true)
 }
 
@@ -1416,7 +1416,6 @@ fn lua_window_configure(
         index: id.index as usize,
         options: opts,
     });
-    mgr.wake();
     ok_bool(true)
 }
 
@@ -1454,7 +1453,6 @@ fn lua_window_input_region(
         input,
         rects: next,
     });
-    mgr.wake();
     ok_bool(true)
 }
 
@@ -1476,7 +1474,6 @@ fn lua_window_start_move(
     mgr.push_command(UiCommand::WindowStartMove {
         index: id.index as usize,
     });
-    mgr.wake();
     ok_bool(true)
 }
 
@@ -1522,7 +1519,6 @@ fn lua_popup_show(
         index: id.index as usize,
         anchor,
     });
-    mgr.wake();
     ok_bool(true)
 }
 
@@ -1549,7 +1545,6 @@ fn lua_popup_hide(
     mgr.push_command(UiCommand::PopupHide {
         index: id.index as usize,
     });
-    mgr.wake();
     ok_bool(true)
 }
 
@@ -1594,12 +1589,8 @@ fn lua_window_on(
         Some(f) => Some(lua.create_registry_value(f)?),
         None => None,
     };
-    let has_cb = next_cb.is_some();
     if let Some(old) = std::mem::replace(slot, next_cb) {
         let _ = lua.remove_registry_value(old);
-    }
-    if event == "frame" && has_cb {
-        mgr.wake();
     }
     ok_bool(true)
 }
@@ -1629,7 +1620,6 @@ fn lua_set_cursor(
     let shape = CursorShape::from_name(&name).unwrap_or(CursorShape::Default);
     let mut mgr = mgr_rc.borrow_mut();
     mgr.push_command(UiCommand::SetCursor(shape));
-    mgr.wake();
     ok_bool(true)
 }
 
@@ -1777,9 +1767,6 @@ fn lua_wl_wm_focus_workspace(
         .wayland
         .as_ref()
         .is_some_and(|c| c.borrow().wm_activate_workspace(&target));
-    if ok {
-        mgr.wake();
-    }
     ok_bool(ok)
 }
 
@@ -1796,9 +1783,6 @@ fn lua_wl_wm_focus_window(
         .wayland
         .as_ref()
         .is_some_and(|c| c.borrow().wm_activate_toplevel(id as u32));
-    if ok {
-        mgr.wake();
-    }
     ok_bool(ok)
 }
 
@@ -1815,9 +1799,6 @@ fn lua_wl_wm_close_window(
         .wayland
         .as_ref()
         .is_some_and(|c| c.borrow().wm_close_toplevel(id as u32));
-    if ok {
-        mgr.wake();
-    }
     ok_bool(ok)
 }
 

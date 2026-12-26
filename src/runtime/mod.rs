@@ -1131,4 +1131,60 @@ return function() return done, fail_err end
         let _ = std::fs::remove_dir_all(&runtime_dir);
         assert!(done, "hyprland wm assertions failed: {:?}", fail_err);
     }
+
+    #[test]
+    fn static_bar_has_zero_spurious_epoll_wakeups_and_svg_recycle_skips_non_svg_windows() {
+        let mut rt = test_runtime();
+
+        let source = r##"
+local ui = require("@hati/ui")
+
+ui.window({ width = 1920, height = 44 }, function()
+    return ui.row({ width = 1920, height = 44 }, {
+        ui.box({ width = 120, height = 24, background = "#222222" }),
+    })
+end)
+
+ui.window({ width = 100, height = 100 }, function()
+    return ui.icon('<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="#fff"/></svg>', {
+        width = 16,
+        height = 16,
+    })
+end)
+"##;
+
+        rt.load_and_run_buffer(source, "=static bar idle test")
+            .expect("static bar script");
+        rt.pump();
+
+        // Simulate initial paint completing on both windows.
+        {
+            let mut mgr = rt.windows.borrow_mut();
+            assert!(!mgr.windows[0].uses_svg);
+            assert!(mgr.windows[1].uses_svg);
+            mgr.windows[0].dirty = false;
+            mgr.windows[1].dirty = false;
+            assert!(mgr.paint_deadline(0).is_none());
+            assert!(mgr.paint_deadline(1).is_none());
+        }
+
+        // Main-thread window creation and painting must not leave a spurious wake in epoll.
+        let mut events = Vec::new();
+        rt.reactor
+            .borrow_mut()
+            .poll(Some(Duration::from_millis(5)), &mut events)
+            .expect("reactor poll");
+        assert!(
+            events.is_empty(),
+            "expected zero spurious epoll wakeups on static bar, got {events:?}"
+        );
+
+        // SVG atlas invalidation must only dirty windows that drew SVGs.
+        {
+            let mut mgr = rt.windows.borrow_mut();
+            mgr.mark_svg_windows_dirty();
+            assert!(!mgr.windows[0].dirty);
+            assert!(mgr.windows[1].dirty);
+        }
+    }
 }

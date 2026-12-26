@@ -55,7 +55,7 @@ type WindowData = {
     _needs_redraw: boolean, _clock_s: number, _frame_hooked: boolean, _last_frame_s: number?,
     _hovered_key: string?, _hovered_keys: { [string]: boolean }, _pressed_key: string?,
     _pressed_button: string?, _focused_key: string?, _focus_visible: boolean,
-    _dragging: boolean, _last_cursor: string, _waiting_images: boolean,
+    _dragging: boolean, _last_cursor: string, _waiting_images: boolean, _uses_svg: boolean,
     _in_render: boolean, _hidden_in_render: boolean,
     _user_frame: ((number, number) -> ())?, _user_key: ((string, string, Modifiers) -> boolean?)?,
     _user_resize: ((number, number) -> ())?, _user_leave: (() -> ())?,
@@ -75,9 +75,9 @@ local auto_id_counter = 0
 local waiting_image_windows: { [WindowInstance]: boolean } = {}
 local live_windows: { [WindowInstance]: boolean } = {}
 
-local function schedule_other_windows(except_win: WindowInstance?)
+local function schedule_other_svg_windows(except_win: WindowInstance?)
     for w in live_windows do
-        if w ~= except_win and w._handle and w._render then
+        if w ~= except_win and w._uses_svg and w._handle and w._render then
             w:schedule_redraw()
         end
     end
@@ -330,7 +330,7 @@ function Window.redraw(self: WindowInstance): WindowInstance
         local ok_clear, clear_info = native.window_clear(self._handle)
         if not ok_clear then error(clear_info, 2) end
         if clear_info == true then
-            schedule_other_windows(self)
+            schedule_other_svg_windows(self)
         end
         local bg = color.parse(self._options.background, { 0, 0, 0, 0 })
         if bg[4] > 0 then
@@ -349,10 +349,11 @@ function Window.redraw(self: WindowInstance): WindowInstance
         sync_frame_hook(self)
     end
 
-    local ok, paint_info = native.window_paint(self._handle)
+    local ok, paint_info, used_svg = native.window_paint(self._handle)
     if not ok then error(paint_info, 2) end
+    self._uses_svg = used_svg == true
     if paint_info == true then
-        schedule_other_windows(nil)
+        schedule_other_svg_windows(nil)
     end
     return self
 end
@@ -549,6 +550,7 @@ function window_mod.create(options: Options?, render_fn: ((WindowInstance) -> No
         _focus_visible = false,
         _dragging = false,
         _last_cursor = "default",
+        _uses_svg = false,
         _user_frame = opts.on_frame,
         _user_key = opts.on_key,
         _user_resize = opts.on_resize,

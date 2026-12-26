@@ -86,6 +86,8 @@ pub fn run(options: RunOptions) -> Result<(), AppError> {
         reload_at: None,
         start_time: Instant::now(),
         render_frame: 0,
+        render_stats: HashMap::new(),
+        render_stats_last: None,
     };
 
     app.flush_commands();
@@ -98,6 +100,16 @@ pub fn run(options: RunOptions) -> Result<(), AppError> {
     let run_result = app.event_loop();
     app.teardown();
     run_result
+}
+
+#[derive(Default)]
+struct WindowRenderStats {
+    frames: u32,
+    width_px: u32,
+    height_px: u32,
+    quads: usize,
+    ext_views: usize,
+    backdrop: bool,
 }
 
 struct App {
@@ -114,6 +126,8 @@ struct App {
     reload_at: Option<Instant>,
     start_time: Instant,
     render_frame: u64,
+    render_stats: HashMap<usize, WindowRenderStats>,
+    render_stats_last: Option<Instant>,
 }
 
 impl App {
@@ -569,6 +583,29 @@ impl App {
             rendered_any = true;
             match res {
                 Ok(()) => {
+                    if log::log_enabled!(log::Level::Debug) {
+                        let (quads, ext_views, has_backdrop) = {
+                            let wm = self.rt.windows.borrow();
+                            wm.windows
+                                .get(ui_idx)
+                                .map(|w| {
+                                    let (q, e) = w
+                                        .draw_list
+                                        .as_ref()
+                                        .map(|dl| (dl.slice().len(), dl.external_views.len()))
+                                        .unwrap_or((0, 0));
+                                    (q, e, w.backdrop_scene.is_some())
+                                })
+                                .unwrap_or((0, 0, false))
+                        };
+                        let entry = self.render_stats.entry(ui_idx).or_default();
+                        entry.frames = entry.frames.saturating_add(1);
+                        entry.width_px = pw;
+                        entry.height_px = ph;
+                        entry.quads = quads;
+                        entry.ext_views = ext_views;
+                        entry.backdrop = has_backdrop;
+                    }
                     self.conn
                         .borrow_mut()
                         .capture_mut()
@@ -595,7 +632,42 @@ impl App {
         if rendered_any && let Some(dev) = self.host.compositor.borrow().device() {
             dev.device.poll(wgpu::Maintain::Poll);
         }
+        self.maybe_log_render_stats();
         next_paint
+    }
+
+    fn maybe_log_render_stats(&mut self) {
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed = match self.render_stats_last {
+            Some(prev) => now.saturating_duration_since(prev),
+            None => {
+                self.render_stats_last = Some(now);
+                return;
+            }
+        };
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        self.render_stats_last = Some(now);
+        if self.render_stats.is_empty() {
+            return;
+        }
+        let mut items: Vec<(usize, WindowRenderStats)> = self.render_stats.drain().collect();
+        items.sort_by_key(|(idx, _)| *idx);
+        for (ui_idx, st) in items {
+            log::debug!(
+                "render: win={ui_idx} size={}x{} frames={} quads={} ext_views={} backdrop={}",
+                st.width_px,
+                st.height_px,
+                st.frames,
+                st.quads,
+                st.ext_views,
+                st.backdrop,
+            );
+        }
     }
 
     fn update(&mut self) -> Result<Option<f64>, AppError> {
@@ -634,12 +706,44 @@ impl App {
         self.rt.pump();
         self.dispatch_wayland_events();
         self.flush_commands();
-        let next_paint = self.render_windows();
+        let mut next_paint = self.render_windows();
+        if self.rt.windows.borrow().has_pending_commands() {
+            self.flush_commands();
+        }
         self.conn.borrow_mut().pump_capture_streaming();
 
         let mut reactor = self.reactor.borrow_mut();
-        self.conn.borrow_mut().prepare_wait(&mut reactor)?;
+        let wl_pending = self.conn.borrow_mut().prepare_wait(&mut reactor)?;
+        if wl_pending || self.has_immediate_work() {
+            next_paint = Some(0.0);
+        }
         Ok(next_paint)
+    }
+
+    fn has_immediate_work(&self) -> bool {
+        let wm = self.rt.windows.borrow();
+        if wm.has_pending_commands() {
+            return true;
+        }
+        let now_s = self.start_time.elapsed().as_secs_f64();
+        let conn = self.conn.borrow();
+        for (&ui_idx, &plat_id) in &self.window_map {
+            let Some((mapped, configured, pending_frame, lw, lh, _)) =
+                window_render_state(&conn, plat_id)
+            else {
+                continue;
+            };
+            if !mapped || !configured || pending_frame || lw <= 0 || lh <= 0 {
+                continue;
+            }
+            if wm
+                .paint_deadline(ui_idx)
+                .is_some_and(|deadline| deadline <= now_s + 0.0005)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn event_loop(&mut self) -> Result<(), AppError> {

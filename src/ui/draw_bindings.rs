@@ -377,7 +377,7 @@ fn lua_window_svg(
     let svgs = assets.ensure_svgs();
 
     let mut mgr = mgr_rc.borrow_mut();
-    let Some((dl, s, _)) = resolve_target(&mut mgr, &args) else {
+    let Some((dl, s, win_idx)) = resolve_target(&mut mgr, &args) else {
         return vm::nil_err(lua, "invalid window");
     };
     let desc = IconDesc {
@@ -403,15 +403,23 @@ fn lua_window_svg(
             } else {
                 dl.add_svg_file(svgs, &src, desc)
             };
+            if let Some(idx) = win_idx
+                && let Some(win) = mgr.windows.get_mut(idx)
+            {
+                win.uses_svg = true;
+            }
             mgr.svg_atlas_reset = true;
-            // Invalidate all active windows because they share this SVG atlas.
-            mgr.mark_all_windows_dirty();
+            mgr.mark_svg_windows_dirty();
             if let Err(retry_err) = retry {
                 return vm::nil_err(lua, retry_err.to_string());
             }
         } else {
             return vm::nil_err(lua, err.to_string());
         }
+    } else if let Some(idx) = win_idx
+        && let Some(win) = mgr.windows.get_mut(idx)
+    {
+        win.uses_svg = true;
     }
     ok_bool(true)
 }
@@ -714,13 +722,18 @@ fn lua_window_clear(
 ) -> LuaResult<MultiValue> {
     let mut mgr = mgr_rc.borrow_mut();
     let assets_rc = Rc::clone(&mgr.assets);
-    let Some((dl, _, _)) = resolve_target(&mut mgr, &args) else {
+    let Some((dl, _, win_idx)) = resolve_target(&mut mgr, &args) else {
         return vm::nil_err(lua, "invalid window");
     };
     let recycled = assets_rc.borrow_mut().maybe_recycle_svgs();
     dl.clear();
+    if let Some(idx) = win_idx
+        && let Some(win) = mgr.windows.get_mut(idx)
+    {
+        win.uses_svg = false;
+    }
     if recycled {
-        mgr.mark_all_windows_dirty();
+        mgr.mark_svg_windows_dirty();
     }
     Ok(MultiValue::from_vec(vec![
         Value::Boolean(true),
@@ -741,11 +754,12 @@ fn lua_window_paint(
         return vm::nil_err(lua, "invalid window");
     };
     win.dirty = true;
+    let uses_svg = win.uses_svg;
     let reset = std::mem::take(&mut mgr.svg_atlas_reset);
-    mgr.wake();
     Ok(MultiValue::from_vec(vec![
         Value::Boolean(true),
         Value::Boolean(reset),
+        Value::Boolean(uses_svg),
     ]))
 }
 
