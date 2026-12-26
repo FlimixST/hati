@@ -408,6 +408,7 @@ fn lua_window_shader(
             view,
             width,
             height,
+            ..
         } = acquired
         {
             apply_fit(
@@ -623,6 +624,7 @@ fn lua_window_image(
     };
     let [r, g, b, a] = read_tint(&args, 7);
     let fit_opt = arg_str(&args, 11);
+    let blur = arg_f32(&args, 12).unwrap_or(0.0).max(0.0);
 
     let mut mgr = mgr_rc.borrow_mut();
     if !mgr.has_wayland_display() {
@@ -655,7 +657,15 @@ fn lua_window_image(
             view,
             width,
             height,
+            cache_key,
         } => {
+            let final_view = if blur > 0.0 {
+                let mut comp = comp_rc.borrow_mut();
+                comp.blur_image_cached(cache_key, &view, width, height, blur * s)
+                    .unwrap_or(view)
+            } else {
+                view
+            };
             let mut uv = [0.0f32, 0.0, 1.0, 1.0];
             apply_fit(
                 fit_opt.as_deref(),
@@ -669,7 +679,7 @@ fn lua_window_image(
             );
             let radii = read_radii(&args, 6, s);
             dl.add_external_texture(
-                view,
+                final_view,
                 uv,
                 IconDesc {
                     x: dx,
@@ -708,6 +718,7 @@ fn lua_window_preview(
     let title = arg_str(&args, 7).unwrap_or_default();
     let [r, g, b, a] = read_tint(&args, 9);
     let fit_opt = arg_str(&args, 13);
+    let blur = arg_f32(&args, 14).unwrap_or(0.0).max(0.0);
 
     let comp_rc = Rc::clone(&mgr_rc.borrow().compositor);
     let mut comp = comp_rc.borrow_mut();
@@ -751,9 +762,15 @@ fn lua_window_preview(
         &mut dw,
         &mut dh,
     );
+    let final_view = if blur > 0.0 {
+        comp.blur_image_transient(&preview.view, preview.width, preview.height, blur * s)
+            .unwrap_or(preview.view)
+    } else {
+        preview.view
+    };
     let radii = read_radii(&args, 8, s);
     dl.add_external_texture(
-        preview.view,
+        final_view,
         uv,
         IconDesc {
             x: dx,

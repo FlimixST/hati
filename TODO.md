@@ -23,7 +23,7 @@
 - [x] Allow `win:on("key", ...)` to intercept `Tab` before focus cycling (or support `focusable = false` on `m3e` buttons).
 - [x] Add sub-rect Wayland `input_region` support to `ui.window` (removes manual pointer hit-testing in expanded overlays like dock).
 - [x] Add path or concave-fillet primitives to `DrawCtx` (removes clipped thick-border ring workarounds).
-- [ ] Add built-in backdrop/image blur support in UI nodes (`ui.box` / `ui.image`).
+- [x] Add built-in image blur support in UI nodes (`ui.image`, `ctx:image`, `ui.window_preview`, `ctx:window_preview`).
 - [x] Add `glyph` and `font` support to `m3e.button_group` items (for icon fonts like Material Symbols alongside `icon`).
 - [x] Surface config and hot-reload errors via desktop notification or fallback banner when running outside a terminal.
 - [x] Add CLI `--log-level` flag for runtime diagnostics.

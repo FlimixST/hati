@@ -68,6 +68,7 @@ export type ImageOpts = {
     radius: Radii?,
     tint: Color?,
     fit: string?,
+    blur: number?,
 }
 export type ViewportOpts = {
     radius: Radii?,
@@ -505,7 +506,8 @@ function draw.create(handle: number): DrawCtx
             handle, x, y, w, h, path,
             radius,
             rgba[1], rgba[2], rgba[3], rgba[4] * opacity,
-            o.fit
+            o.fit,
+            o.blur
         )
         if ok then
             return true, false
@@ -533,7 +535,8 @@ function draw.create(handle: number): DrawCtx
             rgba[2],
             rgba[3],
             rgba[4] * opacity,
-            o.fit
+            o.fit,
+            o.blur
         )
         return ok and res == true
     end

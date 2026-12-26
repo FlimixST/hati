@@ -123,6 +123,7 @@ export type Node = {
     src: string?,
     tint: Color?,
     fit: ImageFit?,
+    blur: number?,
     target: WindowPreviewTarget?,
     scene: SceneRef?,
     draw: ((DrawCtx, Box) -> ())?,
@@ -273,6 +274,7 @@ export type ImageProps = StyleProps & {
     tint: Color?,
     radius: Radii?,
     fit: ImageFit?,
+    blur: number?,
     opacity: number?,
 }
 
@@ -338,11 +340,13 @@ export type DrawCtx = {
         radius: Radii?,
         tint: Color?,
         fit: ImageFit?,
+        blur: number?,
     }?) -> (boolean, boolean),
     window_preview: (self: DrawCtx, x: number, y: number, w: number, h: number, target: WindowPreviewTarget, opts: {
         radius: Radii?,
         tint: Color?,
         fit: ImageFit?,
+        blur: number?,
     }?) -> boolean,
     viewport: (self: DrawCtx, x: number, y: number, w: number, h: number, scene: SceneRef, opts: {
         radius: Radii?,

@@ -7,6 +7,8 @@ use mani::render2d::{UiRenderer, UiShaderError, UiShaderId};
 use mani::ui::UiLayer;
 use thiserror::Error;
 
+use crate::gpu::blur::BlurEngine;
+
 const OFFSCREEN_DIM_MAX: u32 = 8192;
 
 #[derive(Debug, Error)]
@@ -39,6 +41,7 @@ pub(crate) type LayerEncoder<'a> = dyn FnMut(
 pub struct Compositor {
     device: Option<Device>,
     ui_renderer: Option<UiRenderer>,
+    blur_engine: Option<BlurEngine>,
     ui_time_sec: f32,
 }
 
@@ -47,11 +50,13 @@ impl Compositor {
         Self {
             device: None,
             ui_renderer: None,
+            blur_engine: None,
             ui_time_sec: 0.0,
         }
     }
 
     pub fn shutdown(&mut self) {
+        self.blur_engine = None;
         self.ui_renderer = None;
         self.device = None;
     }
@@ -97,6 +102,31 @@ impl Compositor {
         self.ui_renderer
             .as_mut()
             .is_some_and(|ur| ur.unregister_shader(id))
+    }
+
+    pub fn blur_image_cached(
+        &mut self,
+        source_key: u64,
+        src_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        radius_px: f32,
+    ) -> Option<wgpu::TextureView> {
+        let dev = self.device.as_ref()?;
+        let engine = self.blur_engine.get_or_insert_with(|| BlurEngine::new(dev));
+        engine.blur_cached(dev, source_key, src_view, width, height, radius_px)
+    }
+
+    pub fn blur_image_transient(
+        &mut self,
+        src_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        radius_px: f32,
+    ) -> Option<wgpu::TextureView> {
+        let dev = self.device.as_ref()?;
+        let engine = self.blur_engine.get_or_insert_with(|| BlurEngine::new(dev));
+        engine.blur_transient(dev, src_view, width, height, radius_px)
     }
 
     /// Creates or resizes a Wayland presentation surface target.

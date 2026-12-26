@@ -96,6 +96,7 @@ export type Node = {
     src: string?,
     tint: Color?,
     fit: string?,
+    blur: number?,
     target: draw.WindowPreviewTarget?,
     scene: draw.SceneRef?,
     draw: ((draw.DrawCtx, Box) -> ())?,
@@ -166,6 +167,7 @@ export type ImageProps = Layout & {
     tint: Color?,
     radius: Radii?,
     fit: string?,
+    blur: number?,
     opacity: number?,
 }
 
@@ -427,6 +429,7 @@ function tree.image(src: string, props: ImageProps?, fallback: Children?): Node
         tint = p.tint or "#ffffff",
         radius = p.radius,
         fit = p.fit,
+        blur = p.blur,
         opacity = p.opacity,
         style = extract_style(p),
         children = normalize_children(fallback),
@@ -442,6 +445,7 @@ function tree.window_preview(target: draw.WindowPreviewTarget, props: ImageProps
         tint = p.tint or "#ffffff",
         radius = p.radius,
         fit = p.fit or "cover",
+        blur = p.blur,
         opacity = p.opacity,
         style = extract_style(p),
         children = normalize_children(fallback),
@@ -697,6 +701,7 @@ local function paint_node(
                 radius = node.radius,
                 tint = node.tint,
                 fit = node.fit,
+                blur = node.blur,
             })
             if loading then
                 win._waiting_images = true
@@ -707,6 +712,7 @@ local function paint_node(
                 radius = node.radius,
                 tint = node.tint,
                 fit = node.fit,
+                blur = node.blur,
             })
         elseif node.kind == "viewport" and node.scene then
             skip_children = ctx:viewport(bx0, by0, box.w, box.h, node.scene, {

@@ -57,6 +57,7 @@ struct MemoryPixmap {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
+    generation: u64,
     gpu: Option<PixmapTexture>,
 }
 
@@ -65,6 +66,7 @@ pub enum AcquireImageResult {
         view: wgpu::TextureView,
         width: u32,
         height: u32,
+        cache_key: u64,
     },
     Loading,
     Failed,
@@ -84,6 +86,7 @@ pub struct UiAssets {
     failed_images: HashSet<u64>,
     pixmaps: HashMap<String, MemoryPixmap>,
     pixmap_bytes: usize,
+    pixmap_gen: u64,
 }
 
 impl UiAssets {
@@ -104,6 +107,7 @@ impl UiAssets {
             failed_images: HashSet::new(),
             pixmaps: HashMap::new(),
             pixmap_bytes: 0,
+            pixmap_gen: 0,
         }
     }
 
@@ -234,6 +238,7 @@ impl UiAssets {
                 view: cached.view.clone(),
                 width: cached.width,
                 height: cached.height,
+                cache_key: key_hash,
             };
         }
         if self.failed_images.contains(&key_hash) {
@@ -358,6 +363,8 @@ impl UiAssets {
         let next_bytes = self.check_pixmap_budget(key, byte_count)?;
 
         self.pixmap_bytes = next_bytes;
+        self.pixmap_gen = self.pixmap_gen.wrapping_add(1);
+        let generation = self.pixmap_gen;
         // Replacing an existing entry drops its previous GPU texture immediately.
         self.pixmaps.insert(
             key.to_string(),
@@ -365,6 +372,7 @@ impl UiAssets {
                 width,
                 height,
                 pixels,
+                generation,
                 gpu: None,
             },
         );
@@ -428,10 +436,12 @@ impl UiAssets {
         let gpu = entry.gpu.get_or_insert_with(|| {
             upload_pixmap_texture(device, entry.width, entry.height, &entry.pixels)
         });
+        let cache_key = fnv1a_64(entry.generation, raw_path.as_bytes());
         AcquireImageResult::Ready {
             view: gpu.view.clone(),
             width: entry.width,
             height: entry.height,
+            cache_key,
         }
     }
 
