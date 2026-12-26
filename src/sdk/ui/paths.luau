@@ -1,5 +1,8 @@
 --!strict
 
+export type LineCap = "butt" | "round" | "square"
+export type LineJoin = "miter" | "round" | "bevel"
+
 local paths = {}
 local TWO_PI = math.pi * 2
 
@@ -48,6 +51,31 @@ function paths.arc(size: number, thickness: number, start: number, sweep: number
         parts[i + 1] = string.format(format, if i == 0 then "M" else "L", x, y)
     end
     return stroke(size, size, thickness, parts, precise)
+end
+
+function paths.path(
+    d: string,
+    vx: number,
+    vy: number,
+    vw: number,
+    vh: number,
+    fill: boolean,
+    stroke_width: number,
+    line_cap: LineCap,
+    line_join: LineJoin
+): string
+    local safe_d = string.gsub(d, '["<>]', "")
+    local fill_attr = if fill then "#ffffff" else "none"
+    if stroke_width > 0 then
+        return string.format(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="%.2f %.2f %.2f %.2f"><path d="%s" fill="%s" stroke="#ffffff" stroke-width="%.2f" stroke-linecap="%s" stroke-linejoin="%s"/></svg>',
+            vx, vy, vw, vh, safe_d, fill_attr, stroke_width, line_cap, line_join
+        )
+    end
+    return string.format(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="%.2f %.2f %.2f %.2f"><path d="%s" fill="%s" stroke="none"/></svg>',
+        vx, vy, vw, vh, safe_d, fill_attr
+    )
 end
 
 return paths

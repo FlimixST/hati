@@ -1,9 +1,11 @@
 use std::cell::RefCell;
 use std::fs;
+use std::io::Read;
 use std::rc::Rc;
 
 use mani::ui::{
-    ClipRect, GradientDesc, IconDesc, RectDesc, ShadowDesc, SvgCache, SvgError, UiDrawList, UiLayer,
+    ClipRect, GradientDesc, IconDesc, RectDesc, ShaderQuadDesc, ShadowDesc, SvgCache, SvgError,
+    UiDrawList, UiLayer,
 };
 use mlua::{Lua, MultiValue, Result as LuaResult, Table, Value};
 
@@ -14,6 +16,8 @@ use crate::ui::WindowId;
 use crate::ui::manager::{UiWindow, WindowManager};
 
 const OFFSCREEN_HANDLE: i32 = -1;
+const UI_SHADERS_MAX: usize = 256;
+const UI_SHADER_FILE_BYTES_MAX: u64 = 256 * 1024;
 
 pub fn register_draw_bindings(
     this: Rc<RefCell<WindowManager>>,
@@ -33,6 +37,7 @@ pub fn register_draw_bindings(
     bind!("window_rect", lua_window_rect);
     bind!("window_shadow", lua_window_shadow);
     bind!("window_gradient", lua_window_gradient);
+    bind!("window_shader", lua_window_shader);
     bind!("window_text", lua_window_text);
     bind!("window_svg", lua_window_svg);
     bind!("window_image", lua_window_image);
@@ -42,6 +47,8 @@ pub fn register_draw_bindings(
     bind!("window_pop_clip", lua_window_pop_clip);
     bind!("window_clear", lua_window_clear);
     bind!("window_paint", lua_window_paint);
+    bind!("ui_register_shader", lua_ui_register_shader);
+    bind!("ui_unregister_shader", lua_ui_unregister_shader);
     bind!("ui_load_font", lua_load_font);
     bind!("ui_measure_text", lua_measure_text);
     bind!("ui_extract_seed", lua_extract_seed);
@@ -252,6 +259,184 @@ fn lua_window_gradient(
         angle_rad: angle,
         radial,
         radii,
+    });
+    ok_bool(true)
+}
+
+fn read_vec4(args: &MultiValue, idx: usize) -> [f32; 4] {
+    let Some(Value::Table(tbl)) = args.get(idx) else {
+        return [0.0; 4];
+    };
+    let mut out = [0.0f32; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = match tbl.raw_get::<Value>(i + 1) {
+            Ok(Value::Number(n)) => {
+                let f = n as f32;
+                if f.is_finite() { f } else { 0.0 }
+            }
+            Ok(Value::Integer(n)) => n as f32,
+            _ => 0.0,
+        };
+    }
+    out
+}
+
+fn read_shader_file_bounded(path: &std::path::Path) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|err| format!("failed to read shader: {err}"))?;
+    let mut buf = Vec::new();
+    file.take(UI_SHADER_FILE_BYTES_MAX + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read shader: {err}"))?;
+    if buf.len() as u64 > UI_SHADER_FILE_BYTES_MAX {
+        return Err(format!(
+            "shader file exceeds {} bytes limit",
+            UI_SHADER_FILE_BYTES_MAX
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| format!("shader file is not valid utf-8: {err}"))
+}
+
+fn lua_ui_register_shader(
+    mgr_rc: &Rc<RefCell<WindowManager>>,
+    lua: &Lua,
+    args: MultiValue,
+) -> LuaResult<MultiValue> {
+    let Some(raw) = arg_str(&args, 0) else {
+        return vm::nil_err(lua, "expected WGSL source or file path");
+    };
+    let wgsl_source = if raw.contains('\n') || raw.contains("fn ") {
+        raw
+    } else {
+        let path = mgr_rc.borrow().assets.borrow().resolve_path(&raw);
+        match read_shader_file_bounded(&path) {
+            Ok(src) => src,
+            Err(err) => return vm::nil_err(lua, err),
+        }
+    };
+
+    if mgr_rc.borrow().ui_shaders.len() >= UI_SHADERS_MAX {
+        return vm::nil_err(
+            lua,
+            format!("maximum number of custom UI shaders ({UI_SHADERS_MAX}) reached"),
+        );
+    }
+
+    let comp_rc = Rc::clone(&mgr_rc.borrow().compositor);
+    let shader_id = match comp_rc.borrow_mut().register_ui_shader(&wgsl_source) {
+        Ok(id) => id,
+        Err(err) => return vm::nil_err(lua, err.to_string()),
+    };
+
+    let mut mgr = mgr_rc.borrow_mut();
+    let handle = mgr.next_ui_shader_handle;
+    mgr.next_ui_shader_handle = handle.checked_add(1).unwrap_or(1);
+    mgr.ui_shaders.insert(handle, shader_id);
+    Ok(MultiValue::from_vec(vec![Value::Integer(handle)]))
+}
+
+fn lua_ui_unregister_shader(
+    mgr_rc: &Rc<RefCell<WindowManager>>,
+    _lua: &Lua,
+    args: MultiValue,
+) -> LuaResult<MultiValue> {
+    let Some(handle) = arg_i32(&args, 0, 1, i32::MAX) else {
+        return ok_bool(false);
+    };
+    let removed = mgr_rc.borrow_mut().ui_shaders.remove(&handle);
+    let Some(shader_id) = removed else {
+        return ok_bool(false);
+    };
+    let comp_rc = Rc::clone(&mgr_rc.borrow().compositor);
+    let ok = comp_rc.borrow_mut().unregister_ui_shader(shader_id);
+    ok_bool(ok)
+}
+
+fn lua_window_shader(
+    mgr_rc: &Rc<RefCell<WindowManager>>,
+    lua: &Lua,
+    args: MultiValue,
+) -> LuaResult<MultiValue> {
+    let (x, y, w, h) = match read_rect(&args) {
+        Ok(rect) => rect,
+        Err(err) => return vm::nil_err(lua, err),
+    };
+    let Some(shader_handle) = arg_i32(&args, 5, 1, i32::MAX) else {
+        return vm::nil_err(lua, "invalid shader");
+    };
+    let r = arg_num(&args, 6).unwrap_or(255.0);
+    let g = arg_num(&args, 7).unwrap_or(255.0);
+    let b = arg_num(&args, 8).unwrap_or(255.0);
+    let a = arg_num(&args, 9).unwrap_or(255.0);
+    let params = read_vec4(&args, 11);
+    let extra = read_vec4(&args, 12);
+    let image_opt = arg_str(&args, 13);
+    let fit_opt = arg_str(&args, 14);
+
+    let mut mgr = mgr_rc.borrow_mut();
+    let Some(&shader_id) = mgr.ui_shaders.get(&shader_handle) else {
+        return vm::nil_err(lua, "invalid shader");
+    };
+    let assets_rc = Rc::clone(&mgr.assets);
+    let comp_rc = Rc::clone(&mgr.compositor);
+    let has_display = mgr.has_wayland_display();
+    let Some((dl, s, _)) = resolve_target(&mut mgr, &args) else {
+        return vm::nil_err(lua, "invalid window");
+    };
+
+    let mut dx = x * s;
+    let mut dy = y * s;
+    let mut dw = w * s;
+    let mut dh = h * s;
+    let mut uv = [0.0f32, 0.0, 1.0, 1.0];
+    let mut texture = None;
+
+    if let Some(path) = image_opt
+        && !path.is_empty()
+        && has_display
+    {
+        let req_max = dw.max(dh).clamp(1.0, 8192.0) as u32;
+        let acquired = if path.starts_with(PIXMAP_URI_PREFIX) {
+            let mut comp = comp_rc.borrow_mut();
+            match comp.ensure_device() {
+                Ok(dev) => assets_rc.borrow_mut().acquire_pixmap_gpu(dev, &path),
+                Err(_) => AcquireImageResult::Failed,
+            }
+        } else {
+            assets_rc.borrow_mut().acquire_image_gpu(&path, req_max)
+        };
+        if let AcquireImageResult::Ready {
+            view,
+            width,
+            height,
+        } = acquired
+        {
+            apply_fit(
+                fit_opt.as_deref(),
+                width,
+                height,
+                &mut uv,
+                &mut dx,
+                &mut dy,
+                &mut dw,
+                &mut dh,
+            );
+            texture = Some(view);
+        }
+    }
+
+    let radii = read_radii(&args, 10, s);
+    dl.add_shader_quad(ShaderQuadDesc {
+        x: dx,
+        y: dy,
+        w: dw,
+        h: dh,
+        shader_id,
+        color: rgba_norm(r, g, b, a),
+        extra,
+        radii,
+        params,
+        uv,
+        texture,
     });
     ok_bool(true)
 }

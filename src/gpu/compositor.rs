@@ -3,7 +3,7 @@ use std::sync::mpsc;
 
 use mani::core::surface::{AlphaMode, NativeSurface, PresentMode, SurfaceConfig};
 use mani::gpu::{Device, GpuError, SurfaceTarget};
-use mani::render2d::UiRenderer;
+use mani::render2d::{UiRenderer, UiShaderError, UiShaderId};
 use mani::ui::UiLayer;
 use thiserror::Error;
 
@@ -13,6 +13,8 @@ const OFFSCREEN_DIM_MAX: u32 = 8192;
 pub enum CompositorError {
     #[error("gpu error: {0}")]
     Gpu(#[from] GpuError),
+    #[error("{0}")]
+    UiShader(#[from] UiShaderError),
     #[error("invalid render dimensions")]
     InvalidDimensions,
     #[error("null native surface handle")]
@@ -37,6 +39,7 @@ pub(crate) type LayerEncoder<'a> = dyn FnMut(
 pub struct Compositor {
     device: Option<Device>,
     ui_renderer: Option<UiRenderer>,
+    ui_time_sec: f32,
 }
 
 impl Compositor {
@@ -44,6 +47,7 @@ impl Compositor {
         Self {
             device: None,
             ui_renderer: None,
+            ui_time_sec: 0.0,
         }
     }
 
@@ -68,8 +72,31 @@ impl Compositor {
             Some(ref dev) => dev,
             None => self.device.insert(Device::new()?),
         };
-        let ur = self.ui_renderer.get_or_insert_with(|| UiRenderer::new(dev));
+        let time_sec = self.ui_time_sec;
+        let ur = self.ui_renderer.get_or_insert_with(|| {
+            let mut renderer = UiRenderer::new(dev);
+            renderer.set_time(time_sec);
+            renderer
+        });
         Ok((dev, ur))
+    }
+
+    pub fn set_ui_time(&mut self, time_sec: f32) {
+        self.ui_time_sec = time_sec;
+        if let Some(ur) = self.ui_renderer.as_mut() {
+            ur.set_time(time_sec);
+        }
+    }
+
+    pub fn register_ui_shader(&mut self, wgsl_source: &str) -> Result<UiShaderId, CompositorError> {
+        let (dev, ur) = self.ensure_ui_renderer()?;
+        Ok(ur.register_shader(dev, wgsl_source)?)
+    }
+
+    pub fn unregister_ui_shader(&mut self, id: UiShaderId) -> bool {
+        self.ui_renderer
+            .as_mut()
+            .is_some_and(|ur| ur.unregister_shader(id))
     }
 
     /// Creates or resizes a Wayland presentation surface target.

@@ -20,6 +20,11 @@ export type IconGlyph = tree.IconGlyph
 export type IconSource = tree.IconSource
 export type InputRect = window_mod.InputRect
 export type DrawCtx = draw_mod.DrawCtx
+export type UiShader = draw_mod.UiShader
+export type ShaderOpts = draw_mod.ShaderOpts
+export type FilletCorner = draw_mod.FilletCorner
+export type LineCap = draw_mod.LineCap
+export type LineJoin = draw_mod.LineJoin
 export type Context<T> = { _default: T }
 export type Interaction = {
     hovered: boolean,
@@ -105,6 +110,7 @@ ui.canvas = tree.canvas
 
 ui.window = window_mod.create
 ui.popup = window_mod.popup
+ui.shader = draw_mod.shader
 ui.next_key = window_mod.next_key
 
 local context_stacks: { [unknown]: { unknown } } = {}

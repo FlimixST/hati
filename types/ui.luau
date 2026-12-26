@@ -26,6 +26,9 @@ export type CursorShape =
     | "col_resize"
     | "row_resize"
 export type ImageFit = "fill" | "contain" | "cover"
+export type FilletCorner = "top_left" | "top_right" | "bottom_left" | "bottom_right"
+export type LineCap = "butt" | "round" | "square"
+export type LineJoin = "miter" | "round" | "bevel"
 
 export type Box = {
     x: number,
@@ -277,6 +280,20 @@ export type ViewportProps = BoxProps & {
     tint: Color?,
 }
 
+export type UiShader = {
+    _id: number,
+    destroy: (self: UiShader) -> boolean,
+}
+
+export type ShaderOpts = {
+    color: Color?,
+    radius: Radii?,
+    params: { number }?,
+    extra: { number }?,
+    image: string?,
+    fit: ImageFit?,
+}
+
 export type DrawCtx = {
     rect: (self: DrawCtx, x: number, y: number, w: number, h: number, col: Color?, opts: {
         radius: Radii?,
@@ -303,6 +320,18 @@ export type DrawCtx = {
         phase: number?,
         thickness: number?,
     }?) -> (),
+    fillet: (self: DrawCtx, x: number, y: number, w: number, h: number, col: Color?, opts: {
+        corner: FilletCorner?,
+    }?) -> (),
+    path: (self: DrawCtx, x: number, y: number, w: number, h: number, d: string, col: Color?, opts: {
+        stroke_width: number?,
+        fill: boolean?,
+        line_cap: LineCap?,
+        line_join: LineJoin?,
+        view_box: { number }?,
+        radius: Radii?,
+    }?) -> (),
+    shader: (self: DrawCtx, x: number, y: number, w: number, h: number, shader: UiShader, opts: ShaderOpts?) -> (),
     text: (self: DrawCtx, x: number, y: number, value: string, size: number?, col: Color?, font: string?) -> (),
     svg: (self: DrawCtx, x: number, y: number, w: number, h: number, src: string, tint: Color?, radius: Radii?) -> (),
     image: (self: DrawCtx, x: number, y: number, w: number, h: number, path: string, opts: {
@@ -475,6 +504,7 @@ export type Ui = {
     canvas: (props: BoxProps?, draw_fn: (ctx: DrawCtx, box: Box) -> ()) -> Node,
     window: (options: WindowOptions?, render_fn: ((win: Window) -> Node?)?) -> Window,
     popup: (parent: Window, options: WindowOptions?, render_fn: ((win: Window) -> Node?)?) -> Window,
+    shader: (source_or_path: string) -> (UiShader?, string?),
     load_font: (path: string) -> (number?, string?),
     measure_text: (value: string, size: number?, font: string?) -> (number, number),
     outputs: () -> { string },

@@ -532,7 +532,7 @@ impl UiAssets {
         self.register_pixmap_owned(dst_uri, w, h, out)
     }
 
-    fn resolve_path(&self, raw_path: &str) -> PathBuf {
+    pub(crate) fn resolve_path(&self, raw_path: &str) -> PathBuf {
         Path::new(&self.base_dir).join(raw_path)
     }
 }

@@ -1214,4 +1214,101 @@ end)
         WindowManager::on_key(&rt.windows, &rt.lua, 0, "Escape", "", Modifiers::default());
         assert!(!rt.windows.borrow().windows[0].active);
     }
+
+    #[test]
+    fn draw_ctx_fillet_and_path_render_and_skip_degenerate_inputs() {
+        let mut rt = test_runtime();
+        let script = r##"
+local ui = require("@hati/ui")
+
+ui.window({
+    kind = "layer",
+    width = 160,
+    height = 80,
+}, function()
+    return ui.canvas({
+        width = 160,
+        height = 80,
+    }, function(ctx)
+        ctx:fillet(0, 0, 16, 16, "#111319", { corner = "top_left" })
+        ctx:fillet(16, 0, 16, 16, "#111319", { corner = "top_right" })
+        ctx:fillet(32, 0, 16, 16, "#111319", { corner = "bottom_left" })
+        ctx:fillet(48, 0, 16, 16, "#111319", { corner = "bottom_right" })
+        ctx:fillet(64, 0, 24, 12, "#111319", { corner = "top_left" })
+        ctx:fillet(0, 0, 0, 16, "#111319")
+
+        ctx:path(0, 24, 32, 32, "M4 28 L16 4 L28 28 Z", "#f28b82")
+        ctx:path(40, 24, 32, 32, "M4 16 Q16 4 28 16", "#a8c7fa", {
+            stroke_width = 2.5,
+            line_cap = "round",
+            line_join = "round",
+        })
+        ctx:path(80, 24, 48, 24, "M0 0 H24 V12 Z", "#ffffff", {
+            view_box = { 0, 0, 24, 12 },
+            radius = 4,
+        })
+        ctx:path(0, 0, 20, 20, "", "#ffffff")
+        ctx:path(0, 0, 0, 20, "M0 0 L10 10", "#ffffff")
+    end)
+end)
+"##;
+
+        rt.load_and_run_buffer(script, "=draw-ctx-primitives")
+            .expect("run draw_ctx primitives script");
+
+        let mgr = rt.windows.borrow();
+        let win = &mgr.windows[0];
+        assert!(win.active);
+        assert!(win.uses_svg);
+        let dl = win.draw_list.as_ref().expect("draw list");
+        assert_eq!(dl.slice().len(), 8);
+    }
+
+    #[test]
+    fn ui_shader_validation_and_gpu_primitives_bypass_svg_atlas() {
+        let mut rt = test_runtime();
+        let script = r##"
+local ui = require("@hati/ui")
+
+local bad, bad_err = ui.shader("fn ui_shader(in: UiShaderInput) -> vec4<f32> { return broken; }")
+assert(bad == nil, "invalid WGSL must fail")
+assert(type(bad_err) == "string" and #bad_err > 0, "invalid WGSL must return error message")
+
+local custom, custom_err = ui.shader([[
+fn ui_shader(in: UiShaderInput) -> vec4<f32> {
+    return vec4<f32>(in.uv.x, in.uv.y, in.params.x, in.color.a);
+}
+]])
+assert(custom ~= nil, custom_err or "custom shader must compile")
+
+ui.window({
+    kind = "layer",
+    width = 160,
+    height = 80,
+}, function()
+    return ui.canvas({
+        width = 160,
+        height = 80,
+    }, function(ctx)
+        ctx:fillet(0, 0, 24, 24, "#111319", { corner = "top_left" })
+        ctx:wave(28, 0, 60, 24, "#a8c7fa", { amplitude = 3, wavelength = 16, phase = 0.5, thickness = 3 })
+        ctx:arc(92, 0, 24, 24, "#f28b82", { start_angle = 0, sweep_angle = 3.14, thickness = 3, wave_amplitude = 1.5, wave_cycles = 6 })
+        ctx:shader(120, 0, 32, 32, custom, { color = "#ffffff", params = { 0.5, 0, 0, 0 } })
+    end)
+end)
+
+assert(custom:destroy() == true, "first destroy succeeds")
+assert(custom:destroy() == false, "second destroy returns false")
+"##;
+
+        rt.load_and_run_buffer(script, "=ui-shader-primitives")
+            .expect("run ui shader primitives script");
+
+        let mgr = rt.windows.borrow();
+        let win = &mgr.windows[0];
+        assert!(win.active);
+        assert!(!win.uses_svg);
+        let dl = win.draw_list.as_ref().expect("draw list");
+        assert_eq!(dl.slice().len(), 4);
+    }
 }

@@ -1,8 +1,10 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
 
 use mani::gpu::SurfaceTarget;
+use mani::render2d::UiShaderId;
 use mani::ui::{UiDrawList, UiLayer};
 use mlua::{Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Table, Value};
 
@@ -183,6 +185,8 @@ pub struct WindowManager {
     pub output_scales: Vec<u32>,
     pub offscreen_dl: Option<UiDrawList>,
     pub offscreen_scale: f32,
+    pub(super) ui_shaders: HashMap<i32, UiShaderId>,
+    pub(super) next_ui_shader_handle: i32,
     layout: LayoutEngine,
 }
 
@@ -218,6 +222,8 @@ impl WindowManager {
             output_scales: Vec::new(),
             offscreen_dl: None,
             offscreen_scale: 1.0,
+            ui_shaders: HashMap::new(),
+            next_ui_shader_handle: 1,
             layout: LayoutEngine::new(),
         }
     }
@@ -289,6 +295,12 @@ impl WindowManager {
         self.on_wl_capture_changed = None;
         self.on_wl_hotkeys_event = None;
         self.on_images_ready = None;
+        if !self.ui_shaders.is_empty() {
+            let mut comp = self.compositor.borrow_mut();
+            for (_, shader_id) in self.ui_shaders.drain() {
+                comp.unregister_ui_shader(shader_id);
+            }
+        }
         for win in &mut self.windows {
             if win.active {
                 win.close();
@@ -453,6 +465,7 @@ impl WindowManager {
         };
 
         let mut comp = self.compositor.borrow_mut();
+        comp.set_ui_time(now_s as f32);
         // SAFETY: Caller guarantees Wayland display and surface stay valid.
         let target =
             unsafe { comp.ensure_surface(&mut win.surface_target, display, surface, w, h)? };
