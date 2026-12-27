@@ -718,7 +718,8 @@ fn paint_input<P, C>(
     ctx.scene.pop_layer();
 }
 
-fn draw_fitted_image(
+/// Draws `image` fitted into `(pos, size)` with rounded-rect clipping and optional RGB tint.
+pub fn draw_fitted_image(
     scene: &mut vello::Scene,
     image: peniko::ImageData,
     pos: Vec2,

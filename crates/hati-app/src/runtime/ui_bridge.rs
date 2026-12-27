@@ -14,7 +14,7 @@ use hati_gfx::{
 use hati_ui::{
     Border, Color, CornerRadii, EventMask, Gradient, GradientKind, ImageFit, ImageProps,
     InputProps, LayoutBox, NodeId, NodeKind, NodeStyle, PreviewProps, Shadow, SvgProps, TextAlign,
-    TextProps, UiNode, UiTree, ViewportProps,
+    TextProps, UiNode, UiTree, ViewportProps, draw_fitted_image,
 };
 use hati_wayland::{
     AnchorRect, Anchors, InputMode, InputRect, Keyboard, Layer, Margins, PopupAlign,
@@ -256,6 +256,7 @@ pub enum CanvasCmd {
         y: f32,
         w: f32,
         h: f32,
+        fit: ImageFit,
         tint: Color,
         radius: CornerRadii,
     },
@@ -403,12 +404,13 @@ impl UserData for CanvasCtx {
             "image",
             |_, this, (path, opts): (mlua::String, Option<Table>)| {
                 let path = path.to_string_lossy();
-                let (x, y, w, h, tint, radius) = match opts {
+                let (x, y, w, h, fit, tint, radius) = match opts {
                     Some(t) => (
                         get_f32(&t, "x", 0.0),
                         get_f32(&t, "y", 0.0),
                         get_f32(&t, "width", get_f32(&t, "w", this.width)),
                         get_f32(&t, "height", get_f32(&t, "h", this.height)),
+                        parse_image_fit(t.get::<Option<String>>("fit").ok().flatten().as_deref()),
                         t.get::<Value>("tint")
                             .ok()
                             .and_then(|v| parse_color(&v))
@@ -423,6 +425,7 @@ impl UserData for CanvasCtx {
                         0.0,
                         this.width,
                         this.height,
+                        ImageFit::Contain,
                         Color::WHITE,
                         CornerRadii::ZERO,
                     ),
@@ -433,6 +436,7 @@ impl UserData for CanvasCtx {
                     y,
                     w,
                     h,
+                    fit,
                     tint,
                     radius,
                 });
@@ -764,6 +768,7 @@ pub fn replay_canvas_cmds(
                 y,
                 w,
                 h,
+                fit,
                 tint,
                 radius,
             } => {
@@ -785,39 +790,7 @@ pub fn replay_canvas_cmds(
                     && image.width > 0
                     && image.height > 0
                 {
-                    let alpha = tint.a.clamp(0.0, 1.0);
-                    if alpha <= 0.0 {
-                        continue;
-                    }
-                    let radii = radius.to_array();
-                    let sx = f64::from(size.x) / f64::from(image.width);
-                    let sy = f64::from(size.y) / f64::from(image.height);
-                    let transform =
-                        Affine::new([sx, 0.0, 0.0, sy, f64::from(pos.x), f64::from(pos.y)]);
-                    let rgb_tint = canvas_has_rgb_tint(*tint);
-                    let clip_shape = make_canvas_rrect(pos, size, radii);
-                    if rgb_tint {
-                        scene.push_layer(
-                            Fill::NonZero,
-                            peniko::BlendMode::default(),
-                            alpha,
-                            Affine::IDENTITY,
-                            &clip_shape,
-                        );
-                        scene.draw_image(&ImageBrush::new(image), transform);
-                        apply_canvas_rgb_tint_layer(scene, *tint, &clip_shape);
-                        scene.pop_layer();
-                    } else {
-                        let has_radii = radii.iter().any(|&r| r > 0.0);
-                        if has_radii {
-                            scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip_shape);
-                        }
-                        let brush = ImageBrush::new(image).with_alpha(alpha);
-                        scene.draw_image(&brush, transform);
-                        if has_radii {
-                            scene.pop_layer();
-                        }
-                    }
+                    draw_fitted_image(scene, image, pos, size, radius.to_array(), *fit, *tint);
                 }
             }
             CanvasCmd::Svg {

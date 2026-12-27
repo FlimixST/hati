@@ -14,7 +14,10 @@ pub use node::{
     EventMask, ImageProps, InputProps, LayoutBox, NodeId, NodeKind, PreviewProps, SvgProps,
     TextProps, UiError, UiNode, UiTree, ViewportProps,
 };
-pub use paint::{CanvasDrawer, NoopCanvasDrawer, NoopPreviewResolver, PreviewResolver, paint_tree};
+pub use paint::{
+    CanvasDrawer, NoopCanvasDrawer, NoopPreviewResolver, PreviewResolver, draw_fitted_image,
+    paint_tree,
+};
 pub use style::{
     Border, Color, CornerRadii, Gradient, GradientKind, ImageFit, NodeStyle, Shadow, TextAlign,
 };
