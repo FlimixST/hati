@@ -1,7 +1,7 @@
 //! MMD (PMX/VMD/VPD) character rig backed by `mani::mmd` (`MmdModel`, `MmdPlayer`, `MmdMythRig`,
 //! and `MmdToonMaterial`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -37,7 +37,7 @@ pub struct MmdCharacter {
     pub root_node: NodeHandle,
     pub submesh_nodes: Vec<NodeHandle>,
     last_visible: bool,
-    morph_geometry: Option<(GeometryHandle, Geometry)>,
+    morph_submeshes: Vec<(GeometryHandle, Geometry)>,
     vertex_morph_indices: Vec<usize>,
     last_vertex_morph_weights: Vec<f32>,
     pub material_handles: Vec<MaterialHandle>,
@@ -86,8 +86,23 @@ impl MmdCharacter {
             material_handles.push(handle);
         }
 
+        let vertex_morph_indices: Vec<usize> = model
+            .parsed()
+            .morphs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.vertex_offsets.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        let morphed_vertices: HashSet<u32> = vertex_morph_indices
+            .iter()
+            .flat_map(|&idx| model.parsed().morphs[idx].vertex_offsets.iter())
+            .map(|o| o.vertex_index)
+            .collect();
+        let raw_indices = &model.parsed().geometry.indices;
+
         let mut submesh_nodes = Vec::with_capacity(myth_asset.submeshes.len());
-        let mut morph_geometry = None;
+        let mut morph_submeshes = Vec::new();
         for (sub_idx, submesh) in myth_asset.submeshes.iter().enumerate() {
             let Some(geom) = myth_asset.submesh_geometry(sub_idx) else {
                 continue;
@@ -104,19 +119,17 @@ impl MmdCharacter {
             let child = scene.add_mesh_to_parent(mesh, root_node);
             scene.bind_skeleton(child, skeleton_key, BindMode::Attached);
             submesh_nodes.push(child);
-            if morph_geometry.is_none() {
-                morph_geometry = Some((geom_handle, geom));
+
+            let start = submesh.index_range.start as usize;
+            let end = submesh.index_range.end as usize;
+            let touches_morph = !morphed_vertices.is_empty()
+                && raw_indices
+                    .get(start..end)
+                    .is_some_and(|slice| slice.iter().any(|idx| morphed_vertices.contains(idx)));
+            if touches_morph {
+                morph_submeshes.push((geom_handle, geom));
             }
         }
-
-        let vertex_morph_indices: Vec<usize> = model
-            .parsed()
-            .morphs
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| !m.vertex_offsets.is_empty())
-            .map(|(i, _)| i)
-            .collect();
         let last_vertex_morph_weights = vec![0.0f32; vertex_morph_indices.len()];
 
         let name = if model.parsed().metadata.name.is_empty() {
@@ -140,7 +153,7 @@ impl MmdCharacter {
             root_node,
             submesh_nodes,
             last_visible: true,
-            morph_geometry,
+            morph_submeshes,
             vertex_morph_indices,
             last_vertex_morph_weights,
             material_handles,
@@ -355,12 +368,9 @@ impl MmdCharacter {
     }
 
     fn sync_vertex_morphs(&mut self, assets: &AssetServer) {
-        if self.vertex_morph_indices.is_empty() {
+        if self.vertex_morph_indices.is_empty() || self.morph_submeshes.is_empty() {
             return;
         }
-        let Some((first_handle, first_geom)) = self.morph_geometry.as_mut() else {
-            return;
-        };
 
         let weights = self.player.morph_weights();
         let mut changed = false;
@@ -379,13 +389,21 @@ impl MmdCharacter {
             return;
         }
 
-        // All submeshes share the same position BufferRef ID, so updating the first
-        // geometry uploads the shared GPU vertex buffer in place for every submesh.
-        self.rig
-            .sync_vertex_morphs(&self.model, &self.player, first_geom);
-        assets
-            .geometries
-            .update(*first_handle, clone_geometry(first_geom));
+        // Attribute::update_data uses Arc::make_mut (copy-on-write), so propagate the
+        // updated shared position attribute to every submesh touched by vertex morphs.
+        if let Some(((first_handle, first_geom), rest)) = self.morph_submeshes.split_first_mut() {
+            self.rig
+                .sync_vertex_morphs(&self.model, &self.player, first_geom);
+            assets
+                .geometries
+                .update(*first_handle, clone_geometry(first_geom));
+            if let Some(updated_pos) = first_geom.get_attribute("position").cloned() {
+                for (handle, geom) in rest.iter_mut() {
+                    geom.set_attribute("position", updated_pos.clone());
+                    assets.geometries.update(*handle, clone_geometry(geom));
+                }
+            }
+        }
     }
 }
 
