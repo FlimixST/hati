@@ -34,7 +34,9 @@ pub struct MmdCharacter {
     pub paused: bool,
     pub speed: f32,
     pub skeleton_key: SkeletonKey,
+    pub root_node: NodeHandle,
     pub submesh_nodes: Vec<NodeHandle>,
+    last_visible: bool,
     morph_geometry: Option<(GeometryHandle, Geometry)>,
     vertex_morph_indices: Vec<usize>,
     last_vertex_morph_weights: Vec<f32>,
@@ -135,7 +137,9 @@ impl MmdCharacter {
             paused: false,
             speed: 1.0,
             skeleton_key,
+            root_node,
             submesh_nodes,
+            last_visible: true,
             morph_geometry,
             vertex_morph_indices,
             last_vertex_morph_weights,
@@ -288,6 +292,7 @@ impl MmdCharacter {
         sun_direction: Vec3,
     ) -> Result<(), MmdError> {
         let mut evaluated = false;
+        let mut desired_visible = true;
         if let Some(clip_idx) = self.active_clip
             && let Some((_, clip)) = self.clips.get(clip_idx)
         {
@@ -309,9 +314,20 @@ impl MmdCharacter {
                 }
             }
             let frame = self.time_sec * MMD_FPS;
+            desired_visible = clip.sample_visible(frame);
             let step_dt = if self.paused { 0.0 } else { dt_sec.max(0.0) };
             self.player.evaluate_frame(clip, frame, step_dt)?;
             evaluated = true;
+        }
+
+        if desired_visible != self.last_visible {
+            self.last_visible = desired_visible;
+            // Myth extracts each mesh node's own visibility flag, so update
+            // both the root node and every submesh child together.
+            scene.edit_node(self.root_node).set_visible(desired_visible);
+            for &submesh_node in &self.submesh_nodes {
+                scene.edit_node(submesh_node).set_visible(desired_visible);
+            }
         }
 
         if evaluated || self.morph_dirty {
