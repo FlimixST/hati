@@ -34,6 +34,7 @@ struct BlitUniform {
     force_opaque: u32,
     _pad0: u32,
     _pad1: u32,
+    uv_rect: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: BlitUniform;
@@ -42,7 +43,8 @@ struct BlitUniform {
 
 @fragment
 fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
-    var c = textureSample(src_tex, src_sampler, in.uv);
+    let uv = mix(params.uv_rect.xy, params.uv_rect.zw, in.uv);
+    var c = textureSample(src_tex, src_sampler, uv);
     if (params.force_opaque != 0u) {
         c.a = 1.0;
     } else if (params.premultiply != 0u) {
@@ -59,9 +61,10 @@ struct BlitUniform {
     force_opaque: u32,
     _pad0: u32,
     _pad1: u32,
+    uv_rect: [f32; 4],
 }
 
-const _: () = assert!(size_of::<BlitUniform>() == 16);
+const _: () = assert!(size_of::<BlitUniform>() == 32);
 
 #[derive(Debug, Error)]
 pub enum CompositorError {
@@ -1043,6 +1046,7 @@ fn encode_composite_over(
         force_opaque: 0,
         _pad0: 0,
         _pad1: 0,
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
     })?;
     fullscreen.flush_uniforms(ctx);
     let tex_bg = fullscreen.create_texture_bind_group(ctx, src_view, SamplerKey::LINEAR_CLAMP);
@@ -1083,6 +1087,39 @@ pub fn encode_blit(
     premultiply: bool,
     force_opaque: bool,
 ) -> Result<(), CompositorError> {
+    encode_blit_uv(
+        ctx,
+        shaders,
+        fullscreen,
+        blit_shader,
+        encoder,
+        src_view,
+        dst_view,
+        dst_format,
+        premultiply,
+        force_opaque,
+        [0.0, 0.0, 1.0, 1.0],
+    )
+}
+
+/// Blits `src_view` into `dst_view` sampling the normalized `uv_rect` (`[min_u, min_v, max_u, max_v]`).
+///
+/// # Errors
+/// Returns [`CompositorError`] if pipeline creation or uniform staging fails.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_blit_uv(
+    ctx: &GpuContext,
+    shaders: &ShaderRegistry,
+    fullscreen: &mut FullscreenPass,
+    blit_shader: ShaderId,
+    encoder: &mut wgpu::CommandEncoder,
+    src_view: &wgpu::TextureView,
+    dst_view: &wgpu::TextureView,
+    dst_format: wgpu::TextureFormat,
+    premultiply: bool,
+    force_opaque: bool,
+    uv_rect: [f32; 4],
+) -> Result<(), CompositorError> {
     let pipeline =
         fullscreen.prepare_pipeline(ctx, shaders, blit_shader, dst_format, BlendMode::Opaque)?;
     let offset = fullscreen.push_uniform(&BlitUniform {
@@ -1090,6 +1127,7 @@ pub fn encode_blit(
         force_opaque: u32::from(force_opaque),
         _pad0: 0,
         _pad1: 0,
+        uv_rect,
     })?;
     fullscreen.flush_uniforms(ctx);
     let tex_bg = fullscreen.create_texture_bind_group(ctx, src_view, SamplerKey::LINEAR_CLAMP);

@@ -21,7 +21,8 @@ use thiserror::Error;
 use crate::fontconfig;
 use crate::palette::{self, PaletteError};
 
-const IMAGE_BUDGET_BYTES_MAX: usize = 32 * 1024 * 1024;
+const IMAGE_BUDGET_BYTES_MAX: usize = 24 * 1024 * 1024;
+const IMAGE_GPU_ENTRIES_MAX: usize = 4;
 const IMAGE_DATA_BUDGET_BYTES_MAX: usize = 48 * 1024 * 1024;
 const IMAGE_ENTRIES_MAX: usize = 256;
 const FAILED_IMAGES_MAX: usize = 2048;
@@ -192,7 +193,7 @@ impl UiAssets {
             loaded_font_specs: HashMap::new(),
             svg_trees: HashMap::new(),
             svg_path_trees: HashMap::new(),
-            image_cache: TextureCache::new(IMAGE_ENTRIES_MAX, IMAGE_BUDGET_BYTES_MAX),
+            image_cache: TextureCache::new(IMAGE_GPU_ENTRIES_MAX, IMAGE_BUDGET_BYTES_MAX),
             image_data_cache: HashMap::new(),
             image_data_bytes: 0,
             image_data_tick: 0,
@@ -470,6 +471,35 @@ impl UiAssets {
             LoadSubmitStatus::QueueFull => AcquireImageResult::Loading,
             LoadSubmitStatus::ShuttingDown => AcquireImageResult::Failed,
         }
+    }
+
+    /// Returns a cached GPU texture for `raw_path`, uploading from `image_data_cache` on demand.
+    ///
+    /// Used for full-window direct quad backdrops (such as wallpapers) so large images stay
+    /// out of Vello's square image atlas.
+    pub fn acquire_image_gpu(
+        &mut self,
+        ctx: &GpuContext,
+        raw_path: &str,
+        max_dim_px: u32,
+    ) -> Option<(wgpu::TextureView, u32, u32)> {
+        let (blob, width, height, cache_key) = match self.acquire_image(raw_path, max_dim_px) {
+            AcquireImageResult::Ready {
+                image,
+                width,
+                height,
+                cache_key,
+            } => (image.data.clone(), width, height, cache_key),
+            AcquireImageResult::Loading | AcquireImageResult::Failed => return None,
+        };
+        if !self.image_cache.contains_key(&cache_key) {
+            let decoded = ImageData::from_rgba(width, height, blob.as_ref().to_vec()).ok()?;
+            self.image_cache
+                .insert_image(ctx, cache_key, &decoded, ColorSpace::Linear, false)
+                .ok()?;
+        }
+        let tex = self.image_cache.get(&cache_key)?;
+        Some((tex.view().clone(), width, height))
     }
 
     /// Returns a cached image texture by its `TextureCache` key without issuing a load.

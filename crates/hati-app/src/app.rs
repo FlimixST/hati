@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use hati_core::{ReactorEvent, TimerToken, WindowId};
-use hati_gfx::{Compositor, CompositorError, SceneId, encode_blit};
+use hati_gfx::{Compositor, CompositorError, SceneId, encode_blit, encode_blit_uv};
 use hati_services::{AudioEvent, DbusEvent, FsWatchEvent, IpcEvent, ProcessEvent};
 use hati_ui::{CanvasDrawer, LayoutBox, PreviewResolver, UiEvent, paint_tree};
 use hati_wayland::{HotkeyEvent, WaylandError, WindowEvent};
@@ -311,6 +311,93 @@ fn window_has_images(tree: &hati_ui::UiTree) -> bool {
             hati_ui::NodeKind::Image(_) | hati_ui::NodeKind::Canvas(_)
         )
     })
+}
+
+/// Detects a simple full-window `ui.image` (such as `hati:background`) that can be blitted
+/// directly onto the swapchain quad without uploading a 2K/4K wallpaper into Vello's image atlas.
+fn detect_direct_image_backdrop(
+    tree: &hati_ui::UiTree,
+    logical_w: f32,
+    logical_h: f32,
+) -> Option<(String, hati_ui::ImageFit, u32)> {
+    let root_id = tree.root?;
+    let root = tree.node(root_id)?;
+    let img_id = match &root.kind {
+        hati_ui::NodeKind::Image(_) if root.children.is_empty() => root_id,
+        hati_ui::NodeKind::Box
+            if root.children.len() == 1
+                && root.style.opacity >= 0.999
+                && root.style.border.is_none()
+                && root.style.shadow.is_none()
+                && root.style.radius.to_array().iter().all(|&r| r <= 0.0) =>
+        {
+            root.children[0]
+        }
+        _ => return None,
+    };
+    let img_node = tree.node(img_id)?;
+    if !img_node.children.is_empty()
+        || img_node.style.opacity < 0.999
+        || img_node.style.border.is_some()
+        || img_node.style.shadow.is_some()
+        || img_node.style.radius.to_array().iter().any(|&r| r > 0.0)
+    {
+        return None;
+    }
+    let hati_ui::NodeKind::Image(props) = &img_node.kind else {
+        return None;
+    };
+    if props.path.is_empty()
+        || props.path.starts_with(hati_gfx::PIXMAP_URI_PREFIX)
+        || props.blur_radius > 0.0
+        || !matches!(
+            props.fit,
+            hati_ui::ImageFit::Cover | hati_ui::ImageFit::Fill
+        )
+        || props.tint.r < 0.999
+        || props.tint.g < 0.999
+        || props.tint.b < 0.999
+        || props.tint.a < 0.999
+    {
+        return None;
+    }
+    let layout = tree.layout(img_id)?;
+    if layout.x.abs() > 0.5
+        || layout.y.abs() > 0.5
+        || (layout.width - logical_w).abs() > 1.0
+        || (layout.height - logical_h).abs() > 1.0
+    {
+        return None;
+    }
+    let max_dim = props
+        .max_dim
+        .unwrap_or_else(|| layout.width.max(layout.height).ceil().max(1.0) as u32);
+    Some((props.path.clone(), props.fit, max_dim))
+}
+
+fn compute_direct_image_uv(
+    dst_w: f32,
+    dst_h: f32,
+    tex_w: u32,
+    tex_h: u32,
+    fit: hati_ui::ImageFit,
+) -> [f32; 4] {
+    if tex_w == 0 || tex_h == 0 || dst_w <= 0.0 || dst_h <= 0.0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    match fit {
+        hati_ui::ImageFit::Cover => {
+            let tw = tex_w as f32;
+            let th = tex_h as f32;
+            let scale = (dst_w / tw).max(dst_h / th);
+            let vw = (dst_w / (tw * scale)).clamp(0.0, 1.0);
+            let vh = (dst_h / (th * scale)).clamp(0.0, 1.0);
+            let u0 = (1.0 - vw) * 0.5;
+            let v0 = (1.0 - vh) * 0.5;
+            [u0, v0, u0 + vw, v0 + vh]
+        }
+        _ => [0.0, 0.0, 1.0, 1.0],
+    }
 }
 
 fn collect_window_scene_ids(win: &crate::runtime::AppWindow, out: &mut Vec<SceneId>) {
@@ -1887,8 +1974,21 @@ fn render_single_window(
             canvas_shader_images.insert(canvas_id, rendered);
         }
     }
+    let direct_wallpaper: Option<(wgpu::TextureView, [f32; 4])> = if scene_id.is_none()
+        && canvas_batches.is_empty()
+        && let Some((path, fit, max_dim)) =
+            detect_direct_image_backdrop(&win.tree, logical_w, logical_h)
+        && let Some(ctx) = h_ref.compositor.context()
+        && let Some((view, tex_w, tex_h)) = h_ref.assets.acquire_image_gpu(ctx, &path, max_dim)
+    {
+        let uv_rect = compute_direct_image_uv(logical_w, logical_h, tex_w, tex_h, fit);
+        Some((view, uv_rect))
+    } else {
+        None
+    };
+
     let t_paint = perf_on.then(Instant::now);
-    if !win.tree.is_empty() {
+    if !win.tree.is_empty() && direct_wallpaper.is_none() {
         let mut preview_resolver = AppPreviewResolver {
             wayland: h_ref.wayland.as_mut(),
             compositor: &mut h_ref.compositor,
@@ -1921,7 +2021,7 @@ fn render_single_window(
         scene
     };
 
-    let mut backdrop_storage = scene_id.and_then(|sid| {
+    let mut scene_backdrop_storage = scene_id.and_then(|sid| {
         h_ref.scenes.as_mut().map(|mgr| {
             move |ctx: &GpuContext,
                   shaders: &mut mani::shader::ShaderRegistry,
@@ -1952,9 +2052,41 @@ fn render_single_window(
             }
         })
     });
-    let backdrop_hook: Option<&mut hati_gfx::BackdropHook<'_>> = backdrop_storage
-        .as_mut()
-        .map(|f| f as &mut hati_gfx::BackdropHook<'_>);
+    let mut image_backdrop_storage = direct_wallpaper.map(|(src_view, uv_rect)| {
+        move |ctx: &GpuContext,
+              shaders: &mut mani::shader::ShaderRegistry,
+              fullscreen: &mut mani::render2d::FullscreenPass,
+              blit_shader: mani::shader::ShaderId,
+              encoder: &mut wgpu::CommandEncoder,
+              dst_view: &wgpu::TextureView,
+              dst_format: wgpu::TextureFormat,
+              _w: u32,
+              _h: u32,
+              premul: bool|
+              -> Result<(), CompositorError> {
+            encode_blit_uv(
+                ctx,
+                shaders,
+                fullscreen,
+                blit_shader,
+                encoder,
+                &src_view,
+                dst_view,
+                dst_format,
+                premul,
+                true,
+                uv_rect,
+            )
+        }
+    });
+    let backdrop_hook: Option<&mut hati_gfx::BackdropHook<'_>> =
+        if let Some(f) = scene_backdrop_storage.as_mut() {
+            Some(f as &mut hati_gfx::BackdropHook<'_>)
+        } else {
+            image_backdrop_storage
+                .as_mut()
+                .map(|f| f as &mut hati_gfx::BackdropHook<'_>)
+        };
     if let Some(wl) = h_ref.wayland.as_mut() {
         wl.request_window_frame(wid);
     }

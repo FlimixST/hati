@@ -18,6 +18,7 @@ pub use blur::{BLUR_FORMAT, BLUR_RADIUS_PX_MAX, BlurEngine};
 pub use canvas_shader::{CanvasShaderUniform, wrap_canvas_shader_source};
 pub use compositor::{
     BackdropHook, BlurQueue, Compositor, CompositorError, CompositorMemStats, encode_blit,
+    encode_blit_uv,
 };
 pub use fontconfig::resolve_font_family;
 pub use palette::{
