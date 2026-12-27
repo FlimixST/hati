@@ -1,13 +1,23 @@
-[package]
-name = "hati"
-version = "0.2.0"
+[workspace]
+resolver = "3"
+members = [
+    "crates/hati-core",
+    "crates/hati-wayland",
+    "crates/hati-gfx",
+    "crates/hati-ui",
+    "crates/hati-services",
+    "crates/hati-app",
+]
+
+[workspace.package]
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
-description = "Wayland desktop shell runtime scripted in Luau"
 
-[dependencies]
-bitflags = "2"
+[workspace.dependencies]
 ash = "0.38"
+bitflags = "2"
+bytemuck = { version = "1", features = ["derive"] }
 crossbeam-channel = "0.5"
 drm = "0.14"
 drm-fourcc = "2"
@@ -17,10 +27,11 @@ glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tga"] }
 libc = "0.2"
 log = "0.4"
+mani = { path = "../mani/crates/mani", features = ["mmd", "vulkan-dmabuf"] }
 mlua = { version = "0.10", features = ["luau", "vendored", "serialize"] }
 pipewire = "0.10"
-mani = { git = "https://github.com/FlimixST/mani.git" }
-rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "shm", "time"] }
+raw-window-handle = "0.6"
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "pipe", "process", "shm", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 slotmap = "1"
@@ -33,7 +44,20 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-scanner = "0.31"
 wgpu = "24"
 xkbcommon = { version = "0.8", features = ["wayland"] }
-zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+
+hati-core = { path = "crates/hati-core" }
+hati-wayland = { path = "crates/hati-wayland" }
+hati-gfx = { path = "crates/hati-gfx" }
+hati-ui = { path = "crates/hati-ui" }
+hati-services = { path = "crates/hati-services" }
+
+[workspace.lints.clippy]
+correctness = "deny"
+suspicious = "warn"
+style = "warn"
+complexity = "warn"
+perf = "warn"
 
 [profile.dev.package."*"]
 opt-level = 2

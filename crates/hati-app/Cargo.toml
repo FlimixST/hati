@@ -1,0 +1,33 @@
+[package]
+name = "hati-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hati"
+path = "src/main.rs"
+
+[dependencies]
+bytemuck.workspace = true
+env_logger.workspace = true
+glam.workspace = true
+hati-core.workspace = true
+hati-gfx.workspace = true
+hati-services.workspace = true
+hati-ui.workspace = true
+hati-wayland.workspace = true
+libc.workspace = true
+log.workspace = true
+mani.workspace = true
+mlua.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slotmap.workspace = true
+taffy.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+
+[lints]
+workspace = true

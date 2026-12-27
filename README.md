@@ -2,51 +2,42 @@
 
 A Wayland desktop shell runtime written in Rust and scripted in Luau.
 
-> **Very early stage.** `hati` is experimental and under active development. Every Luau API, module signature, window option, and internal contract can change or break without notice.
+> **Pre-1.0.** `hati` is under active development. Luau APIs, module signatures, window options, and internal contracts can change without notice.
 
 ## Why I built this
 
 If you spend enough time ricing Linux desktops, the same pattern shows up eventually. You start with a bar, add a launcher, then popups, media controls, an overview, and before long you are maintaining either a heavy Qt/QML shell that eats RAM and crashes on you, or a fragile pile of Python scripts, `jq` pipes, and CLI wrappers held together with duct tape.
 
-That was my breaking point with Quickshell: frequent crashes on my machine, a massive Qt dependency tree, and resource usage that felt absurd for drawing a bar and a few panels. I hit the same wall with Hyprland (crashes, high RAM/VRAM overhead, and a mountain of features I never touched while still having to hack around missing pieces with external scripts), which is why I ended up writing my own Wayland compositor ([`skoll`](https://github.com/FlimixST/skoll)) too.
+That was my breaking point with Quickshell: frequent crashes on my machine, a massive Qt dependency tree, and resource usage that felt absurd for drawing a bar and a few panels. I hit the same wall with Hyprland (crashes, high RAM/VRAM overhead, and a mountain of features I never touched while still having to hack around missing pieces with external scripts), which is why I ended up writing my own Wayland compositor ([`skoll`](https://github.com/Flimixst/skoll)) too.
 
 `hati` is my attempt to fix both sides of that problem:
 
 - Give myself complete, low-overhead control over my own desktop.
 - Give the ricing community a fast, self-contained foundation where you can write an entire desktop shell in one clean, typed scripting language instead of gluing together Python scripts and shelling out to `wpctl`, `playerctl`, `nmcli`, or `bluetoothctl`.
 
-### Why Luau and Rust (and why I moved from Zig)
+### Architecture
 
-For the scripting layer, I wanted something small, fast, and genuinely nice to write UI in. Plain Lua is showing its age, and I did not want to drag a JS runtime or QML into a desktop shell. Roblox's team did great work with Luau: you get a fast, sandboxed VM, a real gradual/strict type system, and clean syntax out of the box. Combined with `inotify` hot reload, editing a panel feels immediate: save the file and the shell reloads; leave a syntax or runtime error in it and the reload is rejected without killing your desktop.
+`hati` v0.3 is organized as a 6-crate Rust workspace built on top of [`mani`](https://github.com/Flimixst/mani) v0.3:
 
-The first version of `hati` (preserved in the `legacy-zig` branch) was written in Zig alongside `z3d`. As the shell grew, maintaining custom C/C++ build scripts and FFI shims for Dawn, Yoga, Luau, `sd-bus`, PipeWire, FreeType, HarfBuzz, LunaSVG, and Bullet started eating more time than building the shell itself.
+- `crates/hati-core` - single-threaded `epoll` reactor, multiplexed `timerfd` min-heap, `eventfd` waker, `memfd` SHM buffers, non-blocking fd I/O, shared geometry/input types
+- `crates/hati-wayland` - Wayland client backend (`wlr-layer-shell`, `xdg-shell`, `wp-viewporter`, `wp-fractional-scale`, `wp-cursor-shape`), zero-copy Vulkan DMA-BUF + SHM capture (`ext-image-copy-capture-v1`, `zwlr-screencopy`), global hotkeys (`xx-hotkey-v1`, `hyprland-global-shortcuts-v1`), clipboard, generic Wayland WM state
+- `crates/hati-gfx` - `wgpu` compositor, single-encoder frame rendering (3D backdrop + Dual Kawase blur + 2D UI), offscreen canvas export (`ui.export_canvas`), font/SVG/image/pixmap caches (`parley` + `swash` + `resvg`), palette extraction, 3D scene manager (`mani` renderer, physics, particles, MMD, custom WGSL shaders)
+- `crates/hati-ui` - declarative `UiTree`, `taffy` Flexbox layout with text measurement cache, clip-culled painting with interactive scrollbars, pointer/focus/keyboard/text-input routing
+- `crates/hati-services` - background workers for D-Bus (`zbus`), PipeWire mixer and FFT audio monitor (`pipewire-rs`), HTTP/HTTPS (`ureq`), Unix IPC, `pidfd` process spawning, `inotify` file watching, and safe `/proc`/`/sys` fs helpers
+- `crates/hati-app` - CLI binary (`hati`), Luau VM (`mlua`), native bridges, embedded SDK (`sdk/`), atomic hot reload, error banner surface, and `--perf` profiler
 
-Rewriting both the engine ([`mani`](https://github.com/FlimixST/mani)) and `hati` in Rust kept the exact same Luau SDK and single-threaded `epoll` UI core while fixing the underlying bottlenecks:
-
-- Pure-Rust crates (`wgpu`, `taffy`, `mlua`, `zbus`, `pipewire-rs`, `wayland-client`, `cosmic-text`, `resvg`) replace the manual C/C++ shims.
-- D-Bus, PipeWire, HTTP, and image decoding run on background worker threads and wake the main `epoll` loop via `eventfd`, so I/O never stalls animations.
-- The GPU device, renderer, and font/SVG/texture caches live in a persistent `Host` that survives Luau hot reloads without recreating swapchains.
-- A single multiplexed `timerfd` + min-heap replaces per-timer kernel fds, and `TaffyTree` + shaped text caches cut per-frame CPU work.
-
-### Where this is going
-
-The feature I am most excited about is native 3D on the desktop. `hati` renders its 2D UI on top of [`mani`](https://github.com/FlimixST/mani) (`wgpu`) rather than a traditional widget toolkit, so 2D UI and 3D scenes share the same GPU pipeline. An initial `@hati/scene` API is now in place for 3D wallpapers, interactive physics scenes, widgets (`ui.viewport`), and audio-reactive visuals (see `examples/`), though it is still experimental and work in progress.
+The UI loop runs on one `epoll` thread while D-Bus, PipeWire, HTTP, and image decoding run on background workers and wake the loop via `eventfd`. The GPU device, renderer, and asset caches live in a persistent host that survives Luau hot reloads without recreating swapchains.
 
 ## What works today
 
-Even at this early stage, `hati` is already driving my daily desktop shell:
 - Top bar with interactive popups (audio mixer, clock, system resources, weather, tray menus)
-- Dock and taskbar with context menus
-- Workspace overview grid with live zero-copy Vulkan DMA-BUF window previews and app search/launcher
-- Media controls (MPRIS + cover art), OSD, on-screen keyboard, right sidebar
-- Wallpaper selector, background layer, screen corners, and dynamic color palettes
-- Experimental 3D scenes (`@hati/scene`: sync/async glTF/GLB & PMX/VMD loading, GPU instancing, Rapier3D rigid-body physics & raycast, primitives & custom meshes, particles, custom WGSL mesh/post shaders with user uniforms, fog, runtime material edits, `ui.viewport`, full-window backdrops) and PipeWire FFT audio monitor (`audio.monitor`)
-- Safe hot reload on `.luau` file changes
-
-What is still missing or rough:
-- **3D scenes (`@hati/scene`) are still experimental** - core rendering, sync/async models, GPU instancing with per-instance color/emissive overrides, per-scene cached IBL, rigid-body physics, animations, particles, custom WGSL mesh/post shaders, fog, and runtime material edits are in place, and the API may still evolve
-- **More compositor backends** under `@hati/wm` (`skoll`, `hyprland`, and generic `wayland` backends are included; the shared `@hati/wm` interface is kept generic so Niri, Sway, etc. can be added incrementally)
-- **API stability and complete Luau types** (expect breaking changes as the SDK settles)
+- Dock and taskbar with live window preview strips and context menus
+- Workspace overview grid with zero-copy Vulkan DMA-BUF window previews, app search, calculator, and clipboard history
+- Region screenshot tool with GPU-rendered annotations (arrows, shapes, brush, text, blur/mosaic) via `ui.export_canvas`
+- Media controls (MPRIS + cover art + Dual Kawase blur + dynamic palettes), OSD, on-screen keyboard, right sidebar
+- Wallpaper selector, background transitions, screen corners
+- 3D scenes (`@hati/scene`: glTF/GLB and PMX/VMD models, rigid-body physics and raycast, particles, custom WGSL shaders, post-processing) and PipeWire FFT audio monitor (`@hati/audio`)
+- Safe hot reload on `.luau` file changes (compiles and validates before touching live Wayland windows)
 
 ## Requirements
 
@@ -70,13 +61,15 @@ Initialize a starter config, `.luaurc`, and bundled Luau type definitions:
 ./target/release/hati               # runs ~/.config/hati/main.luau
 ```
 
-Other CLI commands:
+Other CLI commands and flags:
 
 ```sh
 ./target/release/hati path/to/main.luau
 ./target/release/hati --no-reload path/to/main.luau
+./target/release/hati --perf path/to/main.luau      # or HATI_PERF=1 for 1s render/loop stats
+./target/release/hati --log-level debug path/to/main.luau
 ./target/release/hati check path/to/main.luau
-./target/release/hati types [dir]   # exports type stubs only (default: ~/.local/share/hati/types)
+./target/release/hati types [dir]                   # exports type stubs (default: ~/.local/share/hati/types)
 ```
 
 `hati init` never overwrites an existing `main.luau`; running it in an existing config directory updates the exported types and sets the `@hati` alias in `.luaurc`.
@@ -86,22 +79,24 @@ Other CLI commands:
 ```luau
 --!strict
 
-local ui = require("@hati/ui")
+local audio = require("@hati/modules/audio")
 local state = require("@hati/state")
-local audio = require("@hati/audio")
 local time = require("@hati/time")
+local ui = require("@hati/ui")
 
-local clock_text = state.signal(os.date("%H:%M"))
+audio.start()
+
+local clock_text = state.signal(os.date("%H:%M") :: string)
 time.every(1000, function()
-    clock_text:set(os.date("%H:%M"))
+    clock_text:set(os.date("%H:%M") :: string)
 end)
 
-return ui.window({
+ui.window({
     layer = "top",
     anchor = { "top", "left", "right" },
     height = 40,
     exclusive_zone = 40,
-    margin = { top = 8, left = 12, right = 12 },
+    margins = { top = 8, left = 12, right = 12 },
     namespace = "hati-bar",
 }, function()
     local a = audio.state:get()
@@ -127,15 +122,17 @@ return ui.window({
             justify = "center",
             background = "#222638",
             on_click = function() audio.toggle_mute() end,
-            on_scroll = function(dy) audio.adjust_volume(if dy > 0 then 5 else -5, 150) end,
-        }, ui.text(vol, { font_size = 13, color = "#e6eaf8" })),
+            on_scroll = function(_dx: number, dy: number)
+                audio.adjust_volume(if dy > 0 then 5 else -5, 150)
+            end,
+        }, {
+            ui.text(vol, { font_size = 13, color = "#e6eaf8" }),
+        }),
     })
 end)
 ```
 
 ## Built-in modules
-
-The UI loop runs on one `epoll` reactor while D-Bus, PipeWire, HTTP, and image decoding run on background workers and wake the loop over `eventfd`.
 
 Native services:
 - `@hati/fs` - files, directories, `stat`/`statvfs`, env, cwd, `inotify` watches
@@ -145,41 +142,48 @@ Native services:
 - `@hati/ipc` - Unix domain socket client/server
 - `@hati/net` - non-blocking HTTP/HTTPS client
 - `@hati/dbus` - session/system D-Bus calls, signals, name ownership, object export
+- `@hati/clipboard` - Wayland clipboard read/write
+- `@hati/capture` - output capture and live toplevel previews
+- `@hati/audio` - native PipeWire mixer and FFT monitor bindings
+- `@hati/scene` - 3D scenes on `mani` (glTF/PMX/VMD, physics, particles, shaders, post-processing)
 
-Luau SDK batteries:
+Luau SDK (`sdk/`):
 - `@hati/state` - reactive `signal`, `computed`, `effect`, `batch`, `lazy`
-- `@hati/scene` - experimental 3D scenes on `mani` (sync/async glTF/PMX/VMD, GPU instancing, rigid-body physics & raycast, primitives, procedural meshes, groups, particles, custom WGSL mesh/post shaders, fog, camera, lights, post-processing)
-- `@hati/ui` - windows, popups, Taffy Flexbox layout, springs, text input, window previews, 3D viewports
+- `@hati/ui` - windows, popups, Taffy Flexbox layout, springs, text input, canvas, offscreen PNG export (`ui.export_canvas`), window previews, 3D backdrops
 - `@hati/m3e` - optional pure-Luau Material 3 Expressive theme, shapes, and widgets
-- `@hati/audio` - PipeWire volume, mute, devices, per-app mixer, and FFT `monitor` spectrum
-- `@hati/mpris` - media players, controls, and cover art cache
-- `@hati/battery`, `@hati/brightness`, `@hati/sysinfo` - `/sys` and `/proc` readers
-- `@hati/bluetooth`, `@hati/network`, `@hati/power` - BlueZ, NetworkManager, PowerProfiles/logind
-- `@hati/notifications`, `@hati/tray` - `org.freedesktop.Notifications` and SNI/`dbusmenu` tray
-- `@hati/apps` - `.desktop` index, search, and launch
-- `@hati/hotkeys` - global hotkeys via `xx-hotkey-v1` and `hyprland-global-shortcuts-v1`
-- `@hati/wm` - shared WM interface and window previews (`skoll`, `hyprland`, and generic `wayland` backends, plus Hyprland-specific IPC under `@hati/wm/hyprland`)
+- `@hati/modules/audio` - PipeWire volume, mute, devices, per-app mixer, and FFT spectrum
+- `@hati/modules/mpris` - media players, controls, and cover art cache
+- `@hati/modules/battery`, `@hati/modules/brightness`, `@hati/modules/sysinfo` - `/sys` and `/proc` readers
+- `@hati/modules/bluetooth`, `@hati/modules/network`, `@hati/modules/power` - BlueZ, NetworkManager, PowerProfiles/logind
+- `@hati/modules/notifications`, `@hati/modules/tray` - `org.freedesktop.Notifications` and SNI/`dbusmenu` tray
+- `@hati/modules/apps` - `.desktop` index, search, and launch
+- `@hati/modules/hotkeys` - global hotkeys via `xx-hotkey-v1` and `hyprland-global-shortcuts-v1`
+- `@hati/modules/wm` - shared WM interface and window previews (`skoll`, `hyprland`, and generic `wayland` backends)
 
-Standalone Luau type definitions for all `@hati/*` modules are embedded in the binary. Run `hati init` (or `hati types` to export stubs only) to write them to `~/.local/share/hati/types` and point the `"hati"` alias in `.luaurc` there for `luau-lsp` autocomplete without cloning this repository.
+Standalone Luau type definitions for all `@hati/*` modules are embedded in the binary. Run `hati init` or `hati types` to write them to `~/.local/share/hati/types` for `luau-lsp` autocomplete without cloning this repository.
 
 ## Examples
 
 Run any example directly with the built binary:
 
 ```sh
-./target/release/hati examples/physics_sandbox.luau
+./target/release/hati examples/bar.luau
+./target/release/hati examples/scene_demo.luau
 ./target/release/hati examples/visualizer_3d.luau
+./target/release/hati examples/physics_sandbox.luau
 ```
 
-- `examples/physics_sandbox.luau` - interactive 3D rigid-body sandbox (`box`, `sphere`, `cylinder` colliders, raycast grab & throw with scroll depth, Earth/Moon/Zero-G gravity modes, GPU particle bursts, instanced floor grid, and a reactive HUD overlay)
-- `examples/visualizer_3d.luau` - audio-reactive 3D wallpaper using PipeWire FFT (`@hati/audio`), GPU instancing, and MPRIS cover-art palettes
+- `examples/bar.luau` - minimal top bar with clock, reactive state, and audio controls
+- `examples/scene_demo.luau` - 3D scene demo with procedural sky, fog, bloom, and particles
+- `examples/visualizer_3d.luau` - 3D audio spectrum visualizer driven by PipeWire FFT and MPRIS cover palettes
+- `examples/physics_sandbox.luau` - interactive 3D rigid-body physics sandbox with raycast grab/throw and gravity modes
 
 ## Testing
 
 ```sh
-luau-analyze src/sdk/ types/ examples/
-cargo test
-cargo clippy --all-targets
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 ## License

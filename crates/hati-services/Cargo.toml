@@ -1,0 +1,22 @@
+[package]
+name = "hati-services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+hati-core.workspace = true
+libc.workspace = true
+log.workspace = true
+pipewire.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slotmap.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+zbus.workspace = true
+
+[lints]
+workspace = true

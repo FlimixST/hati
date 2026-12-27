@@ -1,0 +1,28 @@
+[package]
+name = "hati-wayland"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ash.workspace = true
+bitflags.workspace = true
+drm.workspace = true
+drm-fourcc.workspace = true
+gbm.workspace = true
+hati-core.workspace = true
+libc.workspace = true
+log.workspace = true
+raw-window-handle.workspace = true
+rustix.workspace = true
+slotmap.workspace = true
+thiserror.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
+wayland-scanner.workspace = true
+wgpu.workspace = true
+xkbcommon.workspace = true
+
+[lints]
+workspace = true
