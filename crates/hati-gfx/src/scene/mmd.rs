@@ -15,9 +15,7 @@ use mani::mmd::{
 use mani::render3d::myth_resources::buffer::CpuBuffer;
 use mani::render3d::myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
 use mani::render3d::myth_resources::texture::{Texture, TextureSampler};
-use mani::render3d::myth_resources::{
-    Geometry, GeometryHandle, Material, MaterialHandle, Mesh, TextureHandle,
-};
+use mani::render3d::myth_resources::{Material, MaterialHandle, Mesh, TextureHandle};
 use mani::scene::{NodeHandle, Scene};
 
 /// Complete runtime state for a loaded PMX character driven by `mani::mmd`.
@@ -39,7 +37,7 @@ pub struct MmdCharacter {
     submesh_material_indices: Vec<usize>,
     edge_submesh_nodes: Vec<(usize, NodeHandle)>,
     last_visible: bool,
-    morph_submeshes: Vec<(GeometryHandle, Geometry)>,
+    morph_mesh_nodes: Vec<NodeHandle>,
     vertex_morph_indices: Vec<usize>,
     last_vertex_morph_weights: Vec<f32>,
     material_morph_indices: Vec<usize>,
@@ -118,14 +116,9 @@ impl MmdCharacter {
             edge_material_handles.push(edge_handle);
         }
 
-        let vertex_morph_indices: Vec<usize> = model
-            .parsed()
-            .morphs
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| !m.vertex_offsets.is_empty())
-            .map(|(i, _)| i)
-            .collect();
+        let vertex_morph_indices = myth_asset.vertex_morph_indices.clone();
+        let morph_target_count = myth_asset.geometry.morph_target_count();
+        let morph_vertex_count = myth_asset.geometry.morph_vertex_count();
         let morphed_vertices: HashSet<u32> = vertex_morph_indices
             .iter()
             .flat_map(|&idx| model.parsed().morphs[idx].vertex_offsets.iter())
@@ -136,25 +129,29 @@ impl MmdCharacter {
         let mut submesh_nodes = Vec::with_capacity(myth_asset.submeshes.len());
         let mut submesh_material_indices = Vec::with_capacity(myth_asset.submeshes.len());
         let mut edge_submesh_nodes = Vec::new();
-        let mut morph_submeshes = Vec::new();
+        let mut morph_mesh_nodes = Vec::new();
         for (sub_idx, submesh) in myth_asset.submeshes.iter().enumerate() {
-            let Some(mut geom) = myth_asset.submesh_geometry(sub_idx) else {
+            let start = submesh.index_range.start as usize;
+            let end = submesh.index_range.end as usize;
+            let touches_morph = morph_target_count > 0
+                && !morphed_vertices.is_empty()
+                && raw_indices
+                    .get(start..end)
+                    .is_some_and(|slice| slice.iter().any(|idx| morphed_vertices.contains(idx)));
+            let Some(mut geom) = myth_asset.submesh_geometry_with_morphs(sub_idx, touches_morph)
+            else {
                 continue;
             };
             let Some(&mat_handle) = material_handles.get(submesh.material_index) else {
                 continue;
             };
-            let start = submesh.index_range.start as usize;
-            let end = submesh.index_range.end as usize;
-            let touches_morph = !morphed_vertices.is_empty()
-                && raw_indices
-                    .get(start..end)
-                    .is_some_and(|slice| slice.iter().any(|idx| morphed_vertices.contains(idx)));
-            if !touches_morph {
-                geom.set_static_vertex_streams(true);
-            }
-            let geom_handle = assets.geometries.add(geom.clone());
+            // Vertex morphs run on GPU via myth's morph storage buffer, so base vertex streams stay static.
+            geom.set_static_vertex_streams(true);
+            let geom_handle = assets.geometries.add(geom);
             let mut mesh = Mesh::new(geom_handle, mat_handle);
+            if touches_morph {
+                mesh.init_morph_targets(morph_target_count, morph_vertex_count);
+            }
             let meta = model.materials().get(submesh.material_index);
             if let Some(meta) = meta {
                 mesh.cast_shadows = meta.cast_shadow;
@@ -164,9 +161,15 @@ impl MmdCharacter {
             scene.bind_skeleton(child, skeleton_key, BindMode::Attached);
             submesh_nodes.push(child);
             submesh_material_indices.push(submesh.material_index);
+            if touches_morph {
+                morph_mesh_nodes.push(child);
+            }
 
             if let Some(Some(edge_mat_handle)) = edge_material_handles.get(submesh.material_index) {
                 let mut edge_mesh = Mesh::new(geom_handle, *edge_mat_handle);
+                if touches_morph {
+                    edge_mesh.init_morph_targets(morph_target_count, morph_vertex_count);
+                }
                 edge_mesh.cast_shadows = false;
                 edge_mesh.receive_shadows = false;
                 let edge_child = scene.add_mesh_to_parent(edge_mesh, root_node);
@@ -179,10 +182,9 @@ impl MmdCharacter {
                 });
                 scene.edit_node(edge_child).set_visible(edge_visible);
                 edge_submesh_nodes.push((submesh.material_index, edge_child));
-            }
-
-            if touches_morph {
-                morph_submeshes.push((geom_handle, geom));
+                if touches_morph {
+                    morph_mesh_nodes.push(edge_child);
+                }
             }
         }
         let last_vertex_morph_weights = vec![0.0f32; vertex_morph_indices.len()];
@@ -216,7 +218,7 @@ impl MmdCharacter {
             submesh_material_indices,
             edge_submesh_nodes,
             last_visible: true,
-            morph_submeshes,
+            morph_mesh_nodes,
             vertex_morph_indices,
             last_vertex_morph_weights,
             material_morph_indices,
@@ -424,7 +426,7 @@ impl MmdCharacter {
             if let Some(skeleton) = scene.skeleton_pool.get_mut(self.skeleton_key) {
                 self.rig.sync_skeleton_matrices(&self.player, skeleton);
             }
-            self.sync_vertex_morphs(assets);
+            self.sync_vertex_morphs(scene);
             if self.sync_material_morphs(assets) {
                 visibility_dirty = true;
             }
@@ -451,8 +453,8 @@ impl MmdCharacter {
         Ok(())
     }
 
-    fn sync_vertex_morphs(&mut self, assets: &AssetServer) {
-        if self.vertex_morph_indices.is_empty() || self.morph_submeshes.is_empty() {
+    fn sync_vertex_morphs(&mut self, scene: &mut Scene) {
+        if self.vertex_morph_indices.is_empty() || self.morph_mesh_nodes.is_empty() {
             return;
         }
 
@@ -473,19 +475,10 @@ impl MmdCharacter {
             return;
         }
 
-        // Attribute::update_data uses Arc::make_mut (copy-on-write), so propagate the
-        // updated shared position attribute to every submesh touched by vertex morphs.
-        // Geometry::clone preserves each submesh's UUID and BufferRef IDs so myth reuses
-        // its existing GPU buffers via queue.write_buffer instead of reallocating.
-        if let Some(((first_handle, first_geom), rest)) = self.morph_submeshes.split_first_mut() {
-            self.rig
-                .sync_vertex_morphs(&self.model, &self.player, first_geom);
-            assets.geometries.update(*first_handle, first_geom.clone());
-            if let Some(updated_pos) = first_geom.get_attribute("position").cloned() {
-                for (handle, geom) in rest.iter_mut() {
-                    geom.set_attribute("position", updated_pos.clone());
-                    assets.geometries.update(*handle, geom.clone());
-                }
+        // Push only the small morph weight slice; myth evaluates vertex deltas on the GPU.
+        for &node in &self.morph_mesh_nodes {
+            if let Some(mesh) = scene.mesh_mut(node) {
+                mesh.set_morph_target_influences(&self.last_vertex_morph_weights);
             }
         }
     }
