@@ -785,20 +785,38 @@ pub fn replay_canvas_cmds(
                     && image.width > 0
                     && image.height > 0
                 {
-                    let radii = radius.to_array();
-                    let has_radii = radii.iter().any(|&r| r > 0.0);
-                    if has_radii {
-                        let clip_shape = make_canvas_rrect(pos, size, radii);
-                        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip_shape);
+                    let alpha = tint.a.clamp(0.0, 1.0);
+                    if alpha <= 0.0 {
+                        continue;
                     }
+                    let radii = radius.to_array();
                     let sx = f64::from(size.x) / f64::from(image.width);
                     let sy = f64::from(size.y) / f64::from(image.height);
                     let transform =
                         Affine::new([sx, 0.0, 0.0, sy, f64::from(pos.x), f64::from(pos.y)]);
-                    let brush = ImageBrush::new(image).with_alpha(tint.a.clamp(0.0, 1.0));
-                    scene.draw_image(&brush, transform);
-                    if has_radii {
+                    let rgb_tint = canvas_has_rgb_tint(*tint);
+                    let clip_shape = make_canvas_rrect(pos, size, radii);
+                    if rgb_tint {
+                        scene.push_layer(
+                            Fill::NonZero,
+                            peniko::BlendMode::default(),
+                            alpha,
+                            Affine::IDENTITY,
+                            &clip_shape,
+                        );
+                        scene.draw_image(&ImageBrush::new(image), transform);
+                        apply_canvas_rgb_tint_layer(scene, *tint, &clip_shape);
                         scene.pop_layer();
+                    } else {
+                        let has_radii = radii.iter().any(|&r| r > 0.0);
+                        if has_radii {
+                            scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip_shape);
+                        }
+                        let brush = ImageBrush::new(image).with_alpha(alpha);
+                        scene.draw_image(&brush, transform);
+                        if has_radii {
+                            scene.pop_layer();
+                        }
                     }
                 }
             }
@@ -832,10 +850,14 @@ pub fn replay_canvas_cmds(
                 let sy = f64::from(size.y) / f64::from(svg_size.height());
                 let transform = Affine::new([sx, 0.0, 0.0, sy, f64::from(pos.x), f64::from(pos.y)]);
                 let alpha = tint.a.clamp(0.0, 1.0);
+                if alpha <= 0.0 {
+                    continue;
+                }
                 let radii = radius.to_array();
-                let needs_layer = alpha < 1.0 || radii.iter().any(|&r| r > 0.0);
+                let rgb_tint = canvas_has_rgb_tint(*tint);
+                let needs_layer = alpha < 1.0 || rgb_tint || radii.iter().any(|&r| r > 0.0);
+                let clip_shape = make_canvas_rrect(pos, size, radii);
                 if needs_layer {
-                    let clip_shape = make_canvas_rrect(pos, size, radii);
                     scene.push_layer(
                         Fill::NonZero,
                         peniko::BlendMode::default(),
@@ -845,6 +867,9 @@ pub fn replay_canvas_cmds(
                     );
                 }
                 append_svg_tree(scene, &tree, transform);
+                if rgb_tint {
+                    apply_canvas_rgb_tint_layer(scene, *tint, &clip_shape);
+                }
                 if needs_layer {
                     scene.pop_layer();
                 }
@@ -921,6 +946,23 @@ fn make_canvas_rrect(pos: Vec2, size: Vec2, radii: [f32; 4]) -> RoundedRect {
             f64::from(radii[3].max(0.0)),
         ),
     )
+}
+
+fn canvas_has_rgb_tint(tint: Color) -> bool {
+    (tint.r - 1.0).abs() > 1e-4 || (tint.g - 1.0).abs() > 1e-4 || (tint.b - 1.0).abs() > 1e-4
+}
+
+fn apply_canvas_rgb_tint_layer(scene: &mut vello::Scene, tint: Color, clip_shape: &RoundedRect) {
+    let blend = peniko::BlendMode::new(peniko::Mix::Multiply, peniko::Compose::SrcAtop);
+    scene.push_layer(Fill::NonZero, blend, 1.0, Affine::IDENTITY, clip_shape);
+    let color = peniko::Color::new([
+        tint.r.clamp(0.0, 1.0),
+        tint.g.clamp(0.0, 1.0),
+        tint.b.clamp(0.0, 1.0),
+        1.0,
+    ]);
+    scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, clip_shape);
+    scene.pop_layer();
 }
 
 /// Result of converting a Luau UI node table into a [`UiTree`] and callback maps.

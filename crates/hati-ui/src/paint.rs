@@ -13,7 +13,7 @@ use crate::node::{
     ImageProps, InputProps, LayoutBox, NodeId, NodeKind, PreviewProps, SvgProps, TextProps, UiNode,
     UiTree, ViewportProps,
 };
-use crate::style::{GradientKind, ImageFit, TextAlign};
+use crate::style::{Color, GradientKind, ImageFit, TextAlign};
 
 const CARET_WIDTH_PX: f32 = 2.0;
 
@@ -473,13 +473,13 @@ fn paint_image<P, C>(
     if props.path.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
         return;
     }
-    let alpha = (props.tint.a * opacity).clamp(0.0, 1.0);
+    let tint = props.tint.scale_alpha(opacity);
 
     if let Some(pixmap_key) = props.path.strip_prefix(PIXMAP_URI_PREFIX) {
         let Some(image) = ctx.assets.pixmap_image(pixmap_key) else {
             return;
         };
-        draw_fitted_image(ctx.scene, image, pos, size, radii, props.fit, alpha);
+        draw_fitted_image(ctx.scene, image, pos, size, radii, props.fit, tint);
         return;
     }
 
@@ -504,7 +504,7 @@ fn paint_image<P, C>(
         image.clone()
     };
 
-    draw_fitted_image(ctx.scene, image_data, pos, size, radii, props.fit, alpha);
+    draw_fitted_image(ctx.scene, image_data, pos, size, radii, props.fit, tint);
 }
 
 fn paint_svg<P, C>(
@@ -545,10 +545,12 @@ fn paint_svg<P, C>(
         f64::from(pos.y),
     ]);
 
-    let alpha = (props.tint.a * opacity).clamp(0.0, 1.0);
-    let needs_layer = alpha < 1.0 || has_corner_radii(radii);
+    let tint = props.tint.scale_alpha(opacity);
+    let alpha = tint.a.clamp(0.0, 1.0);
+    let rgb_tint = has_rgb_tint(tint);
+    let needs_layer = alpha < 1.0 || rgb_tint || has_corner_radii(radii);
+    let rrect = make_rounded_rect(pos, size, radii);
     if needs_layer {
-        let rrect = make_rounded_rect(pos, size, radii);
         ctx.scene.push_layer(
             Fill::NonZero,
             peniko::BlendMode::default(),
@@ -559,6 +561,10 @@ fn paint_svg<P, C>(
     }
 
     append_svg_tree(ctx.scene, &tree, transform);
+
+    if rgb_tint {
+        apply_rgb_tint_layer(ctx.scene, tint, &rrect);
+    }
 
     if needs_layer {
         ctx.scene.pop_layer();
@@ -585,8 +591,8 @@ fn paint_preview<P, C>(
     else {
         return;
     };
-    let alpha = (props.tint.a * opacity).clamp(0.0, 1.0);
-    draw_fitted_image(ctx.scene, image, pos, size, radii, props.fit, alpha);
+    let tint = props.tint.scale_alpha(opacity);
+    draw_fitted_image(ctx.scene, image, pos, size, radii, props.fit, tint);
 }
 
 fn paint_viewport<P, C>(
@@ -608,8 +614,8 @@ fn paint_viewport<P, C>(
     let Some(image) = ctx.previews.resolve_viewport(props.scene_id, w_px, h_px) else {
         return;
     };
-    let alpha = (props.tint.a * opacity).clamp(0.0, 1.0);
-    draw_fitted_image(ctx.scene, image, pos, size, radii, props.fit, alpha);
+    let tint = props.tint.scale_alpha(opacity);
+    draw_fitted_image(ctx.scene, image, pos, size, radii, props.fit, tint);
 }
 
 fn paint_input<P, C>(
@@ -719,9 +725,13 @@ fn draw_fitted_image(
     size: Vec2,
     radii: [f32; 4],
     fit: ImageFit,
-    alpha: f32,
+    tint: Color,
 ) {
     if image.width == 0 || image.height == 0 || size.x <= 0.0 || size.y <= 0.0 {
+        return;
+    }
+    let alpha = tint.a.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
         return;
     }
     let (draw_pos, draw_size, uv_min, uv_max) =
@@ -734,9 +744,24 @@ fn draw_fitted_image(
     let ty = f64::from(draw_pos.y) - f64::from(uv_min.y * image.height as f32) * scale_y;
     let transform = Affine::new([scale_x, 0.0, 0.0, scale_y, tx, ty]);
 
+    let rgb_tint = has_rgb_tint(tint);
+    let clip_shape = make_rounded_rect(pos, size, radii);
+    if rgb_tint {
+        scene.push_layer(
+            Fill::NonZero,
+            peniko::BlendMode::default(),
+            alpha,
+            Affine::IDENTITY,
+            &clip_shape,
+        );
+        scene.draw_image(&ImageBrush::new(image), transform);
+        apply_rgb_tint_layer(scene, tint, &clip_shape);
+        scene.pop_layer();
+        return;
+    }
+
     let needs_clip = has_corner_radii(radii) || matches!(fit, ImageFit::Cover | ImageFit::None);
     if needs_clip {
-        let clip_shape = make_rounded_rect(pos, size, radii);
         scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip_shape);
     }
 
@@ -746,6 +771,23 @@ fn draw_fitted_image(
     if needs_clip {
         scene.pop_layer();
     }
+}
+
+fn has_rgb_tint(tint: Color) -> bool {
+    (tint.r - 1.0).abs() > 1e-4 || (tint.g - 1.0).abs() > 1e-4 || (tint.b - 1.0).abs() > 1e-4
+}
+
+fn apply_rgb_tint_layer(scene: &mut vello::Scene, tint: Color, clip_shape: &RoundedRect) {
+    let blend = peniko::BlendMode::new(peniko::Mix::Multiply, peniko::Compose::SrcAtop);
+    scene.push_layer(Fill::NonZero, blend, 1.0, Affine::IDENTITY, clip_shape);
+    let color = peniko::Color::new([
+        tint.r.clamp(0.0, 1.0),
+        tint.g.clamp(0.0, 1.0),
+        tint.b.clamp(0.0, 1.0),
+        1.0,
+    ]);
+    scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, clip_shape);
+    scene.pop_layer();
 }
 
 fn make_rounded_rect(pos: Vec2, size: Vec2, radii: [f32; 4]) -> RoundedRect {
@@ -952,5 +994,57 @@ mod tests {
         assert!(!scene.encoding().is_empty());
         assert_eq!(drawer.0.len(), 1);
         assert_eq!(drawer.0[0].0, 7);
+    }
+
+    #[test]
+    fn svg_rgb_tint_multiplies_color_without_filling_transparent_area() {
+        let mut compositor = hati_gfx::Compositor::new();
+        if compositor.ensure_context().is_err() {
+            return;
+        }
+
+        let (_reactor, mut assets) = test_assets();
+        let mut tree = UiTree::new();
+        let corner_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path fill="#ffffff" d="M0 0 H100 A100 100 0 0 0 0 100 Z"/></svg>"##;
+        let mut svg_node = UiNode::new(NodeKind::Svg(SvgProps {
+            source: corner_svg.to_string(),
+            is_inline: true,
+            tint: Color::new(0.0, 0.0, 0.0, 1.0),
+        }));
+        svg_node.style.layout.size.width = taffy::prelude::length(32.0_f32);
+        svg_node.style.layout.size.height = taffy::prelude::length(32.0_f32);
+        let root = tree.add_node(svg_node).expect("add svg");
+        tree.set_root(root).expect("set root");
+
+        let mut layout = LayoutEngine::new();
+        layout
+            .compute(&mut tree, 32.0, 32.0, &mut assets)
+            .expect("layout");
+
+        let state = UiWindowState::default();
+        let mut scene = vello::Scene::new();
+        paint_tree(
+            &tree,
+            &state,
+            &mut assets,
+            None,
+            &mut scene,
+            &mut NoopPreviewResolver,
+            &mut NoopCanvasDrawer,
+        );
+
+        let pixels = compositor
+            .render_offscreen(&scene, 32, 32)
+            .expect("offscreen render");
+        let corner_px = &pixels[(2 * 32 + 2) * 4..(2 * 32 + 2) * 4 + 4];
+        let outside_px = &pixels[(28 * 32 + 28) * 4..(28 * 32 + 28) * 4 + 4];
+        assert!(
+            corner_px[0] <= 10 && corner_px[1] <= 10 && corner_px[2] <= 10 && corner_px[3] >= 245,
+            "expected tinted corner pixel to be opaque black, got {corner_px:?}"
+        );
+        assert!(
+            outside_px[3] <= 10,
+            "expected area outside corner path to remain transparent, got {outside_px:?}"
+        );
     }
 }
