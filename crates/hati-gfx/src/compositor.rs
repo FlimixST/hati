@@ -23,6 +23,9 @@ use thiserror::Error;
 use crate::blur::{BLUR_FORMAT, BlurEngine};
 use crate::canvas_shader::{CanvasShaderPass, CanvasShaderUniform};
 
+const GPU_MEM_BLOCK_MIN_BYTES: u64 = 8 * 1024 * 1024;
+const GPU_MEM_BLOCK_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 pub(crate) const OFFSCREEN_DIM_MAX: u32 = 8192;
 const CACHED_EXTERNALS_MAX: usize = 64;
 
@@ -507,7 +510,10 @@ impl Compositor {
     pub fn ensure_context(&mut self) -> Result<&GpuContext, CompositorError> {
         if self.ctx.is_none() {
             let config = GpuConfig {
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                memory_hints: wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: GPU_MEM_BLOCK_MIN_BYTES
+                        ..GPU_MEM_BLOCK_MAX_BYTES,
+                },
                 ..GpuConfig::default()
             };
             self.ctx = Some(GpuContext::new_headless(config)?);
@@ -524,7 +530,10 @@ impl Compositor {
     ) -> Result<(&GpuContext, &mut ShaderRegistry), CompositorError> {
         if self.ctx.is_none() {
             let config = GpuConfig {
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                memory_hints: wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: GPU_MEM_BLOCK_MIN_BYTES
+                        ..GPU_MEM_BLOCK_MAX_BYTES,
+                },
                 ..GpuConfig::default()
             };
             self.ctx = Some(GpuContext::new_headless(config)?);
