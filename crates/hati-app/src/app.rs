@@ -2018,19 +2018,26 @@ fn render_single_window(
             h_ref.compositor.unregister_external_texture(img);
         }
         h_ref.compositor.destroy_surface(wid);
-        if let Some(wl) = h_ref.wayland.as_mut()
-            && wl.commit_transparent_window(wid, logical_w as i32, logical_h as i32)
-        {
-            wl.capture_mut().commit_rendered_previews(wid);
-            wl.pump_capture_streaming();
-            let _ = wl.flush(&mut h_ref.reactor);
-            if let Some(win) = h_ref.windows.get_mut(&wid) {
-                win.dirty = false;
-                win.repaint_dirty = false;
-                win.render_retry = 0;
-                win.next_retry_at = None;
+        let is_animating = h_ref.windows.get(&wid).is_some_and(|w| w.animating);
+        if let Some(wl) = h_ref.wayland.as_mut() {
+            if is_animating {
+                wl.request_window_frame(wid);
             }
-            return Ok(());
+            if wl.commit_transparent_window(wid, logical_w as i32, logical_h as i32) {
+                wl.capture_mut().commit_rendered_previews(wid);
+                wl.pump_capture_streaming();
+                let _ = wl.flush(&mut h_ref.reactor);
+                if let Some(win) = h_ref.windows.get_mut(&wid) {
+                    win.dirty = false;
+                    win.repaint_dirty = false;
+                    win.render_retry = 0;
+                    win.next_retry_at = None;
+                }
+                return Ok(());
+            }
+            if is_animating {
+                wl.cancel_window_frame(wid);
+            }
         }
     }
 
