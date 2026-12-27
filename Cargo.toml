@@ -12,7 +12,7 @@ members = [
 [workspace.package]
 version = "0.3.0"
 edition = "2024"
-license = "MIT"
+license = "MPL-2.0"
 
 [workspace.dependencies]
 ash = "0.38"

@@ -188,4 +188,4 @@ cargo test --workspace
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MPL-2.0. See [LICENSE](LICENSE).
