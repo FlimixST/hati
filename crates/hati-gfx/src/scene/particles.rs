@@ -3,6 +3,8 @@
 use glam::{Vec3, Vec4};
 use mani::anim::AssetServer;
 use mani::gpu::BlendMode;
+use mani::render3d::myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
+use mani::render3d::myth_resources::texture::{Texture, TextureSampler};
 use mani::render3d::myth_resources::{
     AlphaMode, Attribute, Geometry, GeometryHandle, Material, MaterialHandle, Mesh, Side,
     UnlitMaterial, VertexFormat,
@@ -288,7 +290,9 @@ impl SceneParticles {
         let mat_handle = match self.billboard_mat {
             Some(handle) => handle,
             None => {
+                let soft_tex = create_soft_particle_texture(assets);
                 let mat = UnlitMaterial::new(Vec4::ONE)
+                    .with_map(soft_tex)
                     .with_alpha_mode(AlphaMode::Blend)
                     .with_side(Side::Double)
                     .with_depth_write(false);
@@ -314,6 +318,37 @@ impl SceneParticles {
             }
         }
     }
+}
+
+fn create_soft_particle_texture(
+    assets: &AssetServer,
+) -> mani::render3d::myth_resources::TextureHandle {
+    const SIZE: u32 = 64;
+    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    let half = (SIZE as f32) * 0.5;
+    for y in 0..SIZE {
+        let dy = (y as f32 + 0.5 - half) / half;
+        for x in 0..SIZE {
+            let dx = (x as f32 + 0.5 - half) / half;
+            let r2 = (dx * dx + dy * dy).min(1.0);
+            let falloff = (1.0 - r2).powi(2);
+            let alpha = (falloff * 255.0).round().clamp(0.0, 255.0) as u8;
+            pixels.extend_from_slice(&[255, 255, 255, alpha]);
+        }
+    }
+    let img = Image::new(
+        SIZE,
+        SIZE,
+        1,
+        ImageDimension::D2,
+        PixelFormat::Rgba8Unorm,
+        Some(pixels),
+    );
+    let img_handle = assets.images.add(img);
+    let mut tex = Texture::new_2d(Some("hati_particle_soft"), img_handle);
+    tex.sampler = TextureSampler::LINEAR_CLAMP;
+    tex.color_space = ColorSpace::Linear;
+    assets.textures.add(tex)
 }
 
 #[cfg(test)]
