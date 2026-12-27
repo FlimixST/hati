@@ -49,6 +49,7 @@ pub struct MmdCharacter {
     edge_material_handles: Vec<Option<MaterialHandle>>,
     last_light_dir: Vec3,
     morph_dirty: bool,
+    needs_physics_snap: bool,
 }
 
 impl MmdCharacter {
@@ -222,6 +223,7 @@ impl MmdCharacter {
             edge_material_handles,
             last_light_dir: Vec3::ZERO,
             morph_dirty: false,
+            needs_physics_snap: true,
         })
     }
 
@@ -254,6 +256,7 @@ impl MmdCharacter {
     /// Returns [`MmdError`] if Bullet world creation or settling fails.
     pub fn enable_physics(&mut self) -> Result<(), MmdError> {
         self.player = self.model.instantiate_with_physics()?;
+        self.needs_physics_snap = true;
         Ok(())
     }
 
@@ -320,14 +323,15 @@ impl MmdCharacter {
 
     /// Starts playing clip `clip_index`.
     pub fn play_clip(&mut self, clip_index: usize, looping: bool) -> bool {
-        if clip_index >= self.clips.len() {
+        let Some((_, clip)) = self.clips.get(clip_index) else {
             return false;
-        }
+        };
         self.active_clip = Some(clip_index);
         self.time_sec = 0.0;
         self.looping = looping;
         self.paused = false;
-        let _ = self.player.reset_pose();
+        let _ = self.player.reset_to_clip_frame(clip, 0.0);
+        self.needs_physics_snap = true;
         true
     }
 
@@ -372,6 +376,7 @@ impl MmdCharacter {
         if let Some(clip_idx) = self.active_clip
             && let Some((_, clip)) = self.clips.get(clip_idx)
         {
+            let prev_time_sec = self.time_sec;
             let duration = clip.duration_seconds();
             if let Some(master_t) = master_time_sec {
                 self.time_sec = if duration > 0.0 {
@@ -391,8 +396,18 @@ impl MmdCharacter {
             }
             let frame = self.time_sec * MMD_FPS;
             desired_visible = clip.sample_visible(frame);
-            let step_dt = if self.paused { 0.0 } else { dt_sec.max(0.0) };
-            self.player.evaluate_frame(clip, frame, step_dt)?;
+            let time_jumped = (self.time_sec - prev_time_sec).abs() > 0.25;
+            if self.needs_physics_snap || time_jumped {
+                self.player.reset_to_clip_frame(clip, frame)?;
+                self.needs_physics_snap = false;
+            } else {
+                let step_dt = if self.paused {
+                    0.0
+                } else {
+                    dt_sec.clamp(0.0, 1.0 / 30.0)
+                };
+                self.player.evaluate_frame(clip, frame, step_dt)?;
+            }
             evaluated = true;
         }
 
