@@ -474,15 +474,18 @@ impl ProcessManager {
 
         if close_now {
             let tok = if is_stdout {
-                child.stdout_fd = None;
                 child.stdout_token.take()
             } else {
-                child.stderr_fd = None;
                 child.stderr_token.take()
             };
             if let Some(tok) = tok {
                 self.tokens.remove(&tok);
                 reactor.remove_fd(tok);
+            }
+            if is_stdout {
+                child.stdout_fd = None;
+            } else {
+                child.stderr_fd = None;
             }
         }
 
