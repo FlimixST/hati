@@ -369,7 +369,7 @@ fn compute_poll_timeout(
     let now = Instant::now();
     let h = host.borrow();
     let has_ready_window = h.windows.iter().any(|(&id, w)| {
-        (w.dirty || w.animating || window_scene_due(w, h.scenes.as_ref(), now))
+        (w.dirty || w.repaint_dirty || w.animating || window_scene_due(w, h.scenes.as_ref(), now))
             && window_is_renderable(h.wayland.as_ref(), id)
     });
     if h.needs_redraw || h.assets.images_dirty() || has_ready_window {
@@ -929,7 +929,7 @@ fn dispatch_wayland_events(rt: &Runtime, host: &SharedHost, perf: &mut PerfTrack
             let mut any_preview = false;
             for w in h.windows.values_mut() {
                 if window_has_preview(&w.tree) {
-                    w.dirty = true;
+                    w.repaint_dirty = true;
                     any_preview = true;
                 }
             }
@@ -1309,7 +1309,7 @@ fn pump_assets_and_scenes(rt: &Runtime, host: &SharedHost, dt_sec: f32, perf: &m
             let mut any_img = false;
             for w in h_ref.windows.values_mut() {
                 if window_has_images(&w.tree) {
-                    w.dirty = true;
+                    w.repaint_dirty = true;
                     any_img = true;
                 }
             }
@@ -1590,7 +1590,7 @@ fn window_perf_label(win: &crate::runtime::AppWindow, id: WindowId) -> String {
 fn render_dirty_windows(rt: &Runtime, host: &SharedHost, perf: &mut PerfTracker) {
     let now = Instant::now();
     let perf_on = perf.is_enabled();
-    let targets: Vec<(WindowId, String, FrameReason)> = {
+    let targets: Vec<(WindowId, String, FrameReason, bool)> = {
         let mut h = host.borrow_mut();
         h.needs_redraw = false;
         h.windows
@@ -1601,9 +1601,13 @@ fn render_dirty_windows(rt: &Runtime, host: &SharedHost, perf: &mut PerfTracker)
                 }
                 let retry_due = w.next_retry_at.is_some_and(|t| now >= t);
                 let has_scene = window_scene_due(w, h.scenes.as_ref(), now);
-                if !(w.dirty || w.animating || has_scene || retry_due) {
+                if !(w.dirty || w.repaint_dirty || w.animating || has_scene || retry_due) {
                     return None;
                 }
+                let needs_layout = w.dirty
+                    || w.animating
+                    || retry_due
+                    || w.tree.layout_boxes.len() != w.tree.nodes.len();
                 let label = if perf_on {
                     window_perf_label(w, id)
                 } else {
@@ -1613,25 +1617,29 @@ fn render_dirty_windows(rt: &Runtime, host: &SharedHost, perf: &mut PerfTracker)
                     id,
                     label,
                     FrameReason {
-                        dirty: w.dirty,
+                        dirty: w.dirty || w.repaint_dirty,
                         animating: w.animating,
                         scene: has_scene,
                         retry: retry_due,
                     },
+                    needs_layout,
                 ))
             })
             .collect()
     };
 
-    for (wid, label, reason) in targets {
+    for (wid, label, reason, needs_layout) in targets {
         let mut timings = FrameTimings::default();
         // Evaluate Luau render function BEFORE borrowing host mutably.
-        let render_fn = rt
-            .vm
-            .borrow()
-            .window_renders
-            .get(&wid)
-            .and_then(|k| rt.lua.registry_value::<Function>(k).ok());
+        let render_fn = if needs_layout {
+            rt.vm
+                .borrow()
+                .window_renders
+                .get(&wid)
+                .and_then(|k| rt.lua.registry_value::<Function>(k).ok())
+        } else {
+            None
+        };
         if let Some(f) = render_fn {
             let t_luau = perf_on.then(Instant::now);
             host.borrow_mut().frame_requested = false;
@@ -1677,7 +1685,9 @@ fn render_dirty_windows(rt: &Runtime, host: &SharedHost, perf: &mut PerfTracker)
             timings.luau_us = elapsed_us(t_luau);
         }
 
-        if let Err(err) = render_single_window(rt, host, wid, now, perf_on, &mut timings) {
+        if let Err(err) =
+            render_single_window(rt, host, wid, now, needs_layout, perf_on, &mut timings)
+        {
             let mut h = host.borrow_mut();
             if let Some(win) = h.windows.get_mut(&wid) {
                 if win.render_retry < RENDER_RETRY_MAX {
@@ -1688,6 +1698,7 @@ fn render_dirty_windows(rt: &Runtime, host: &SharedHost, perf: &mut PerfTracker)
                 } else {
                     log::error!("render failed after retries: {err}");
                     win.dirty = false;
+                    win.repaint_dirty = false;
                     win.next_retry_at = None;
                 }
             }
@@ -1702,6 +1713,7 @@ fn render_single_window(
     host: &SharedHost,
     wid: WindowId,
     now: Instant,
+    needs_layout: bool,
     perf_on: bool,
     timings: &mut FrameTimings,
 ) -> Result<(), CompositorError> {
@@ -1756,9 +1768,11 @@ fn render_single_window(
     timings.nodes = win.tree.len();
     let t_layout = perf_on.then(Instant::now);
     let pending_canvases = if !win.tree.is_empty() {
-        let _ = h_ref
-            .layout
-            .compute(&mut win.tree, logical_w, logical_h, &mut h_ref.assets);
+        if needs_layout || win.tree.layout_boxes.len() != win.tree.nodes.len() {
+            let _ = h_ref
+                .layout
+                .compute(&mut win.tree, logical_w, logical_h, &mut h_ref.assets);
+        }
         collect_canvas_nodes(&win.tree)
     } else {
         Vec::new()
@@ -1938,6 +1952,7 @@ fn render_single_window(
     }
     if let Some(win) = h_ref.windows.get_mut(&wid) {
         win.dirty = false;
+        win.repaint_dirty = false;
         win.render_retry = 0;
         win.next_retry_at = None;
     }
