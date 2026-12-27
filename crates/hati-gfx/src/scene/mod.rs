@@ -20,7 +20,9 @@ use mani::anim::{AssetServer, LoopMode, Prefab, SceneExt};
 use mani::audio::{AudioBus, AudioEngine, PlayOptions, VoiceHandle};
 use mani::core::{LinearColor, Transform};
 use mani::gpu::{GpuContext, MsaaSamples};
-use mani::mmd::{MmdError, MmdModel, SHADER_MMD_TOON, WGSL_MMD_TOON_BODY};
+use mani::mmd::{
+    MmdError, MmdModel, SHADER_MMD_EDGE, SHADER_MMD_TOON, WGSL_MMD_EDGE_BODY, WGSL_MMD_TOON_BODY,
+};
 use mani::physics::PhysicsError;
 use mani::render3d::myth_render::renderer::FrameTime;
 use mani::render3d::myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
@@ -175,6 +177,11 @@ impl SceneInstance {
         renderer.register_shader_template_with_mode(
             SHADER_MMD_TOON,
             WGSL_MMD_TOON_BODY,
+            ShaderTemplateMode::MaterialBody,
+        )?;
+        renderer.register_shader_template_with_mode(
+            SHADER_MMD_EDGE,
+            WGSL_MMD_EDGE_BODY,
             ShaderTemplateMode::MaterialBody,
         )?;
         let headless_view = renderer

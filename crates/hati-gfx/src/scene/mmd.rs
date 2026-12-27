@@ -9,8 +9,8 @@ use glam::{Affine3A, Mat4, Vec3};
 use mani::anim::{AssetServer, BindMode, Skeleton, SkeletonKey};
 use mani::mmd::mmd_anim_runtime::PhysicsMode;
 use mani::mmd::{
-    MMD_FPS, MmdClip, MmdError, MmdMaterial, MmdModel, MmdMythRig, MmdPlayer, MmdToonMaterial,
-    generate_shared_toon_rgba, load_vpd_file,
+    MMD_FPS, MmdClip, MmdEdgeMaterial, MmdError, MmdMaterial, MmdMaterialOverride, MmdModel,
+    MmdMythRig, MmdPlayer, MmdToonMaterial, generate_shared_toon_rgba, load_vpd_file,
 };
 use mani::render3d::myth_resources::buffer::CpuBuffer;
 use mani::render3d::myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
@@ -36,11 +36,17 @@ pub struct MmdCharacter {
     pub skeleton_key: SkeletonKey,
     pub root_node: NodeHandle,
     pub submesh_nodes: Vec<NodeHandle>,
+    submesh_material_indices: Vec<usize>,
+    edge_submesh_nodes: Vec<(usize, NodeHandle)>,
     last_visible: bool,
     morph_submeshes: Vec<(GeometryHandle, Geometry)>,
     vertex_morph_indices: Vec<usize>,
     last_vertex_morph_weights: Vec<f32>,
+    material_morph_indices: Vec<usize>,
+    last_material_morph_weights: Vec<f32>,
+    material_overrides: Vec<MmdMaterialOverride>,
     pub material_handles: Vec<MaterialHandle>,
+    edge_material_handles: Vec<Option<MaterialHandle>>,
     last_light_dir: Vec3,
     morph_dirty: bool,
 }
@@ -76,14 +82,39 @@ impl MmdCharacter {
         rig.sync_skeleton_matrices(&player, &mut skeleton);
         let skeleton_key = scene.add_skeleton(skeleton);
 
+        let material_morph_indices: Vec<usize> = model
+            .parsed()
+            .morphs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.material_offsets.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        let has_material_morphs = !material_morph_indices.is_empty();
+
         let mut tex_cache = PmxTextureCache::default();
         let mut material_handles = Vec::with_capacity(myth_asset.materials.len());
+        let mut edge_material_handles = Vec::with_capacity(myth_asset.materials.len());
         for (idx, toon) in myth_asset.materials.drain(..).enumerate() {
-            if let Some(meta) = model.materials().get(idx) {
+            let meta = model.materials().get(idx);
+            if let Some(meta) = meta {
                 bind_pmx_textures(&toon, meta, base_dir, assets, &mut tex_cache);
             }
             let handle = assets.materials.add(Material::from(toon));
             material_handles.push(handle);
+
+            let needs_edge = meta
+                .is_some_and(|m| m.draw_edge && (m.edge_size_meters > 0.0 || has_material_morphs));
+            let edge_handle = if needs_edge {
+                meta.map(|m| {
+                    assets
+                        .materials
+                        .add(Material::from(MmdEdgeMaterial::from_pmx_material(m)))
+                })
+            } else {
+                None
+            };
+            edge_material_handles.push(edge_handle);
         }
 
         let vertex_morph_indices: Vec<usize> = model
@@ -102,6 +133,8 @@ impl MmdCharacter {
         let raw_indices = &model.parsed().geometry.indices;
 
         let mut submesh_nodes = Vec::with_capacity(myth_asset.submeshes.len());
+        let mut submesh_material_indices = Vec::with_capacity(myth_asset.submeshes.len());
+        let mut edge_submesh_nodes = Vec::new();
         let mut morph_submeshes = Vec::new();
         for (sub_idx, submesh) in myth_asset.submeshes.iter().enumerate() {
             let Some(geom) = myth_asset.submesh_geometry(sub_idx) else {
@@ -112,13 +145,31 @@ impl MmdCharacter {
             };
             let geom_handle = assets.geometries.add(clone_geometry(&geom));
             let mut mesh = Mesh::new(geom_handle, mat_handle);
-            if let Some(meta) = model.materials().get(submesh.material_index) {
+            let meta = model.materials().get(submesh.material_index);
+            if let Some(meta) = meta {
                 mesh.cast_shadows = meta.cast_shadow;
                 mesh.receive_shadows = meta.receive_shadow;
             }
             let child = scene.add_mesh_to_parent(mesh, root_node);
             scene.bind_skeleton(child, skeleton_key, BindMode::Attached);
             submesh_nodes.push(child);
+            submesh_material_indices.push(submesh.material_index);
+
+            if let Some(Some(edge_mat_handle)) = edge_material_handles.get(submesh.material_index) {
+                let mut edge_mesh = Mesh::new(geom_handle, *edge_mat_handle);
+                edge_mesh.cast_shadows = false;
+                edge_mesh.receive_shadows = false;
+                let edge_child = scene.add_mesh_to_parent(edge_mesh, root_node);
+                scene.bind_skeleton(edge_child, skeleton_key, BindMode::Attached);
+                let edge_visible = meta.is_some_and(|m| {
+                    m.draw_edge
+                        && m.edge_size_meters > 0.0
+                        && m.edge_color[3] > 0.01
+                        && m.diffuse[3] > 0.01
+                });
+                scene.edit_node(edge_child).set_visible(edge_visible);
+                edge_submesh_nodes.push((submesh.material_index, edge_child));
+            }
 
             let start = submesh.index_range.start as usize;
             let end = submesh.index_range.end as usize;
@@ -131,6 +182,12 @@ impl MmdCharacter {
             }
         }
         let last_vertex_morph_weights = vec![0.0f32; vertex_morph_indices.len()];
+        let last_material_morph_weights = vec![0.0f32; material_morph_indices.len()];
+        let material_overrides = model
+            .materials()
+            .iter()
+            .map(MmdMaterialOverride::from_material)
+            .collect();
 
         let name = if model.parsed().metadata.name.is_empty() {
             "mmd_model".to_owned()
@@ -152,11 +209,17 @@ impl MmdCharacter {
             skeleton_key,
             root_node,
             submesh_nodes,
+            submesh_material_indices,
+            edge_submesh_nodes,
             last_visible: true,
             morph_submeshes,
             vertex_morph_indices,
             last_vertex_morph_weights,
+            material_morph_indices,
+            last_material_morph_weights,
+            material_overrides,
             material_handles,
+            edge_material_handles,
             last_light_dir: Vec3::ZERO,
             morph_dirty: false,
         })
@@ -333,14 +396,10 @@ impl MmdCharacter {
             evaluated = true;
         }
 
+        let mut visibility_dirty = false;
         if desired_visible != self.last_visible {
             self.last_visible = desired_visible;
-            // Myth extracts each mesh node's own visibility flag, so update
-            // both the root node and every submesh child together.
-            scene.edit_node(self.root_node).set_visible(desired_visible);
-            for &submesh_node in &self.submesh_nodes {
-                scene.edit_node(submesh_node).set_visible(desired_visible);
-            }
+            visibility_dirty = true;
         }
 
         if evaluated || self.morph_dirty {
@@ -348,7 +407,14 @@ impl MmdCharacter {
                 self.rig.sync_skeleton_matrices(&self.player, skeleton);
             }
             self.sync_vertex_morphs(assets);
+            if self.sync_material_morphs(assets) {
+                visibility_dirty = true;
+            }
             self.morph_dirty = false;
+        }
+
+        if visibility_dirty {
+            self.apply_submesh_visibility(scene);
         }
 
         // Toon shader expects light direction pointing toward the surface.
@@ -403,6 +469,86 @@ impl MmdCharacter {
                     assets.geometries.update(*handle, clone_geometry(geom));
                 }
             }
+        }
+    }
+
+    fn sync_material_morphs(&mut self, assets: &AssetServer) -> bool {
+        if self.material_morph_indices.is_empty() {
+            return false;
+        }
+        let weights = self.player.morph_weights();
+        let mut changed = false;
+        for (prev, &morph_idx) in self
+            .last_material_morph_weights
+            .iter_mut()
+            .zip(self.material_morph_indices.iter())
+        {
+            let cur = weights.get(morph_idx).copied().unwrap_or(0.0);
+            if (cur - *prev).abs() > 1e-6 {
+                *prev = cur;
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+
+        self.player
+            .evaluate_material_morphs(&self.model, &mut self.material_overrides);
+        let base_materials = self.model.materials();
+        for (idx, (base, ov)) in base_materials
+            .iter()
+            .zip(self.material_overrides.iter())
+            .enumerate()
+        {
+            if let Some(&mat_handle) = self.material_handles.get(idx)
+                && let Some(mat) = assets.materials.get(mat_handle)
+                && let Some(toon) = mat.as_custom::<MmdToonMaterial>()
+            {
+                toon.apply_override(base, ov);
+            }
+            if let Some(Some(edge_handle)) = self.edge_material_handles.get(idx)
+                && let Some(mat) = assets.materials.get(*edge_handle)
+                && let Some(edge) = mat.as_custom::<MmdEdgeMaterial>()
+            {
+                let edge_size = if base.draw_edge {
+                    ov.edge_size_meters
+                } else {
+                    0.0
+                };
+                edge.set_edge(ov.edge_color, edge_size);
+            }
+        }
+        true
+    }
+
+    fn apply_submesh_visibility(&self, scene: &mut Scene) {
+        let model_visible = self.last_visible;
+        scene.edit_node(self.root_node).set_visible(model_visible);
+        let base_materials = self.model.materials();
+
+        for (&submesh_node, &mat_idx) in self
+            .submesh_nodes
+            .iter()
+            .zip(self.submesh_material_indices.iter())
+        {
+            let alpha = self
+                .material_overrides
+                .get(mat_idx)
+                .map_or(1.0, |ov| ov.diffuse[3]);
+            scene
+                .edit_node(submesh_node)
+                .set_visible(model_visible && alpha > 0.01);
+        }
+
+        for &(mat_idx, edge_node) in &self.edge_submesh_nodes {
+            let base_draw = base_materials.get(mat_idx).is_some_and(|m| m.draw_edge);
+            let edge_visible = model_visible
+                && base_draw
+                && self.material_overrides.get(mat_idx).is_some_and(|ov| {
+                    ov.diffuse[3] > 0.01 && ov.edge_size_meters > 0.0 && ov.edge_color[3] > 0.01
+                });
+            scene.edit_node(edge_node).set_visible(edge_visible);
         }
     }
 }
