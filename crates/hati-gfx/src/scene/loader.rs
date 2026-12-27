@@ -10,9 +10,9 @@ use hati_core::Waker;
 use mani::anim::{AssetServer, GltfLoader, MythError, Prefab};
 use mani::mmd::{MmdError, MmdModel};
 use mani::render3d::myth_resources::Geometry;
+use mani::render3d::myth_resources::geometry::{Attribute, VertexFormat};
 use mani::render3d::myth_resources::primitives::{
-    CylinderOptions, PlaneOptions, SphereOptions, create_box, create_cylinder, create_plane,
-    create_sphere,
+    CylinderOptions, SphereOptions, create_box, create_cylinder, create_sphere,
 };
 use thiserror::Error;
 
@@ -50,12 +50,7 @@ impl PrimitiveKind {
                 size.y.abs().max(1e-4),
                 size.z.abs().max(1e-4),
             ),
-            Self::Plane { width, depth } => create_plane(&PlaneOptions {
-                width: width.abs().max(1e-4),
-                height: depth.abs().max(1e-4),
-                width_segments: 1,
-                height_segments: 1,
-            }),
+            Self::Plane { width, depth } => build_xz_plane(width, depth),
             Self::Sphere {
                 radius,
                 segments,
@@ -82,6 +77,35 @@ impl PrimitiveKind {
             }
         }
     }
+}
+
+/// Builds a horizontal XZ plane facing `+Y` (`myth`'s `create_plane` is vertical XY).
+fn build_xz_plane(width: f32, depth: f32) -> Geometry {
+    let hw = width.abs().max(1e-4) * 0.5;
+    let hd = depth.abs().max(1e-4) * 0.5;
+    let positions: [[f32; 3]; 4] = [
+        [-hw, 0.0, -hd],
+        [-hw, 0.0, hd],
+        [hw, 0.0, hd],
+        [hw, 0.0, -hd],
+    ];
+    let normals: [[f32; 3]; 4] = [[0.0, 1.0, 0.0]; 4];
+    let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
+    let indices: [u16; 6] = [0, 1, 3, 1, 2, 3];
+
+    let mut geo = Geometry::new();
+    geo.set_attribute(
+        "position",
+        Attribute::new_planar(&positions, VertexFormat::Float32x3),
+    );
+    geo.set_attribute(
+        "normal",
+        Attribute::new_planar(&normals, VertexFormat::Float32x3),
+    );
+    geo.set_attribute("uv", Attribute::new_planar(&uvs, VertexFormat::Float32x2));
+    geo.set_indices(&indices);
+    geo.compute_bounding_volume();
+    geo
 }
 
 #[derive(Debug, Error)]
