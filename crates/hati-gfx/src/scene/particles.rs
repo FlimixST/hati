@@ -65,6 +65,7 @@ pub struct SceneParticles {
     emitters: SlotMap<EmitterId, EmitterEntry>,
     billboard_node: Option<NodeHandle>,
     billboard_geom: Option<GeometryHandle>,
+    billboard_geom_data: Option<Geometry>,
     billboard_mat: Option<MaterialHandle>,
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
@@ -86,6 +87,7 @@ impl SceneParticles {
             emitters: SlotMap::with_key(),
             billboard_node: None,
             billboard_geom: None,
+            billboard_geom_data: None,
             billboard_mat: None,
             positions: Vec::new(),
             normals: Vec::new(),
@@ -255,33 +257,63 @@ impl SceneParticles {
             return;
         }
 
-        let mut geom = Geometry::new();
-        geom.set_attribute(
-            "position",
-            Attribute::new_planar(&self.positions, VertexFormat::Float32x3),
-        );
-        geom.set_attribute(
-            "normal",
-            Attribute::new_planar(&self.normals, VertexFormat::Float32x3),
-        );
-        geom.set_attribute(
-            "uv",
-            Attribute::new_planar(&self.uvs, VertexFormat::Float32x2),
-        );
-        geom.set_attribute(
-            "color",
-            Attribute::new_planar(&self.colors, VertexFormat::Float32x4),
-        );
-        geom.set_indices_u32(&self.indices);
+        let geom = self.billboard_geom_data.get_or_insert_with(|| {
+            let mut g = Geometry::new();
+            g.set_attribute(
+                "position",
+                Attribute::new_planar(&self.positions, VertexFormat::Float32x3),
+            );
+            g.set_attribute(
+                "normal",
+                Attribute::new_planar(&self.normals, VertexFormat::Float32x3),
+            );
+            g.set_attribute(
+                "uv",
+                Attribute::new_planar(&self.uvs, VertexFormat::Float32x2),
+            );
+            g.set_attribute(
+                "color",
+                Attribute::new_planar(&self.colors, VertexFormat::Float32x4),
+            );
+            g.set_indices_u32(&self.indices);
+            g
+        });
+
+        if self.billboard_geom.is_some() {
+            if let Some(attr) = geom.get_attribute_mut("position") {
+                attr.update_data(&self.positions);
+            }
+            if let Some(attr) = geom.get_attribute_mut("normal") {
+                attr.update_data(&self.normals);
+            }
+            if let Some(attr) = geom.get_attribute_mut("uv") {
+                attr.update_data(&self.uvs);
+            }
+            if let Some(attr) = geom.get_attribute_mut("color") {
+                attr.update_data(&self.colors);
+            }
+            if let Some(idx_attr) = geom.index_attribute_mut() {
+                if let Some(arc_vec) = &mut idx_attr.data {
+                    let bytes: &[u8] = bytemuck::cast_slice(&self.indices);
+                    let vec = std::sync::Arc::make_mut(arc_vec);
+                    if vec.len() != bytes.len() {
+                        vec.resize(bytes.len(), 0);
+                    }
+                    vec.copy_from_slice(bytes);
+                }
+                idx_attr.count = self.indices.len() as u32;
+                idx_attr.buffer.version = idx_attr.buffer.version.wrapping_add(1);
+            }
+        }
         geom.compute_bounding_volume();
 
         let geom_handle = match self.billboard_geom {
             Some(handle) => {
-                assets.geometries.update(handle, geom);
+                assets.geometries.update(handle, geom.clone());
                 handle
             }
             None => {
-                let handle = assets.geometries.add(geom);
+                let handle = assets.geometries.add(geom.clone());
                 self.billboard_geom = Some(handle);
                 handle
             }

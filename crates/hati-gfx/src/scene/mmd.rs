@@ -138,13 +138,22 @@ impl MmdCharacter {
         let mut edge_submesh_nodes = Vec::new();
         let mut morph_submeshes = Vec::new();
         for (sub_idx, submesh) in myth_asset.submeshes.iter().enumerate() {
-            let Some(geom) = myth_asset.submesh_geometry(sub_idx) else {
+            let Some(mut geom) = myth_asset.submesh_geometry(sub_idx) else {
                 continue;
             };
             let Some(&mat_handle) = material_handles.get(submesh.material_index) else {
                 continue;
             };
-            let geom_handle = assets.geometries.add(clone_geometry(&geom));
+            let start = submesh.index_range.start as usize;
+            let end = submesh.index_range.end as usize;
+            let touches_morph = !morphed_vertices.is_empty()
+                && raw_indices
+                    .get(start..end)
+                    .is_some_and(|slice| slice.iter().any(|idx| morphed_vertices.contains(idx)));
+            if !touches_morph {
+                geom.set_static_vertex_streams(true);
+            }
+            let geom_handle = assets.geometries.add(geom.clone());
             let mut mesh = Mesh::new(geom_handle, mat_handle);
             let meta = model.materials().get(submesh.material_index);
             if let Some(meta) = meta {
@@ -172,12 +181,6 @@ impl MmdCharacter {
                 edge_submesh_nodes.push((submesh.material_index, edge_child));
             }
 
-            let start = submesh.index_range.start as usize;
-            let end = submesh.index_range.end as usize;
-            let touches_morph = !morphed_vertices.is_empty()
-                && raw_indices
-                    .get(start..end)
-                    .is_some_and(|slice| slice.iter().any(|idx| morphed_vertices.contains(idx)));
             if touches_morph {
                 morph_submeshes.push((geom_handle, geom));
             }
@@ -472,16 +475,16 @@ impl MmdCharacter {
 
         // Attribute::update_data uses Arc::make_mut (copy-on-write), so propagate the
         // updated shared position attribute to every submesh touched by vertex morphs.
+        // Geometry::clone preserves each submesh's UUID and BufferRef IDs so myth reuses
+        // its existing GPU buffers via queue.write_buffer instead of reallocating.
         if let Some(((first_handle, first_geom), rest)) = self.morph_submeshes.split_first_mut() {
             self.rig
                 .sync_vertex_morphs(&self.model, &self.player, first_geom);
-            assets
-                .geometries
-                .update(*first_handle, clone_geometry(first_geom));
+            assets.geometries.update(*first_handle, first_geom.clone());
             if let Some(updated_pos) = first_geom.get_attribute("position").cloned() {
                 for (handle, geom) in rest.iter_mut() {
                     geom.set_attribute("position", updated_pos.clone());
-                    assets.geometries.update(*handle, clone_geometry(geom));
+                    assets.geometries.update(*handle, geom.clone());
                 }
             }
         }
@@ -566,19 +569,6 @@ impl MmdCharacter {
             scene.edit_node(edge_node).set_visible(edge_visible);
         }
     }
-}
-
-fn clone_geometry(src: &Geometry) -> Geometry {
-    let mut dst = Geometry::new();
-    for (name, attr) in src.attributes() {
-        dst.set_attribute(name, attr.clone());
-    }
-    *dst.index_attribute_mut() = src.index_attribute().cloned();
-    dst.topology = src.topology;
-    dst.draw_range = src.draw_range.clone();
-    dst.bounding_box = src.bounding_box;
-    dst.bounding_sphere = src.bounding_sphere;
-    dst
 }
 
 #[derive(Default)]
