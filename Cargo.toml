@@ -61,3 +61,6 @@ perf = "warn"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[patch.crates-io]
+vello_encoding = { path = "../mani/vendor/vello_encoding" }

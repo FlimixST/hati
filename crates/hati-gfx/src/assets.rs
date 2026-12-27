@@ -850,6 +850,8 @@ fn image_size_bucket(max_dim_px: u32) -> u32 {
         512
     } else if max_dim_px <= 1024 {
         1024
+    } else if max_dim_px <= 1920 {
+        1920
     } else if max_dim_px <= 2048 {
         2048
     } else {
