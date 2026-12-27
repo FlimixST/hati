@@ -1,6 +1,7 @@
 //! MMD (PMX/VMD/VPD) character rig backed by `mani::mmd` (`MmdModel`, `MmdPlayer`, `MmdMythRig`,
 //! and `MmdToonMaterial`).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,8 +35,11 @@ pub struct MmdCharacter {
     pub speed: f32,
     pub skeleton_key: SkeletonKey,
     pub submesh_nodes: Vec<NodeHandle>,
-    submesh_geometries: Vec<(GeometryHandle, Geometry)>,
+    morph_geometry: Option<(GeometryHandle, Geometry)>,
+    vertex_morph_indices: Vec<usize>,
+    last_vertex_morph_weights: Vec<f32>,
     pub material_handles: Vec<MaterialHandle>,
+    last_light_dir: Vec3,
     morph_dirty: bool,
 }
 
@@ -70,17 +74,18 @@ impl MmdCharacter {
         rig.sync_skeleton_matrices(&player, &mut skeleton);
         let skeleton_key = scene.add_skeleton(skeleton);
 
+        let mut tex_cache = PmxTextureCache::default();
         let mut material_handles = Vec::with_capacity(myth_asset.materials.len());
         for (idx, toon) in myth_asset.materials.drain(..).enumerate() {
             if let Some(meta) = model.materials().get(idx) {
-                bind_pmx_textures(&toon, meta, base_dir, assets);
+                bind_pmx_textures(&toon, meta, base_dir, assets, &mut tex_cache);
             }
             let handle = assets.materials.add(Material::from(toon));
             material_handles.push(handle);
         }
 
         let mut submesh_nodes = Vec::with_capacity(myth_asset.submeshes.len());
-        let mut submesh_geometries = Vec::with_capacity(myth_asset.submeshes.len());
+        let mut morph_geometry = None;
         for (sub_idx, submesh) in myth_asset.submeshes.iter().enumerate() {
             let Some(geom) = myth_asset.submesh_geometry(sub_idx) else {
                 continue;
@@ -97,8 +102,20 @@ impl MmdCharacter {
             let child = scene.add_mesh_to_parent(mesh, root_node);
             scene.bind_skeleton(child, skeleton_key, BindMode::Attached);
             submesh_nodes.push(child);
-            submesh_geometries.push((geom_handle, geom));
+            if morph_geometry.is_none() {
+                morph_geometry = Some((geom_handle, geom));
+            }
         }
+
+        let vertex_morph_indices: Vec<usize> = model
+            .parsed()
+            .morphs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.vertex_offsets.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        let last_vertex_morph_weights = vec![0.0f32; vertex_morph_indices.len()];
 
         let name = if model.parsed().metadata.name.is_empty() {
             "mmd_model".to_owned()
@@ -119,8 +136,11 @@ impl MmdCharacter {
             speed: 1.0,
             skeleton_key,
             submesh_nodes,
-            submesh_geometries,
+            morph_geometry,
+            vertex_morph_indices,
+            last_vertex_morph_weights,
             material_handles,
+            last_light_dir: Vec3::ZERO,
             morph_dirty: false,
         })
     }
@@ -304,11 +324,14 @@ impl MmdCharacter {
 
         // Toon shader expects light direction pointing toward the surface.
         let light_dir = (-sun_direction).try_normalize().unwrap_or(Vec3::NEG_Y);
-        for &mat_handle in &self.material_handles {
-            if let Some(mat) = assets.materials.get(mat_handle)
-                && let Some(toon) = mat.as_custom::<MmdToonMaterial>()
-            {
-                toon.set_light_direction(light_dir);
+        if (light_dir - self.last_light_dir).length_squared() > 1e-8 {
+            self.last_light_dir = light_dir;
+            for &mat_handle in &self.material_handles {
+                if let Some(mat) = assets.materials.get(mat_handle)
+                    && let Some(toon) = mat.as_custom::<MmdToonMaterial>()
+                {
+                    toon.set_light_direction(light_dir);
+                }
             }
         }
 
@@ -316,22 +339,37 @@ impl MmdCharacter {
     }
 
     fn sync_vertex_morphs(&mut self, assets: &AssetServer) {
-        if self.submesh_geometries.is_empty() {
+        if self.vertex_morph_indices.is_empty() {
             return;
         }
-        if let Some((first_handle, first_geom)) = self.submesh_geometries.first_mut() {
-            self.rig
-                .sync_vertex_morphs(&self.model, &self.player, first_geom);
-            assets
-                .geometries
-                .update(*first_handle, clone_geometry(first_geom));
-            if let Some(updated_pos) = first_geom.get_attribute("position").cloned() {
-                for (handle, geom) in self.submesh_geometries.iter_mut().skip(1) {
-                    geom.set_attribute("position", updated_pos.clone());
-                    assets.geometries.update(*handle, clone_geometry(geom));
-                }
+        let Some((first_handle, first_geom)) = self.morph_geometry.as_mut() else {
+            return;
+        };
+
+        let weights = self.player.morph_weights();
+        let mut changed = false;
+        for (prev, &morph_idx) in self
+            .last_vertex_morph_weights
+            .iter_mut()
+            .zip(self.vertex_morph_indices.iter())
+        {
+            let cur = weights.get(morph_idx).copied().unwrap_or(0.0);
+            if (cur - *prev).abs() > 1e-6 {
+                *prev = cur;
+                changed = true;
             }
         }
+        if !changed {
+            return;
+        }
+
+        // All submeshes share the same position BufferRef ID, so updating the first
+        // geometry uploads the shared GPU vertex buffer in place for every submesh.
+        self.rig
+            .sync_vertex_morphs(&self.model, &self.player, first_geom);
+        assets
+            .geometries
+            .update(*first_handle, clone_geometry(first_geom));
     }
 }
 
@@ -348,30 +386,40 @@ fn clone_geometry(src: &Geometry) -> Geometry {
     dst
 }
 
+#[derive(Default)]
+struct PmxTextureCache {
+    files: HashMap<(PathBuf, ColorSpace), Option<TextureHandle>>,
+    shared_toons: HashMap<u8, TextureHandle>,
+}
+
 fn bind_pmx_textures(
     toon: &MmdToonMaterial,
     meta: &MmdMaterial,
     base_dir: &Path,
     assets: &AssetServer,
+    cache: &mut PmxTextureCache,
 ) {
     if let Some(ref rel) = meta.albedo_texture
-        && let Some(handle) = load_pmx_texture(base_dir, rel, ColorSpace::Srgb, assets)
+        && let Some(handle) = load_pmx_texture(base_dir, rel, ColorSpace::Srgb, assets, cache)
     {
         toon.set_albedo_map(Some(handle));
     }
 
     if let Some(ref rel) = meta.sphere_texture
-        && let Some(handle) = load_pmx_texture(base_dir, rel, ColorSpace::Srgb, assets)
+        && let Some(handle) = load_pmx_texture(base_dir, rel, ColorSpace::Srgb, assets, cache)
     {
         toon.set_sphere_map(Some(handle));
     }
 
     if let Some(ref rel) = meta.toon_texture
-        && let Some(handle) = load_pmx_texture(base_dir, rel, ColorSpace::Srgb, assets)
+        && let Some(handle) = load_pmx_texture(base_dir, rel, ColorSpace::Srgb, assets, cache)
     {
         toon.set_toon_map(Some(handle));
     } else if let Some(shared_idx) = meta.shared_toon_index {
-        let handle = create_shared_toon_texture(shared_idx, assets);
+        let handle = *cache
+            .shared_toons
+            .entry(shared_idx)
+            .or_insert_with(|| create_shared_toon_texture(shared_idx, assets));
         toon.set_toon_map(Some(handle));
     }
 }
@@ -398,30 +446,40 @@ fn load_pmx_texture(
     relative: &str,
     color_space: ColorSpace,
     assets: &AssetServer,
+    cache: &mut PmxTextureCache,
 ) -> Option<TextureHandle> {
     let normalized = relative.replace('\\', "/");
     let joined = base_dir.join(&normalized);
     let resolved = resolve_case_insensitive_path(&joined);
-    let rgba = image::ImageReader::open(&resolved)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .decode()
-        .ok()?
-        .to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let img = Image::new(
-        w,
-        h,
-        1,
-        ImageDimension::D2,
-        PixelFormat::Rgba8Unorm,
-        Some(rgba.into_raw()),
-    );
-    let img_handle = assets.images.add(img);
-    let mut tex = Texture::new_2d(Some(&normalized), img_handle);
-    tex.color_space = color_space;
-    Some(assets.textures.add(tex))
+    let key = (resolved.clone(), color_space);
+    if let Some(&cached) = cache.files.get(&key) {
+        return cached;
+    }
+
+    let handle = (|| {
+        let rgba = image::ImageReader::open(&resolved)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .decode()
+            .ok()?
+            .to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let img = Image::new(
+            w,
+            h,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some(rgba.into_raw()),
+        );
+        let img_handle = assets.images.add(img);
+        let mut tex = Texture::new_2d(Some(&normalized), img_handle);
+        tex.color_space = color_space;
+        Some(assets.textures.add(tex))
+    })();
+    cache.files.insert(key, handle);
+    handle
 }
 
 /// Resolves Windows-authored PMX texture paths case-insensitively on Linux filesystems.

@@ -227,9 +227,19 @@ impl ScenePostState {
             return;
         }
 
+        let strength = if self.bloom.strength.is_finite() {
+            self.bloom.strength.max(0.0)
+        } else {
+            0.0
+        };
+        let radius = if self.bloom.radius.is_finite() {
+            self.bloom.radius.max(0.0)
+        } else {
+            0.0
+        };
         scene.bloom.set_enabled(self.bloom.enabled);
-        scene.bloom.set_strength(self.bloom.strength);
-        scene.bloom.set_radius(self.bloom.radius);
+        scene.bloom.set_strength(strength);
+        scene.bloom.set_radius(radius);
         scene.bloom.set_max_mip_levels(self.bloom.max_mip_levels);
         scene.bloom.set_karis_average(self.bloom.karis_average);
 

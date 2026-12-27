@@ -21,8 +21,9 @@ use raw_window_handle::{
 use thiserror::Error;
 
 use crate::blur::{BLUR_FORMAT, BlurEngine};
+use crate::canvas_shader::{CanvasShaderPass, CanvasShaderUniform};
 
-const OFFSCREEN_DIM_MAX: u32 = 8192;
+pub(crate) const OFFSCREEN_DIM_MAX: u32 = 8192;
 
 const WGSL_BLIT: &str = r#"
 // #import "mani::fullscreen"
@@ -81,6 +82,8 @@ pub enum CompositorError {
     ReadbackFailed,
     #[error("backdrop hook failed: {0}")]
     Backdrop(String),
+    #[error("invalid canvas shader: {0}")]
+    InvalidCanvasShader(String),
 }
 
 /// Callback invoked inside `render_window` to draw a 3D or custom backdrop onto the surface.
@@ -164,6 +167,7 @@ pub struct Compositor {
     blit_shader: ShaderId,
     transient_pool: TransientTexturePool,
     fullscreen: Option<FullscreenPass>,
+    canvas_shader_pass: Option<CanvasShaderPass>,
     renderer_2d: Option<Renderer2D>,
     blur_engine: Option<BlurEngine>,
     surfaces: HashMap<WindowId, SurfaceTarget<'static>>,
@@ -187,6 +191,7 @@ impl Compositor {
             blit_shader,
             transient_pool: TransientTexturePool::default(),
             fullscreen: None,
+            canvas_shader_pass: None,
             renderer_2d: None,
             blur_engine: None,
             surfaces: HashMap::new(),
@@ -204,6 +209,7 @@ impl Compositor {
         }
         self.blur_engine = None;
         self.renderer_2d = None;
+        self.canvas_shader_pass = None;
         self.fullscreen = None;
         self.transient_pool.clear();
         self.ctx = None;
@@ -272,6 +278,53 @@ impl Compositor {
         if let Some(r2d) = self.renderer_2d.as_mut() {
             r2d.mark_override_image_dirty(image);
         }
+    }
+
+    /// Renders a registered 2D WGSL fragment shader into a pooled `Rgba8Unorm` texture and
+    /// registers it as an external Vello image.
+    ///
+    /// Callers must pass the returned handle to [`Self::unregister_external_texture`] after
+    /// `render_window` or `render_offscreen`.
+    ///
+    /// # Errors
+    /// Returns [`CompositorError`] if dimensions are zero, shader validation or compilation
+    /// fails, or GPU initialization fails.
+    pub fn render_canvas_shader(
+        &mut self,
+        shader_id: ShaderId,
+        width_px: u32,
+        height_px: u32,
+        uniform: &CanvasShaderUniform,
+    ) -> Result<peniko::ImageData, CompositorError> {
+        self.ensure_context()?;
+        self.ensure_2d_pipelines()?;
+
+        let ctx = self
+            .ctx
+            .as_ref()
+            .ok_or(CompositorError::ContextUnavailable)?;
+        let fullscreen = self
+            .fullscreen
+            .as_mut()
+            .ok_or(CompositorError::ContextUnavailable)?;
+        let pass = self
+            .canvas_shader_pass
+            .get_or_insert_with(|| CanvasShaderPass::new(ctx, fullscreen));
+        let target = pass.render(
+            ctx,
+            &self.shaders,
+            fullscreen,
+            &mut self.transient_pool,
+            shader_id,
+            width_px,
+            height_px,
+            uniform,
+        )?;
+        let r2d = self
+            .renderer_2d
+            .as_mut()
+            .ok_or(CompositorError::ContextUnavailable)?;
+        Ok(r2d.register_texture(target.texture.clone()))
     }
 
     /// Lazily initializes the headless-first `GpuContext`.
@@ -731,7 +784,13 @@ impl Compositor {
         );
         ctx.queue().submit(std::iter::once(encoder.finish()));
 
-        readback_staging_buffer(ctx, &staging, unpadded_row, padded_row, height_px, out_len)
+        let pixels =
+            readback_staging_buffer(ctx, &staging, unpadded_row, padded_row, height_px, out_len);
+        if let Some(fullscreen) = self.fullscreen.as_mut() {
+            fullscreen.begin_frame();
+        }
+        self.transient_pool.begin_frame();
+        pixels
     }
 
     fn ensure_2d_pipelines(&mut self) -> Result<(), CompositorError> {
@@ -924,6 +983,107 @@ mod tests {
         let center = (4 * 8 + 4) * 4;
         assert!(rgba[center] > 200);
         assert!(rgba[center + 3] > 200);
+        compositor.shutdown();
+    }
+
+    #[test]
+    fn canvas_shader_renders_uniform_output_into_vello_scene() {
+        const TEST_WGSL: &str = r#"
+// #import "mani::fullscreen"
+
+struct CanvasShaderUniform {
+    size_time: vec4<f32>,
+    color: vec4<f32>,
+    extra: vec4<f32>,
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: CanvasShaderUniform;
+
+@fragment
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(u.params.x, u.extra.y, u.params.z, 1.0);
+}
+"#;
+
+        let mut compositor = Compositor::new();
+        if compositor.ensure_context().is_err() {
+            return;
+        }
+        let shader_id = compositor
+            .shaders_mut()
+            .register_source("test_canvas_shader", TEST_WGSL);
+        let uniform = CanvasShaderUniform {
+            size_time: [16.0, 16.0, 1.0, 0.0],
+            // Fallback base color is pure red; shader ignores color and outputs green-blue.
+            color: [1.0, 0.0, 0.0, 1.0],
+            extra: [0.0, 0.9, 0.0, 1.0],
+            params: [0.1, 0.0, 0.8, 0.0],
+            radii: [0.0; 4],
+        };
+        let image = compositor
+            .render_canvas_shader(shader_id, 16, 16, &uniform)
+            .expect("valid canvas shader should render");
+
+        let mut scene = vello::Scene::new();
+        let brush = peniko::ImageBrush::new(image.clone());
+        scene.draw_image(&brush, Affine::IDENTITY);
+
+        let rgba = compositor.render_offscreen(&scene, 16, 16).unwrap();
+        compositor.unregister_external_texture(image);
+
+        let center = (8 * 16 + 8) * 4;
+        assert!(rgba[center] < 50, "red channel was {}", rgba[center]);
+        assert!(
+            rgba[center + 1] > 200,
+            "green channel was {}",
+            rgba[center + 1]
+        );
+        assert!(
+            rgba[center + 2] > 180,
+            "blue channel was {}",
+            rgba[center + 2]
+        );
+        assert!(
+            rgba[center + 3] > 240,
+            "alpha channel was {}",
+            rgba[center + 3]
+        );
+        compositor.shutdown();
+    }
+
+    #[test]
+    fn canvas_shader_rejects_invalid_wgsl_without_panicking() {
+        let mut compositor = Compositor::new();
+        if compositor.ensure_context().is_err() {
+            return;
+        }
+        let uniform = CanvasShaderUniform {
+            size_time: [8.0, 8.0, 0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            extra: [0.0; 4],
+            params: [0.0; 4],
+            radii: [0.0; 4],
+        };
+
+        let syntax_err = compositor
+            .shaders_mut()
+            .register_source("bad_syntax", "not valid wgsl {{{");
+        assert!(
+            compositor
+                .render_canvas_shader(syntax_err, 8, 8, &uniform)
+                .is_err()
+        );
+
+        let missing_vs = compositor.shaders_mut().register_source(
+            "missing_vs",
+            "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
+        );
+        assert!(matches!(
+            compositor.render_canvas_shader(missing_vs, 8, 8, &uniform),
+            Err(CompositorError::InvalidCanvasShader(_))
+        ));
+
         compositor.shutdown();
     }
 }

@@ -26,7 +26,9 @@ use crate::runtime::services::{
     IpcConnHandle, dbus_value_to_lua, lua_to_dbus_value, mixer_snapshot_to_lua,
     spectrum_frame_to_lua,
 };
-use crate::runtime::ui_bridge::{CanvasCmd, CanvasCtx, parse_ui_tree, replay_canvas_cmds};
+use crate::runtime::ui_bridge::{
+    CanvasCmd, CanvasCtx, parse_ui_tree, prepare_canvas_shaders, replay_canvas_cmds,
+};
 use crate::runtime::{HostState, Runtime, RuntimeError, SharedHost, SharedVm};
 
 const RENDER_RETRY_MAX: u32 = 6;
@@ -1383,6 +1385,7 @@ fn pump_assets_and_scenes(rt: &Runtime, host: &SharedHost, dt_sec: f32, perf: &m
 
 struct ReplayCanvasDrawer<'a> {
     batches: &'a HashMap<u32, Vec<CanvasCmd>>,
+    shader_images: &'a HashMap<u32, HashMap<usize, peniko::ImageData>>,
 }
 
 impl CanvasDrawer for ReplayCanvasDrawer<'_> {
@@ -1395,7 +1398,13 @@ impl CanvasDrawer for ReplayCanvasDrawer<'_> {
         scene: &mut vello::Scene,
     ) {
         if let Some(cmds) = self.batches.get(&canvas_id) {
-            replay_canvas_cmds(cmds, bounds, scene, assets);
+            replay_canvas_cmds(
+                cmds,
+                bounds,
+                scene,
+                assets,
+                self.shader_images.get(&canvas_id),
+            );
         }
     }
 }
@@ -1797,6 +1806,19 @@ fn render_single_window(
             }
         }
     }
+    let mut canvas_shader_images: HashMap<u32, HashMap<usize, peniko::ImageData>> = HashMap::new();
+    for (&canvas_id, cmds) in &canvas_batches {
+        let rendered = prepare_canvas_shaders(
+            cmds,
+            scale as f32,
+            &h_ref.ui_shaders,
+            &mut h_ref.compositor,
+            &mut registered_externals,
+        );
+        if !rendered.is_empty() {
+            canvas_shader_images.insert(canvas_id, rendered);
+        }
+    }
     let t_paint = perf_on.then(Instant::now);
     if !win.tree.is_empty() {
         let mut preview_resolver = AppPreviewResolver {
@@ -1808,6 +1830,7 @@ fn render_single_window(
         };
         let mut canvas_drawer = ReplayCanvasDrawer {
             batches: &canvas_batches,
+            shader_images: &canvas_shader_images,
         };
         paint_tree(
             &win.tree,

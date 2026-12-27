@@ -3,6 +3,7 @@
 
 pub mod assets;
 pub mod blur;
+pub mod canvas_shader;
 pub mod compositor;
 pub mod fontconfig;
 pub mod palette;
@@ -14,6 +15,7 @@ pub use assets::{
     TextMetrics, TextStyle, UiAssets,
 };
 pub use blur::{BLUR_FORMAT, BLUR_RADIUS_PX_MAX, BlurEngine};
+pub use canvas_shader::{CanvasShaderUniform, wrap_canvas_shader_source};
 pub use compositor::{BackdropHook, BlurQueue, Compositor, CompositorError, encode_blit};
 pub use fontconfig::resolve_font_family;
 pub use palette::{

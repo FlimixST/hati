@@ -16,6 +16,7 @@ use hati_gfx::{
 };
 use mani::core::LinearColor;
 use mani::gpu::{BlendMode, MsaaSamples};
+use mani::mmd::MmdToonMaterial;
 use mani::physics::{BodyDesc, BodyType, ColliderShape, CollisionGroups, QueryFilter};
 use mani::render3d::ShaderTemplateMode;
 use mani::render3d::myth_resources::buffer::{BufferRef, CpuBuffer, GpuData};
@@ -254,36 +255,46 @@ impl UserData for NodeHandle {
                 let unlit = opts.get::<Option<bool>>("unlit")?.unwrap_or(false);
                 let mut h = this.host.borrow_mut();
                 if let Some(mgr) = h.scenes.as_mut() {
-                    let existing_handle = mgr
+                    let loaded_tex = if let Some(raw_path) = tex_path {
+                        let resolved = resolve_scene_path(&this.vm, &raw_path);
+                        Some(
+                            mgr.load_texture_srgb(&resolved)
+                                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?,
+                        )
+                    } else {
+                        None
+                    };
+                    let existing_mat = mgr
                         .scene(this.scene_id)
                         .and_then(|s| s.nodes.get(this.node_id))
                         .and_then(|n| n.materials.get(slot))
-                        .copied();
-                    let mat = existing_handle
-                        .and_then(|mh| {
-                            mgr.assets()
-                                .materials
-                                .get(mh)
-                                .and_then(|m| m.as_physical().cloned())
-                        })
-                        .unwrap_or_else(|| PhysicalMaterial::new(Vec4::ONE));
+                        .copied()
+                        .and_then(|mh| mgr.assets().materials.get(mh));
+
+                    if let Some(existing) = existing_mat {
+                        if let Some(toon) = existing.as_custom::<MmdToonMaterial>() {
+                            apply_mmd_toon_patch(toon, &opts, loaded_tex);
+                            return Ok(this.clone());
+                        }
+                        if let Some(phys) = existing.as_physical() {
+                            apply_physical_material_patch(phys, &opts);
+                            if let Some(tex_id) = loaded_tex {
+                                phys.set_map(Some(tex_id));
+                            }
+                            if unlit {
+                                apply_unlit_physical(phys);
+                            }
+                            return Ok(this.clone());
+                        }
+                    }
+
+                    let mat = PhysicalMaterial::new(Vec4::ONE);
                     apply_physical_material_patch(&mat, &opts);
-                    if let Some(raw_path) = tex_path {
-                        let resolved = resolve_scene_path(&this.vm, &raw_path);
-                        let tex_id = mgr
-                            .load_texture_srgb(&resolved)
-                            .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    if let Some(tex_id) = loaded_tex {
                         mat.set_map(Some(tex_id));
                     }
                     if unlit {
-                        if let Some(tex) = mat.map() {
-                            mat.set_emissive_map(Some(tex));
-                        }
-                        let c = mat.color();
-                        mat.set_emissive(Vec3::new(c.x, c.y, c.z));
-                        mat.set_emissive_intensity(1.0);
-                        mat.set_roughness(1.0);
-                        mat.set_metalness(0.0);
+                        apply_unlit_physical(&mat);
                     }
                     mgr.set_node_material(this.scene_id, this.node_id, slot, mat)
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
@@ -579,6 +590,20 @@ impl UserData for SceneHandle {
         methods.add_method("sky", |_, this, opts: Table| {
             let enabled = opts.get::<Option<bool>>("enabled")?.unwrap_or(true);
             let ibl = opts.get::<Option<f32>>("ibl")?;
+            let zenith = opts
+                .get::<Value>("zenith_color")
+                .ok()
+                .and_then(|v| parse_linear_color(&v));
+            let horizon = opts
+                .get::<Value>("horizon_color")
+                .ok()
+                .and_then(|v| parse_linear_color(&v));
+            let ground = opts
+                .get::<Value>("ground_color")
+                .ok()
+                .and_then(|v| parse_linear_color(&v));
+            let custom_gradient_color = zenith.or(horizon).or(ground);
+
             let mut params = ProceduralSkyParams::default();
             if let Some(dir) = parse_vec3_field(&opts, "sun_direction")
                 && let Some(norm) = dir.try_normalize()
@@ -594,7 +619,12 @@ impl UserData for SceneHandle {
                     scene.lighting.ibl_intensity = intensity.max(0.0);
                 }
                 if enabled {
-                    scene.lighting.set_sky(params);
+                    if let Some(bg_color) = custom_gradient_color {
+                        // Custom gradient colors describe a dark/stylized backdrop, not a daytime sun sky.
+                        scene.lighting.set_solid_sky(bg_color);
+                    } else {
+                        scene.lighting.set_sky(params);
+                    }
                 }
                 scene.lighting.set_draw_skybox(enabled);
             }
@@ -638,17 +668,19 @@ impl UserData for SceneHandle {
                         enabled: bloom_tbl.get::<Option<bool>>("enabled")?.unwrap_or(true),
                         ..BloomConfig::default()
                     };
-                    if let Ok(Some(s)) =
-                        bloom_tbl
-                            .get::<Option<f32>>("strength")
-                            .and_then(|v| match v {
-                                Some(x) => Ok(Some(x)),
-                                None => bloom_tbl.get::<Option<f32>>("intensity"),
-                            })
+                    if let Ok(Some(s)) = bloom_tbl.get::<Option<f32>>("strength") {
+                        if s.is_finite() {
+                            cfg.strength = s.max(0.0);
+                        }
+                    } else if let Ok(Some(i)) = bloom_tbl.get::<Option<f32>>("intensity")
+                        && i.is_finite()
                     {
-                        cfg.strength = s.max(0.0);
+                        // Legacy scripts pass thresholded bloom intensity; scale for myth's unthresholded bloom.
+                        cfg.strength = (i.max(0.0) * 0.12).clamp(0.0, 0.15);
                     }
-                    if let Ok(Some(r)) = bloom_tbl.get::<Option<f32>>("radius") {
+                    if let Ok(Some(r)) = bloom_tbl.get::<Option<f32>>("radius")
+                        && r.is_finite()
+                    {
                         cfg.radius = r.max(0.0);
                     }
                     scene.post.set_bloom(cfg);
@@ -1526,6 +1558,62 @@ fn parse_vec3_table(t: &Table) -> Option<Vec3> {
 fn parse_vec3_field(t: &Table, key: &str) -> Option<Vec3> {
     let sub = t.get::<Table>(key).ok()?;
     parse_vec3_table(&sub)
+}
+
+fn apply_unlit_physical(mat: &PhysicalMaterial) {
+    if let Some(tex) = mat.map() {
+        mat.set_emissive_map(Some(tex));
+    }
+    let c = mat.color();
+    mat.set_emissive(Vec3::new(c.x, c.y, c.z));
+    mat.set_emissive_intensity(1.0);
+    mat.set_roughness(1.0);
+    mat.set_metalness(0.0);
+}
+
+fn apply_mmd_toon_patch(
+    toon: &MmdToonMaterial,
+    opts: &Table,
+    loaded_tex: Option<mani::render3d::myth_resources::TextureHandle>,
+) {
+    let mut diffuse = toon.uniforms().diffuse_color;
+    let mut diffuse_changed = false;
+    if let Ok(v) = opts.get::<Value>("color")
+        && let Some(c) = parse_linear_color(&v)
+    {
+        diffuse = [c.r, c.g, c.b, c.a];
+        diffuse_changed = true;
+    }
+    if let Ok(Some(opacity)) = opts.get::<Option<f32>>("opacity")
+        && opacity.is_finite()
+    {
+        diffuse[3] = opacity.clamp(0.0, 1.0);
+        diffuse_changed = true;
+    }
+    if diffuse_changed {
+        toon.set_diffuse_color(diffuse);
+    }
+    if let Ok(Some(true)) = opts.get::<Option<bool>>("transparent") {
+        toon.set_alpha_mode(AlphaMode::Blend);
+    }
+    if let Ok(Some(ds)) = opts.get::<Option<bool>>("double_sided") {
+        toon.set_side(if ds { Side::Double } else { Side::Front });
+    }
+    if let Ok(v) = opts.get::<Value>("emissive")
+        && let Some(c) = parse_linear_color(&v)
+    {
+        let strength = opts
+            .get::<Option<f32>>("emissive_strength")
+            .ok()
+            .flatten()
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 2.0);
+        toon.set_ambient_color([c.r * strength, c.g * strength, c.b * strength]);
+    }
+    if let Some(tex_id) = loaded_tex {
+        toon.set_albedo_map(Some(tex_id));
+    }
 }
 
 fn apply_physical_material_patch(mat: &PhysicalMaterial, opts: &Table) {

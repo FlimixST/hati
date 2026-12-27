@@ -7,7 +7,10 @@ use std::rc::Rc;
 
 use glam::Vec2;
 use hati_core::{CursorShape, WindowId};
-use hati_gfx::{AcquireImageResult, PIXMAP_URI_PREFIX, PixmapFormat, TextStyle, UiAssets};
+use hati_gfx::{
+    AcquireImageResult, CanvasShaderUniform, Compositor, PIXMAP_URI_PREFIX, PixmapFormat,
+    TextStyle, UiAssets,
+};
 use hati_ui::{
     Border, Color, CornerRadii, EventMask, Gradient, GradientKind, ImageFit, ImageProps,
     InputProps, LayoutBox, NodeId, NodeKind, NodeStyle, PreviewProps, Shadow, SvgProps, TextAlign,
@@ -21,6 +24,7 @@ use mani::core::LinearColor;
 use mani::render2d::kurbo::{Affine, Rect as KurboRect, RoundedRect, RoundedRectRadii, Stroke};
 use mani::render2d::peniko::{self, Fill, Gradient as PenikoGradient, ImageBrush};
 use mani::render2d::{append_svg_tree, draw_layout, vello};
+use mani::shader::ShaderId;
 use mlua::{Function, Lua, RegistryKey, Table, UserData, UserDataMethods, Value};
 use slotmap::Key;
 use taffy::prelude::{
@@ -550,15 +554,79 @@ impl UserData for CanvasCtx {
     }
 }
 
+/// Pre-renders all [`CanvasCmd::Shader`] commands in `cmds` into pooled offscreen textures
+/// registered on `compositor`.
+///
+/// Missing or invalid shaders log a warning and are omitted so [`replay_canvas_cmds`] falls
+/// back to the solid `color` fill. Callers must unregister every handle appended to
+/// `registered_externals` after `render_window` or `render_offscreen`.
+pub fn prepare_canvas_shaders(
+    cmds: &[CanvasCmd],
+    scale: f32,
+    ui_shaders: &HashMap<String, ShaderId>,
+    compositor: &mut Compositor,
+    registered_externals: &mut Vec<peniko::ImageData>,
+) -> HashMap<usize, peniko::ImageData> {
+    let mut rendered = HashMap::new();
+    let time_sec = compositor.ui_time();
+    let clamped_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    for (cmd_idx, cmd) in cmds.iter().enumerate() {
+        let CanvasCmd::Shader {
+            name,
+            w,
+            h,
+            color,
+            extra,
+            params,
+            radius,
+            ..
+        } = cmd
+        else {
+            continue;
+        };
+        if *w <= 0.0 || *h <= 0.0 {
+            continue;
+        }
+        let Some(&shader_id) = ui_shaders.get(name) else {
+            log::warn!("canvas shader '{name}' not registered; falling back to solid color");
+            continue;
+        };
+        let width_px = (*w * clamped_scale).round().max(1.0) as u32;
+        let height_px = (*h * clamped_scale).round().max(1.0) as u32;
+        let uniform = CanvasShaderUniform {
+            size_time: [width_px as f32, height_px as f32, time_sec, 0.0],
+            color: [color.r, color.g, color.b, color.a],
+            extra: *extra,
+            params: *params,
+            radii: radius.to_array(),
+        };
+        match compositor.render_canvas_shader(shader_id, width_px, height_px, &uniform) {
+            Ok(img) => {
+                registered_externals.push(img.clone());
+                rendered.insert(cmd_idx, img);
+            }
+            Err(err) => {
+                log::warn!("canvas shader '{name}' failed: {err}; falling back to solid color");
+            }
+        }
+    }
+    rendered
+}
+
 /// Replays recorded [`CanvasCmd`]s into `scene` offset by `bounds`.
 pub fn replay_canvas_cmds(
     cmds: &[CanvasCmd],
     bounds: LayoutBox,
     scene: &mut vello::Scene,
     assets: &mut UiAssets,
+    shader_images: Option<&HashMap<usize, peniko::ImageData>>,
 ) {
     let origin = Vec2::new(bounds.x, bounds.y);
-    for cmd in cmds {
+    for (cmd_idx, cmd) in cmds.iter().enumerate() {
         match cmd {
             CanvasCmd::Rect {
                 x,
@@ -790,11 +858,32 @@ pub fn replay_canvas_cmds(
                 radius,
                 ..
             } => {
-                // Vello does not execute custom WGSL fragment shaders inline; fill with base color.
                 let pos = origin + Vec2::new(*x, *y);
                 let size = Vec2::new(*w, *h);
-                if size.x > 0.0 && size.y > 0.0 {
-                    let rrect = make_canvas_rrect(pos, size, radius.to_array());
+                if size.x <= 0.0 || size.y <= 0.0 {
+                    continue;
+                }
+                let radii = radius.to_array();
+                if let Some(image) = shader_images.and_then(|map| map.get(&cmd_idx))
+                    && image.width > 0
+                    && image.height > 0
+                {
+                    let has_radii = radii.iter().any(|&r| r > 0.0);
+                    if has_radii {
+                        let clip_shape = make_canvas_rrect(pos, size, radii);
+                        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip_shape);
+                    }
+                    let sx = f64::from(size.x) / f64::from(image.width);
+                    let sy = f64::from(size.y) / f64::from(image.height);
+                    let transform =
+                        Affine::new([sx, 0.0, 0.0, sy, f64::from(pos.x), f64::from(pos.y)]);
+                    let brush = ImageBrush::new(image.clone());
+                    scene.draw_image(&brush, transform);
+                    if has_radii {
+                        scene.pop_layer();
+                    }
+                } else {
+                    let rrect = make_canvas_rrect(pos, size, radii);
                     scene.fill(
                         Fill::NonZero,
                         Affine::IDENTITY,
@@ -1949,11 +2038,20 @@ pub fn create_native_ui_module(
         t.set(
             "register_shader",
             lua.create_function(move |_, (name, wgsl): (String, String)| {
+                let wrapped = hati_gfx::wrap_canvas_shader_source(&wgsl);
                 let mut h = host.borrow_mut();
+                if let Some(&existing_id) = h.ui_shaders.get(&name)
+                    && h.compositor
+                        .shaders_mut()
+                        .update_source(existing_id, wrapped.clone())
+                        .is_ok()
+                {
+                    return Ok(true);
+                }
                 let id = h
                     .compositor
                     .shaders_mut()
-                    .register_source(name.clone(), wgsl);
+                    .register_source(name.clone(), wrapped);
                 h.ui_shaders.insert(name, id);
                 Ok(true)
             })?,
@@ -2042,10 +2140,20 @@ pub fn create_native_ui_module(
 
                     let png_bytes = {
                         let mut h = host.borrow_mut();
+                        let time_sec = h.elapsed_sec() as f32;
                         let h_ref = &mut *h;
                         if let Err(err) = h_ref.compositor.ensure_context() {
                             return Ok((Value::Nil, Some(err.to_string())));
                         }
+                        h_ref.compositor.set_ui_time(time_sec);
+                        let mut registered_externals: Vec<peniko::ImageData> = Vec::new();
+                        let shader_images = prepare_canvas_shaders(
+                            &cmds,
+                            scale,
+                            &h_ref.ui_shaders,
+                            &mut h_ref.compositor,
+                            &mut registered_externals,
+                        );
                         let mut scene = vello::Scene::new();
                         let bounds = LayoutBox {
                             x: 0.0,
@@ -2055,7 +2163,13 @@ pub fn create_native_ui_module(
                             content_width: logical_w,
                             content_height: logical_h,
                         };
-                        replay_canvas_cmds(&cmds, bounds, &mut scene, &mut h_ref.assets);
+                        replay_canvas_cmds(
+                            &cmds,
+                            bounds,
+                            &mut scene,
+                            &mut h_ref.assets,
+                            Some(&shader_images),
+                        );
                         let final_scene = if (scale - 1.0).abs() > 1e-4 {
                             let mut scaled = vello::Scene::new();
                             scaled.append(&scene, Some(Affine::scale(f64::from(scale))));
@@ -2063,10 +2177,13 @@ pub fn create_native_ui_module(
                         } else {
                             scene
                         };
-                        let rgba = match h_ref
+                        let render_res = h_ref
                             .compositor
-                            .render_offscreen(&final_scene, width_px, height_px)
-                        {
+                            .render_offscreen(&final_scene, width_px, height_px);
+                        for img in registered_externals {
+                            h_ref.compositor.unregister_external_texture(img);
+                        }
+                        let rgba = match render_res {
                             Ok(px) => px,
                             Err(err) => return Ok((Value::Nil, Some(err.to_string()))),
                         };

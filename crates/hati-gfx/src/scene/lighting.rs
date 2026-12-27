@@ -16,6 +16,7 @@ use super::{LightId, SceneError};
 /// Environment lighting source synced to `myth_scene::Scene` background and environment.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EnvSource {
+    SolidColor(LinearColor),
     ProceduralSky(ProceduralSkyParams),
     EquirectHdr(PathBuf),
 }
@@ -158,6 +159,12 @@ impl SceneLighting {
 
     pub fn set_sky(&mut self, params: ProceduralSkyParams) {
         self.env = EnvSource::ProceduralSky(params);
+        self.env_dirty = true;
+    }
+
+    /// Configures a flat color sky without enabling the daytime physical sky IBL.
+    pub fn set_solid_sky(&mut self, color: LinearColor) {
+        self.env = EnvSource::SolidColor(color);
         self.env_dirty = true;
     }
 
@@ -332,11 +339,22 @@ impl SceneLighting {
                 self.clear_color.b,
                 self.clear_color.a,
             )));
+            scene
+                .environment
+                .set_env_map(None::<mani::render3d::myth_resources::TextureHandle>);
             self.env_dirty = false;
             return Ok(());
         }
 
         match &self.env {
+            EnvSource::SolidColor(color) => {
+                scene.background.set_mode(BackgroundMode::Color(Vec4::new(
+                    color.r, color.g, color.b, color.a,
+                )));
+                scene
+                    .environment
+                    .set_env_map(None::<mani::render3d::myth_resources::TextureHandle>);
+            }
             EnvSource::ProceduralSky(params) => {
                 scene
                     .background
