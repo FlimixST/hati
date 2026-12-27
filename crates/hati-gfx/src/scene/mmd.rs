@@ -404,7 +404,7 @@ fn clone_geometry(src: &Geometry) -> Geometry {
 
 #[derive(Default)]
 struct PmxTextureCache {
-    files: HashMap<(PathBuf, ColorSpace), Option<TextureHandle>>,
+    files: HashMap<(PathBuf, ColorSpace, bool), Option<TextureHandle>>,
     shared_toons: HashMap<u8, TextureHandle>,
 }
 
@@ -416,19 +416,40 @@ fn bind_pmx_textures(
     cache: &mut PmxTextureCache,
 ) {
     if let Some(ref rel) = meta.albedo_texture
-        && let Some(handle) = load_pmx_texture(base_dir, rel, ColorSpace::Srgb, assets, cache)
+        && let Some(handle) = load_pmx_texture(
+            base_dir,
+            rel,
+            ColorSpace::Srgb,
+            TextureSampler::default(),
+            assets,
+            cache,
+        )
     {
         toon.set_albedo_map(Some(handle));
     }
 
     if let Some(ref rel) = meta.sphere_texture
-        && let Some(handle) = load_pmx_texture(base_dir, rel, ColorSpace::Srgb, assets, cache)
+        && let Some(handle) = load_pmx_texture(
+            base_dir,
+            rel,
+            ColorSpace::Srgb,
+            TextureSampler::LINEAR_CLAMP,
+            assets,
+            cache,
+        )
     {
         toon.set_sphere_map(Some(handle));
     }
 
     if let Some(ref rel) = meta.toon_texture
-        && let Some(handle) = load_pmx_texture(base_dir, rel, ColorSpace::Srgb, assets, cache)
+        && let Some(handle) = load_pmx_texture(
+            base_dir,
+            rel,
+            ColorSpace::Srgb,
+            TextureSampler::LINEAR_CLAMP,
+            assets,
+            cache,
+        )
     {
         toon.set_toon_map(Some(handle));
     } else if let Some(shared_idx) = meta.shared_toon_index {
@@ -461,13 +482,15 @@ fn load_pmx_texture(
     base_dir: &Path,
     relative: &str,
     color_space: ColorSpace,
+    sampler: TextureSampler,
     assets: &AssetServer,
     cache: &mut PmxTextureCache,
 ) -> Option<TextureHandle> {
     let normalized = relative.replace('\\', "/");
     let joined = base_dir.join(&normalized);
     let resolved = resolve_case_insensitive_path(&joined);
-    let key = (resolved.clone(), color_space);
+    let clamped = sampler.address_mode_u == wgpu::AddressMode::ClampToEdge;
+    let key = (resolved.clone(), color_space, clamped);
     if let Some(&cached) = cache.files.get(&key) {
         return cached;
     }
@@ -491,6 +514,7 @@ fn load_pmx_texture(
         );
         let img_handle = assets.images.add(img);
         let mut tex = Texture::new_2d(Some(&normalized), img_handle);
+        tex.sampler = sampler;
         tex.color_space = color_space;
         Some(assets.textures.add(tex))
     })();
