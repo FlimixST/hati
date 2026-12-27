@@ -1496,6 +1496,28 @@ fn blit_view_to_vello_image(
     compositor.register_external_texture(tex).ok()
 }
 
+const PREVIEW_DIM_MAX: u32 = 640;
+
+fn fit_preview_dims(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= max_dim || longest == 0 {
+        return (width.max(1), height.max(1));
+    }
+    let scale = f64::from(max_dim) / f64::from(longest);
+    let w = (f64::from(width) * scale).round().max(1.0) as u32;
+    let h = (f64::from(height) * scale).round().max(1.0) as u32;
+    (w, h)
+}
+
+fn preview_cache_key(toplevel_id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in toplevel_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 struct AppPreviewResolver<'a> {
     wayland: Option<&'a mut hati_wayland::WaylandConnection>,
     compositor: &'a mut Compositor,
@@ -1520,10 +1542,11 @@ impl PreviewResolver for AppPreviewResolver<'_> {
             slot.mark_drawn_by_window(Some(self.window_id));
             frame
         };
-        let img =
-            blit_view_to_vello_image(self.compositor, &frame.view, frame.width, frame.height)?;
-        self.registered_images.push(img.clone());
-        Some(img)
+        let (dst_w, dst_h) = fit_preview_dims(frame.width, frame.height, PREVIEW_DIM_MAX);
+        let key = preview_cache_key(toplevel_id);
+        self.compositor
+            .blit_cached_external_image(key, &frame.view, dst_w, dst_h, frame.force_opaque)
+            .ok()
     }
 
     fn resolve_blurred_image(
@@ -1910,6 +1933,7 @@ fn render_single_window(
 
     if let Some(wl) = h_ref.wayland.as_mut() {
         wl.capture_mut().commit_rendered_previews(wid);
+        wl.pump_capture_streaming();
         let _ = wl.flush(&mut h_ref.reactor);
     }
     if let Some(win) = h_ref.windows.get_mut(&wid) {

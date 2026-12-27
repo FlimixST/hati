@@ -24,6 +24,7 @@ use crate::blur::{BLUR_FORMAT, BlurEngine};
 use crate::canvas_shader::{CanvasShaderPass, CanvasShaderUniform};
 
 pub(crate) const OFFSCREEN_DIM_MAX: u32 = 8192;
+const CACHED_EXTERNALS_MAX: usize = 64;
 
 const WGSL_BLIT: &str = r#"
 // #import "mani::fullscreen"
@@ -109,6 +110,14 @@ struct PendingBlur {
     radius_px: f32,
 }
 
+struct CachedExternalImage {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    image: peniko::ImageData,
+    width: u32,
+    height: u32,
+}
+
 /// Split-borrow handle allowing callers to queue transient Kawase blurs while holding `&GpuContext`.
 pub struct BlurQueue<'a> {
     transient_pool: &'a mut TransientTexturePool,
@@ -171,6 +180,7 @@ pub struct Compositor {
     renderer_2d: Option<Renderer2D>,
     blur_engine: Option<BlurEngine>,
     surfaces: HashMap<WindowId, SurfaceTarget<'static>>,
+    cached_externals: HashMap<u64, CachedExternalImage>,
     pending_blurs: Vec<PendingBlur>,
     ui_time_sec: f32,
 }
@@ -195,6 +205,7 @@ impl Compositor {
             renderer_2d: None,
             blur_engine: None,
             surfaces: HashMap::new(),
+            cached_externals: HashMap::new(),
             pending_blurs: Vec::new(),
             ui_time_sec: 0.0,
         }
@@ -202,6 +213,7 @@ impl Compositor {
 
     /// Destroys all surfaces and GPU resources in safe teardown order.
     pub fn shutdown(&mut self) {
+        self.clear_cached_external_images();
         self.pending_blurs.clear();
         self.surfaces.clear();
         if let Some(ctx) = self.ctx.as_ref() {
@@ -277,6 +289,136 @@ impl Compositor {
     pub fn mark_external_texture_dirty(&mut self, image: &peniko::ImageData) {
         if let Some(r2d) = self.renderer_2d.as_mut() {
             r2d.mark_override_image_dirty(image);
+        }
+    }
+
+    /// Blits `src_view` into a persistent `Rgba8Unorm` external Vello texture keyed by `key`.
+    ///
+    /// Reuses the same `Blob` ID across frames while `(width_px, height_px)` stays unchanged so
+    /// Vello updates its atlas slot in place instead of allocating new slots every frame.
+    ///
+    /// # Errors
+    /// Returns [`CompositorError`] if dimensions are invalid or GPU initialization fails.
+    pub fn blit_cached_external_image(
+        &mut self,
+        key: u64,
+        src_view: &wgpu::TextureView,
+        width_px: u32,
+        height_px: u32,
+        force_opaque: bool,
+    ) -> Result<peniko::ImageData, CompositorError> {
+        if width_px == 0 || height_px == 0 {
+            return Err(CompositorError::InvalidDimensions);
+        }
+        self.ensure_context()?;
+        self.ensure_2d_pipelines()?;
+
+        let ctx = self
+            .ctx
+            .as_ref()
+            .ok_or(CompositorError::ContextUnavailable)?;
+        let max_dim = OFFSCREEN_DIM_MAX.min(ctx.limits().max_texture_dimension_2d.max(1));
+        let w = width_px.min(max_dim);
+        let h = height_px.min(max_dim);
+
+        let needs_alloc = self
+            .cached_externals
+            .get(&key)
+            .is_none_or(|entry| entry.width != w || entry.height != h);
+
+        if needs_alloc {
+            if self.cached_externals.len() >= CACHED_EXTERNALS_MAX
+                && !self.cached_externals.contains_key(&key)
+            {
+                self.clear_cached_external_images();
+            } else if let Some(prev) = self.cached_externals.remove(&key)
+                && let Some(r2d) = self.renderer_2d.as_mut()
+            {
+                r2d.unregister_texture(prev.image);
+            }
+
+            let ctx = self
+                .ctx
+                .as_ref()
+                .ok_or(CompositorError::ContextUnavailable)?;
+            let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("hati-cached-external"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let r2d = self
+                .renderer_2d
+                .as_mut()
+                .ok_or(CompositorError::ContextUnavailable)?;
+            let image = r2d.register_texture(texture.clone());
+            self.cached_externals.insert(
+                key,
+                CachedExternalImage {
+                    _texture: texture,
+                    view,
+                    image,
+                    width: w,
+                    height: h,
+                },
+            );
+        }
+
+        let ctx = self
+            .ctx
+            .as_ref()
+            .ok_or(CompositorError::ContextUnavailable)?;
+        let fullscreen = self
+            .fullscreen
+            .as_mut()
+            .ok_or(CompositorError::ContextUnavailable)?;
+        let entry = self
+            .cached_externals
+            .get(&key)
+            .ok_or(CompositorError::ContextUnavailable)?;
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hati-cached-external-blit"),
+            });
+        encode_blit(
+            ctx,
+            &self.shaders,
+            fullscreen,
+            self.blit_shader,
+            &mut encoder,
+            src_view,
+            &entry.view,
+            wgpu::TextureFormat::Rgba8Unorm,
+            false,
+            force_opaque,
+        )?;
+        ctx.queue().submit(std::iter::once(encoder.finish()));
+
+        let image = entry.image.clone();
+        if let Some(r2d) = self.renderer_2d.as_mut() {
+            r2d.mark_override_image_dirty(&image);
+        }
+        Ok(image)
+    }
+
+    /// Unregisters and drops all cached external textures created via [`Self::blit_cached_external_image`].
+    pub fn clear_cached_external_images(&mut self) {
+        if let Some(r2d) = self.renderer_2d.as_mut() {
+            for (_, entry) in self.cached_externals.drain() {
+                r2d.unregister_texture(entry.image);
+            }
+        } else {
+            self.cached_externals.clear();
         }
     }
 

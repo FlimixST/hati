@@ -175,9 +175,11 @@ pub fn create_capture_module(lua: &Lua, host: SharedHost) -> Result<Table, mlua:
         t.set(
             "stop",
             lua.create_function(move |_, _id: Option<String>| {
-                if let Some(wl) = host.borrow_mut().wayland.as_mut() {
+                let mut h = host.borrow_mut();
+                if let Some(wl) = h.wayland.as_mut() {
                     wl.stop_capture_streaming();
                 }
+                h.compositor.clear_cached_external_images();
                 Ok(())
             })?,
         )?;
