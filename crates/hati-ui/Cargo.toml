@@ -11,6 +11,7 @@ hati-core.workspace = true
 hati-gfx.workspace = true
 log.workspace = true
 mani.workspace = true
+parley.workspace = true
 taffy.workspace = true
 thiserror.workspace = true
 

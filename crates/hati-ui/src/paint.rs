@@ -637,16 +637,13 @@ fn paint_input<P, C>(
 
     let is_focused =
         !props.disabled && ctx.state.focused_key.as_deref() == Some(props.key.as_str());
-    let input_state = ctx
-        .state
-        .inputs
-        .get(&props.key)
-        .copied()
-        .unwrap_or_default();
-    let scroll_x = input_state.scroll_x;
+    let input_state = ctx.state.inputs.get(&props.key);
+    let scroll_x = input_state.map_or(0.0, |s| s.scroll_x);
     let text_style = resolve_input_text_style(ctx.assets, props);
 
-    if is_focused && let Some((sel_start, sel_end)) = input_state.selection(&props.value) {
+    if is_focused
+        && let Some((sel_start, sel_end)) = input_state.and_then(|s| s.selection(&props.value))
+    {
         let start_x = ctx
             .assets
             .measure_text(&props.value[..sel_start], &text_style)
@@ -692,7 +689,7 @@ fn paint_input<P, C>(
     }
 
     if is_focused && ctx.state.caret_visible {
-        let cursor = crate::text_input::clamp_char_boundary(&props.value, input_state.cursor);
+        let cursor = input_state.map_or(0, |s| s.cursor(&props.value));
         let caret_x = ctx
             .assets
             .measure_text(&props.value[..cursor], &text_style)

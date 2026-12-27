@@ -30,6 +30,7 @@ log = "0.4"
 mani = { path = "../mani/crates/mani", features = ["mmd", "vulkan-dmabuf"] }
 material-colors = { version = "0.5", features = ["quantize"] }
 mlua = { version = "0.10", features = ["luau", "vendored", "serialize"] }
+parley = "0.14"
 pipewire = "0.10"
 raw-window-handle = "0.6"
 rustix = { version = "1", features = ["event", "fs", "mm", "net", "pipe", "process", "shm", "time"] }

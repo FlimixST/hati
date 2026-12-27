@@ -1,19 +1,46 @@
-//! Single-line UTF-8 text input editing, selection, word stepping, and pointer hit-testing.
+//! Single-line UTF-8 text input backed by `parley::PlainEditor`.
+
+use std::cell::RefCell;
 
 use hati_core::Modifiers;
+use parley::{Affinity, Cursor, FontContext, LayoutContext, PlainEditor, PlainEditorDriver};
 
 const MULTI_CLICK_WINDOW_MS: u64 = 400;
 const MULTI_CLICK_TOLERANCE_PX: f32 = 6.0;
+const DEFAULT_EDITOR_FONT_SIZE: f32 = 14.0;
 
-/// Retained cursor, selection, and horizontal scroll state for one text input.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct SharedContexts {
+    font_cx: FontContext,
+    layout_cx: LayoutContext<()>,
+}
+
+thread_local! {
+    static EDITOR_CONTEXTS: RefCell<SharedContexts> = RefCell::new(SharedContexts {
+        font_cx: FontContext::new(),
+        layout_cx: LayoutContext::new(),
+    });
+}
+
+/// Retained editing, selection, and horizontal scroll state for one text input.
+#[derive(Debug, Clone)]
 pub struct TextInputState {
-    pub cursor: usize,
-    pub anchor: usize,
+    editor: PlainEditor<()>,
     pub scroll_x: f32,
     pub last_click_ms: u64,
     pub last_click_x: f32,
     pub click_count: u8,
+}
+
+impl Default for TextInputState {
+    fn default() -> Self {
+        Self {
+            editor: PlainEditor::new(DEFAULT_EDITOR_FONT_SIZE),
+            scroll_x: 0.0,
+            last_click_ms: 0,
+            last_click_x: 0.0,
+            click_count: 0,
+        }
+    }
 }
 
 /// Outcome produced by handling a keyboard event on a text input.
@@ -29,23 +56,24 @@ pub enum TextInputAction {
 }
 
 impl TextInputState {
-    /// Clamps `cursor` and `anchor` to valid UTF-8 character boundaries within `value`.
+    /// Syncs the editor buffer with `value`, clamping cursor and selection to UTF-8 boundaries.
     pub fn clamp(&mut self, value: &str) {
-        self.cursor = clamp_char_boundary(value, self.cursor);
-        self.anchor = clamp_char_boundary(value, self.anchor);
+        if self.editor.raw_text() != value {
+            self.editor.set_text(value);
+        }
+    }
+
+    /// Returns the caret byte offset clamped to a UTF-8 character boundary within `value`.
+    pub fn cursor(&self, value: &str) -> usize {
+        clamp_char_boundary(value, self.editor.raw_selection().focus().index())
     }
 
     /// Returns the ordered `(start, end)` byte range if a non-empty selection is active.
     pub fn selection(&self, value: &str) -> Option<(usize, usize)> {
-        let a = clamp_char_boundary(value, self.anchor);
-        let b = clamp_char_boundary(value, self.cursor);
-        if a == b {
-            None
-        } else if a < b {
-            Some((a, b))
-        } else {
-            Some((b, a))
-        }
+        let range = self.editor.raw_selection().text_range();
+        let start = clamp_char_boundary(value, range.start);
+        let end = clamp_char_boundary(value, range.end);
+        (start != end).then_some((start.min(end), start.max(end)))
     }
 
     /// Returns the selected UTF-8 slice if a non-empty selection is active.
@@ -61,15 +89,8 @@ impl TextInputState {
             .chars()
             .filter(|c| !matches!(c, '\r' | '\n'))
             .collect();
-        let (start, end) = self.selection(value).unwrap_or((self.cursor, self.cursor));
-        let mut next = String::with_capacity(value.len() - (end - start) + clean.len());
-        next.push_str(&value[..start]);
-        next.push_str(&clean);
-        next.push_str(&value[end..]);
-        let next_pos = start + clean.len();
-        self.cursor = next_pos;
-        self.anchor = next_pos;
-        next
+        self.with_driver(|drv| drv.insert_or_replace_selection(&clean));
+        self.editor.raw_text().to_string()
     }
 
     /// Processes a keyboard event against `value` and updates cursor/selection state.
@@ -90,29 +111,57 @@ impl TextInputState {
         }
         match key {
             "Left" => {
-                self.move_left(value, mods.shift, mods.ctrl);
+                self.with_driver(|drv| match (mods.shift, mods.ctrl) {
+                    (false, false) => drv.move_left(),
+                    (false, true) => drv.move_word_left(),
+                    (true, false) => drv.select_left(),
+                    (true, true) => drv.select_word_left(),
+                });
                 TextInputAction::None
             }
             "Right" => {
-                self.move_right(value, mods.shift, mods.ctrl);
+                self.with_driver(|drv| match (mods.shift, mods.ctrl) {
+                    (false, false) => drv.move_right(),
+                    (false, true) => drv.move_word_right(),
+                    (true, false) => drv.select_right(),
+                    (true, true) => drv.select_word_right(),
+                });
                 TextInputAction::None
             }
             "Home" => {
-                self.cursor = 0;
-                if !mods.shift {
-                    self.anchor = 0;
-                }
+                self.with_driver(|drv| {
+                    if mods.shift {
+                        drv.select_to_text_start();
+                    } else {
+                        drv.move_to_text_start();
+                    }
+                });
                 TextInputAction::None
             }
             "End" => {
-                self.cursor = value.len();
-                if !mods.shift {
-                    self.anchor = value.len();
-                }
+                self.with_driver(|drv| {
+                    if mods.shift {
+                        drv.select_to_text_end();
+                    } else {
+                        drv.move_to_text_end();
+                    }
+                });
                 TextInputAction::None
             }
-            "BackSpace" | "Backspace" => self.delete_backward(value, mods.ctrl),
-            "Delete" => self.delete_forward(value, mods.ctrl),
+            "BackSpace" | "Backspace" => self.apply_delete(value, |drv| {
+                if mods.ctrl {
+                    drv.backdelete_word();
+                } else {
+                    drv.backdelete();
+                }
+            }),
+            "Delete" => self.apply_delete(value, |drv| {
+                if mods.ctrl {
+                    drv.delete_word();
+                } else {
+                    drv.delete();
+                }
+            }),
             "Return" | "KP_Enter" | "Enter" => TextInputAction::Submit(value.to_string()),
             "Escape" => TextInputAction::Escape,
             _ => self.handle_text_insert(value, text, mods),
@@ -142,23 +191,18 @@ impl TextInputState {
         let content_x = (local_x + self.scroll_x).max(0.0);
         let offset = byte_offset_at_x(value, content_x, measure);
 
-        match self.click_count {
-            3 => {
-                self.anchor = 0;
-                self.cursor = value.len();
-            }
+        let click_count = self.click_count;
+        self.with_driver(|drv| match click_count {
+            3 => drv.select_all(),
             2 => {
-                let (start, end) = word_bounds(value, offset);
-                self.anchor = start;
-                self.cursor = end;
+                let layout = drv.layout();
+                let rect = Cursor::from_byte_index(layout, offset, Affinity::Downstream)
+                    .geometry(layout, 0.0);
+                drv.select_word_at_point(rect.x0 as f32, ((rect.y0 + rect.y1) * 0.5) as f32);
             }
-            _ => {
-                self.cursor = offset;
-                if !shift {
-                    self.anchor = offset;
-                }
-            }
-        }
+            _ if shift => drv.extend_selection_to_byte(offset),
+            _ => drv.move_to_byte(offset),
+        });
     }
 
     /// Updates drag selection while the primary pointer button is held.
@@ -170,7 +214,8 @@ impl TextInputState {
     ) {
         self.clamp(value);
         let content_x = (local_x + self.scroll_x).max(0.0);
-        self.cursor = byte_offset_at_x(value, content_x, measure);
+        let offset = byte_offset_at_x(value, content_x, measure);
+        self.with_driver(|drv| drv.extend_selection_to_byte(offset));
     }
 
     /// Scrolls horizontally so the caret remains inside `0..viewport_width`.
@@ -185,7 +230,8 @@ impl TextInputState {
             self.scroll_x = 0.0;
             return;
         }
-        let caret_x = measure(&value[..self.cursor]);
+        let cursor = self.cursor(value);
+        let caret_x = measure(&value[..cursor]);
         let margin = 2.0_f32.min(viewport_width * 0.25);
         if caret_x < self.scroll_x {
             self.scroll_x = caret_x.max(0.0);
@@ -194,11 +240,33 @@ impl TextInputState {
         }
     }
 
+    fn with_driver<R>(&mut self, f: impl FnOnce(&mut PlainEditorDriver<'_, ()>) -> R) -> R {
+        EDITOR_CONTEXTS.with(|cell| {
+            let mut ctx = cell.borrow_mut();
+            let SharedContexts { font_cx, layout_cx } = &mut *ctx;
+            let mut driver = self.editor.driver(font_cx, layout_cx);
+            f(&mut driver)
+        })
+    }
+
+    fn apply_delete(
+        &mut self,
+        value: &str,
+        op: impl FnOnce(&mut PlainEditorDriver<'_, ()>),
+    ) -> TextInputAction {
+        self.with_driver(op);
+        let next = self.editor.raw_text();
+        if next == value {
+            TextInputAction::None
+        } else {
+            TextInputAction::Changed(next.to_string())
+        }
+    }
+
     fn handle_ctrl_shortcut(&mut self, value: &str, key: &str) -> Option<TextInputAction> {
         match key {
             "a" | "A" | "Cyrillic_ef" | "Cyrillic_EF" => {
-                self.anchor = 0;
-                self.cursor = value.len();
+                self.with_driver(|drv| drv.select_all());
                 Some(TextInputAction::None)
             }
             "c" | "C" | "Cyrillic_es" | "Cyrillic_ES" => {
@@ -208,100 +276,29 @@ impl TextInputState {
                 Some(TextInputAction::Copy(sel.to_string()))
             }
             "x" | "X" | "Cyrillic_che" | "Cyrillic_CHE" => {
-                let Some((start, end)) = self.selection(value) else {
+                let Some(copied) = self.selected_text(value).map(str::to_owned) else {
                     return Some(TextInputAction::None);
                 };
-                let copied = value[start..end].to_string();
-                let next = delete_range(value, start, end);
-                self.cursor = start;
-                self.anchor = start;
-                Some(TextInputAction::Cut { next, copied })
+                self.with_driver(|drv| drv.delete_selection());
+                Some(TextInputAction::Cut {
+                    next: self.editor.raw_text().to_string(),
+                    copied,
+                })
             }
             "v" | "V" | "Cyrillic_em" | "Cyrillic_EM" => Some(TextInputAction::RequestPaste),
             "u" | "U" | "Cyrillic_ghe" | "Cyrillic_GHE" => {
-                if self.cursor == 0 && self.anchor == 0 {
+                let cursor = self.cursor(value);
+                if cursor == 0 {
                     return Some(TextInputAction::None);
                 }
-                let next = delete_range(value, 0, self.cursor);
-                self.cursor = 0;
-                self.anchor = 0;
-                Some(TextInputAction::Changed(next))
+                self.with_driver(|drv| {
+                    drv.select_byte_range(0, cursor);
+                    drv.delete_selection();
+                });
+                Some(TextInputAction::Changed(self.editor.raw_text().to_string()))
             }
             _ => None,
         }
-    }
-
-    fn move_left(&mut self, value: &str, shift: bool, ctrl: bool) {
-        if !shift && let Some((start, _)) = self.selection(value) {
-            self.cursor = start;
-            self.anchor = start;
-            return;
-        }
-        self.cursor = if ctrl {
-            prev_word(value, self.cursor)
-        } else {
-            prev_char(value, self.cursor)
-        };
-        if !shift {
-            self.anchor = self.cursor;
-        }
-    }
-
-    fn move_right(&mut self, value: &str, shift: bool, ctrl: bool) {
-        if !shift && let Some((_, end)) = self.selection(value) {
-            self.cursor = end;
-            self.anchor = end;
-            return;
-        }
-        self.cursor = if ctrl {
-            next_word(value, self.cursor)
-        } else {
-            next_char(value, self.cursor)
-        };
-        if !shift {
-            self.anchor = self.cursor;
-        }
-    }
-
-    fn delete_backward(&mut self, value: &str, ctrl: bool) -> TextInputAction {
-        if let Some((start, end)) = self.selection(value) {
-            let next = delete_range(value, start, end);
-            self.cursor = start;
-            self.anchor = start;
-            return TextInputAction::Changed(next);
-        }
-        if self.cursor == 0 {
-            return TextInputAction::None;
-        }
-        let target = if ctrl {
-            prev_word(value, self.cursor)
-        } else {
-            prev_char(value, self.cursor)
-        };
-        let next = delete_range(value, target, self.cursor);
-        self.cursor = target;
-        self.anchor = target;
-        TextInputAction::Changed(next)
-    }
-
-    fn delete_forward(&mut self, value: &str, ctrl: bool) -> TextInputAction {
-        if let Some((start, end)) = self.selection(value) {
-            let next = delete_range(value, start, end);
-            self.cursor = start;
-            self.anchor = start;
-            return TextInputAction::Changed(next);
-        }
-        if self.cursor >= value.len() {
-            return TextInputAction::None;
-        }
-        let target = if ctrl {
-            next_word(value, self.cursor)
-        } else {
-            next_char(value, self.cursor)
-        };
-        let next = delete_range(value, self.cursor, target);
-        self.anchor = self.cursor;
-        TextInputAction::Changed(next)
     }
 
     fn handle_text_insert(
@@ -325,13 +322,6 @@ impl TextInputState {
     }
 }
 
-fn delete_range(value: &str, start: usize, end: usize) -> String {
-    let mut next = String::with_capacity(value.len().saturating_sub(end.saturating_sub(start)));
-    next.push_str(&value[..start]);
-    next.push_str(&value[end..]);
-    next
-}
-
 /// Clamps `offset` down to the nearest valid UTF-8 character boundary in `text`.
 pub fn clamp_char_boundary(text: &str, offset: usize) -> usize {
     let mut idx = offset.min(text.len());
@@ -339,114 +329,6 @@ pub fn clamp_char_boundary(text: &str, offset: usize) -> usize {
         idx -= 1;
     }
     idx
-}
-
-/// Returns the UTF-8 byte offset of the character preceding `offset`.
-pub fn prev_char(text: &str, offset: usize) -> usize {
-    let idx = clamp_char_boundary(text, offset);
-    if idx == 0 {
-        return 0;
-    }
-    text[..idx]
-        .char_indices()
-        .next_back()
-        .map_or(0, |(pos, _)| pos)
-}
-
-/// Returns the UTF-8 byte offset of the character following `offset`.
-pub fn next_char(text: &str, offset: usize) -> usize {
-    let idx = clamp_char_boundary(text, offset);
-    if idx >= text.len() {
-        return text.len();
-    }
-    text[idx..]
-        .chars()
-        .next()
-        .map_or(text.len(), |ch| idx + ch.len_utf8())
-}
-
-fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
-}
-
-/// Returns the byte offset of the start of the previous word from `offset`.
-pub fn prev_word(text: &str, offset: usize) -> usize {
-    let idx = clamp_char_boundary(text, offset);
-    let mut iter = text[..idx].char_indices().rev().peekable();
-    while let Some(&(_, ch)) = iter.peek() {
-        if !is_word_char(ch) {
-            iter.next();
-        } else {
-            break;
-        }
-    }
-    let mut result = 0;
-    while let Some(&(pos, ch)) = iter.peek() {
-        if is_word_char(ch) {
-            result = pos;
-            iter.next();
-        } else {
-            break;
-        }
-    }
-    result
-}
-
-/// Returns the byte offset of the end of the next word from `offset`.
-pub fn next_word(text: &str, offset: usize) -> usize {
-    let idx = clamp_char_boundary(text, offset);
-    let mut iter = text[idx..].char_indices().peekable();
-    while let Some(&(_, ch)) = iter.peek() {
-        if !is_word_char(ch) {
-            iter.next();
-        } else {
-            break;
-        }
-    }
-    while let Some(&(_, ch)) = iter.peek() {
-        if is_word_char(ch) {
-            iter.next();
-        } else {
-            break;
-        }
-    }
-    iter.peek().map_or(text.len(), |&(rel, _)| idx + rel)
-}
-
-/// Returns `(start, end)` byte bounds of the word or non-word run containing `offset`.
-pub fn word_bounds(text: &str, offset: usize) -> (usize, usize) {
-    let idx = clamp_char_boundary(text, offset);
-    if text.is_empty() {
-        return (0, 0);
-    }
-    let probe = if idx < text.len() {
-        idx
-    } else {
-        prev_char(text, idx)
-    };
-    let Some(ch) = text[probe..].chars().next() else {
-        return (0, 0);
-    };
-    let want_word = is_word_char(ch);
-
-    let mut start = probe;
-    for (pos, c) in text[..probe].char_indices().rev() {
-        if is_word_char(c) == want_word {
-            start = pos;
-        } else {
-            break;
-        }
-    }
-
-    let mut end = probe;
-    for (rel, c) in text[probe..].char_indices() {
-        if is_word_char(c) == want_word {
-            end = probe + rel + c.len_utf8();
-        } else {
-            break;
-        }
-    }
-    (start, end)
 }
 
 /// Finds the UTF-8 byte offset whose measured prefix width is closest to `target_x`.
@@ -493,12 +375,31 @@ mod tests {
     #[test]
     fn utf8_char_and_word_navigation() {
         let text = "hello мир world";
-        assert_eq!(next_char(text, 6), 8);
-        assert_eq!(prev_char(text, 8), 6);
-        assert_eq!(next_word(text, 0), 5);
-        assert_eq!(next_word(text, 5), 12);
-        assert_eq!(prev_word(text, text.len()), 13);
-        assert_eq!(word_bounds(text, 8), (6, 12));
+        let none = Modifiers::default();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let mut state = TextInputState::default();
+
+        state.handle_key(text, "Home", None, none);
+        assert_eq!(state.cursor(text), 0);
+
+        state.handle_key(text, "Right", None, ctrl);
+        assert_eq!(state.cursor(text), 5);
+
+        // Step right over the space and into the Cyrillic word.
+        state.handle_key(text, "Right", None, none);
+        assert_eq!(state.cursor(text), 6);
+        state.handle_key(text, "Right", None, none);
+        assert_eq!(state.cursor(text), 8);
+        state.handle_key(text, "Left", None, none);
+        assert_eq!(state.cursor(text), 6);
+
+        state.handle_key(text, "End", None, none);
+        assert_eq!(state.cursor(text), text.len());
+        state.handle_key(text, "Left", None, ctrl);
+        assert_eq!(state.cursor(text), 13);
     }
 
     #[test]
@@ -534,8 +435,8 @@ mod tests {
             TextInputAction::RequestPaste
         );
 
-        state.cursor = 5;
-        state.anchor = 5;
+        state.clamp(value);
+        state.with_driver(|drv| drv.move_to_byte(5));
         assert_eq!(
             state.handle_key(value, "Cyrillic_ghe", None, ctrl),
             TextInputAction::Changed(" world".to_string())
@@ -549,8 +450,8 @@ mod tests {
         let mut measure = mono_measure;
 
         state.handle_pointer_down(value, 22.0, 100, false, &mut measure);
-        assert_eq!(state.cursor, 2);
-        assert_eq!(state.anchor, 2);
+        assert_eq!(state.cursor(value), 2);
+        assert_eq!(state.selection(value), None);
 
         state.handle_pointer_drag(value, 54.0, &mut measure);
         assert_eq!(state.selection(value), Some((2, 5)));
