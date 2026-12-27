@@ -11,6 +11,7 @@ hati-core.workspace = true
 image.workspace = true
 log.workspace = true
 mani.workspace = true
+material-colors.workspace = true
 raw-window-handle.workspace = true
 slotmap.workspace = true
 thiserror.workspace = true

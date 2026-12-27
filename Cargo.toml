@@ -28,6 +28,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 libc = "0.2"
 log = "0.4"
 mani = { path = "../mani/crates/mani", features = ["mmd", "vulkan-dmabuf"] }
+material-colors = { version = "0.5", features = ["quantize"] }
 mlua = { version = "0.10", features = ["luau", "vendored", "serialize"] }
 pipewire = "0.10"
 raw-window-handle = "0.6"
