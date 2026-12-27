@@ -1,10 +1,19 @@
-//! Wayland seat, pointer, cursor shape, and XKB keyboard dispatch.
+//! SCTK seat, pointer, cursor shape, and keyboard handlers.
 
-use hati_core::{CursorShape, Position};
-use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
-use wayland_client::protocol::wl_pointer::{self, WlPointer};
-use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use hati_core::{CursorShape, Modifiers, Position};
+use smithay_client_toolkit::seat::keyboard::{
+    KeyEvent, KeyboardHandler, Keysym, Modifiers as SctkModifiers, RawModifiers,
+    RepeatInfo as SctkRepeatInfo,
+};
+use smithay_client_toolkit::seat::pointer::{
+    AxisScroll, PointerEvent, PointerEventKind, PointerHandler,
+};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use wayland_client::protocol::wl_keyboard::WlKeyboard;
+use wayland_client::protocol::wl_pointer::WlPointer;
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1;
 use xkbcommon::xkb;
 
@@ -12,7 +21,7 @@ use crate::types::WindowEvent;
 use crate::wayland::WaylandState;
 
 pub(crate) struct RepeatInfo {
-    pub code: u32,
+    pub raw_code: u32,
     pub name: String,
     pub text: String,
 }
@@ -38,310 +47,382 @@ pub(crate) fn to_protocol_cursor(shape: CursorShape) -> wp_cursor_shape_device_v
     }
 }
 
-impl Dispatch<WlSeat, ()> for WaylandState {
-    fn event(
-        state: &mut Self,
-        seat: &WlSeat,
-        event: wl_seat::Event,
-        _: &(),
+fn scroll_steps(axis: AxisScroll) -> f64 {
+    if axis.value120 != 0 {
+        -(f64::from(axis.value120) / 120.0)
+    } else if axis.discrete != 0 {
+        -f64::from(axis.discrete)
+    } else {
+        -(axis.absolute / 10.0)
+    }
+}
+
+impl SeatHandler for WaylandState {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: WlSeat) {
+        if self.seat.is_none() {
+            self.seat = Some(seat.clone());
+            self.ensure_data_device(qh);
+        }
+    }
+
+    fn new_capability(
+        &mut self,
         _: &Connection,
         qh: &QueueHandle<Self>,
+        seat: WlSeat,
+        capability: Capability,
     ) {
-        let wl_seat::Event::Capabilities {
-            capabilities: WEnum::Value(caps),
-        } = event
-        else {
-            return;
-        };
-
-        if caps.contains(wl_seat::Capability::Pointer) {
-            if state.pointer.is_none() {
-                state.pointer = Some(seat.get_pointer(qh, ()));
-                state.ensure_cursor_device(qh);
-            }
-        } else if let Some(ptr) = state.pointer.take() {
-            if let Some(dev) = state.cursor_device.take() {
-                dev.destroy();
-            }
-            ptr.release();
-            if let Some(win_id) = state.active_window.take() {
-                if let Some(win) = state.windows.get_mut(win_id) {
-                    win.set_pointer_position(None);
-                }
-                state.push_window_event(WindowEvent::Motion {
-                    window_id: win_id,
-                    position: None,
-                });
-            }
+        if self.seat.is_none() {
+            self.seat = Some(seat.clone());
+            self.ensure_data_device(qh);
         }
-
-        if caps.contains(wl_seat::Capability::Keyboard) {
-            if state.keyboard.is_none() {
-                state.keyboard = Some(seat.get_keyboard(qh, ()));
+        if self.seat.as_ref().is_none_or(|s| s.id() != seat.id()) {
+            return;
+        }
+        match capability {
+            Capability::Pointer if self.pointer.is_none() => {
+                if let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) {
+                    self.pointer = Some(pointer);
+                    self.ensure_cursor_device(qh);
+                }
             }
-        } else if let Some(kb) = state.keyboard.take() {
-            kb.release();
-            state.stop_repeat();
-            state.keyboard_focus = None;
+            Capability::Keyboard if self.keyboard.is_none() => {
+                if let Ok(keyboard) = self.seat_state.get_keyboard(qh, &seat, None) {
+                    self.keyboard = Some(keyboard);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        seat: WlSeat,
+        capability: Capability,
+    ) {
+        if self.seat.as_ref().is_none_or(|s| s.id() != seat.id()) {
+            return;
+        }
+        match capability {
+            Capability::Pointer => {
+                if let Some(dev) = self.cursor_device.take() {
+                    dev.destroy();
+                }
+                if let Some(ptr) = self.pointer.take() {
+                    ptr.release();
+                }
+                if let Some(win_id) = self.active_window.take() {
+                    if let Some(win) = self.windows.get_mut(win_id) {
+                        win.set_pointer_position(None);
+                    }
+                    self.push_window_event(WindowEvent::Motion {
+                        window_id: win_id,
+                        position: None,
+                    });
+                }
+            }
+            Capability::Keyboard => {
+                if let Some(kb) = self.keyboard.take() {
+                    kb.release();
+                }
+                self.stop_repeat();
+                self.keyboard_focus = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
+        if self.seat.as_ref().is_some_and(|s| s.id() == seat.id()) {
+            self.seat = None;
+            self.clipboard.clear_data_device();
         }
     }
 }
 
-impl Dispatch<WlPointer, ()> for WaylandState {
-    fn event(
-        state: &mut Self,
-        _: &WlPointer,
-        event: wl_pointer::Event,
-        _: &(),
+impl PointerHandler for WaylandState {
+    fn pointer_frame(
+        &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
+        _: &WlPointer,
+        events: &[PointerEvent],
     ) {
-        match event {
-            wl_pointer::Event::Enter {
-                serial,
-                surface,
-                surface_x,
-                surface_y,
-            } => {
-                state.pointer_enter_serial = serial;
-                let target = state.target_window_for_surface(&surface);
-                if let Some(prev) = state.active_window
-                    && Some(prev) != target
-                {
-                    if let Some(win) = state.windows.get_mut(prev) {
-                        win.set_pointer_position(None);
+        for event in events {
+            let target = self.target_window_for_surface(&event.surface);
+            let pos = Position {
+                x: event.position.0,
+                y: event.position.1,
+            };
+            match event.kind {
+                PointerEventKind::Enter { serial } => {
+                    self.pointer_enter_serial = serial;
+                    if let Some(prev) = self.active_window
+                        && Some(prev) != target
+                    {
+                        if let Some(win) = self.windows.get_mut(prev) {
+                            win.set_pointer_position(None);
+                        }
+                        self.push_window_event(WindowEvent::Motion {
+                            window_id: prev,
+                            position: None,
+                        });
                     }
-                    state.push_window_event(WindowEvent::Motion {
-                        window_id: prev,
-                        position: None,
-                    });
+                    self.active_window = target;
+                    if let Some(win_id) = target {
+                        if let Some(win) = self.windows.get_mut(win_id) {
+                            win.set_pointer_position(Some(pos));
+                        }
+                        self.push_window_event(WindowEvent::Motion {
+                            window_id: win_id,
+                            position: Some(pos),
+                        });
+                    }
                 }
-                state.active_window = target;
-                if let Some(win_id) = target {
-                    let pos = Position {
-                        x: surface_x,
-                        y: surface_y,
+                PointerEventKind::Leave { .. } => {
+                    if let Some(win_id) = self.active_window.take() {
+                        if let Some(win) = self.windows.get_mut(win_id) {
+                            win.set_pointer_position(None);
+                        }
+                        self.push_window_event(WindowEvent::Motion {
+                            window_id: win_id,
+                            position: None,
+                        });
+                    }
+                }
+                PointerEventKind::Motion { .. } => {
+                    let Some(win_id) = target.or(self.active_window) else {
+                        continue;
                     };
-                    if let Some(win) = state.windows.get_mut(win_id) {
+                    if let Some(win) = self.windows.get_mut(win_id) {
+                        if win.position.is_none() {
+                            continue;
+                        }
                         win.set_pointer_position(Some(pos));
                     }
-                    state.push_window_event(WindowEvent::Motion {
+                    self.push_window_event(WindowEvent::Motion {
                         window_id: win_id,
                         position: Some(pos),
                     });
                 }
-            }
-            wl_pointer::Event::Leave { .. } => {
-                if let Some(win_id) = state.active_window.take() {
-                    if let Some(win) = state.windows.get_mut(win_id) {
-                        win.set_pointer_position(None);
-                    }
-                    state.push_window_event(WindowEvent::Motion {
+                PointerEventKind::Press { button, serial, .. } => {
+                    self.serial = serial;
+                    let Some(win_id) = target.or(self.active_window) else {
+                        continue;
+                    };
+                    let Some(position) = self.windows.get(win_id).and_then(|w| w.position) else {
+                        continue;
+                    };
+                    self.push_window_event(WindowEvent::Button {
                         window_id: win_id,
-                        position: None,
-                    });
-                }
-            }
-            wl_pointer::Event::Motion {
-                surface_x,
-                surface_y,
-                ..
-            } => {
-                let Some(win_id) = state.active_window else {
-                    return;
-                };
-                let pos = Position {
-                    x: surface_x,
-                    y: surface_y,
-                };
-                if let Some(win) = state.windows.get_mut(win_id) {
-                    if win.position.is_none() {
-                        return;
-                    }
-                    win.set_pointer_position(Some(pos));
-                }
-                state.push_window_event(WindowEvent::Motion {
-                    window_id: win_id,
-                    position: Some(pos),
-                });
-            }
-            wl_pointer::Event::Button {
-                serial,
-                button,
-                state: btn_state,
-                ..
-            } => {
-                state.serial = serial;
-                let Some(win_id) = state.active_window else {
-                    return;
-                };
-                let Some(win) = state.windows.get(win_id) else {
-                    return;
-                };
-                let Some(position) = win.position else {
-                    return;
-                };
-                let down = matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
-                state.push_window_event(WindowEvent::Button {
-                    window_id: win_id,
-                    button,
-                    down,
-                    position,
-                });
-            }
-            wl_pointer::Event::Axis { axis, value, .. } => {
-                let Some(win_id) = state.active_window else {
-                    return;
-                };
-                let WEnum::Value(axis) = axis else { return };
-                if let Some(win) = state.windows.get_mut(win_id) {
-                    win.pointer_axis(axis, value, None);
-                }
-            }
-            wl_pointer::Event::AxisDiscrete { axis, discrete } => {
-                let Some(win_id) = state.active_window else {
-                    return;
-                };
-                let WEnum::Value(axis) = axis else { return };
-                if let Some(win) = state.windows.get_mut(win_id) {
-                    win.pointer_axis(axis, 0.0, Some(discrete));
-                }
-            }
-            wl_pointer::Event::Frame => {
-                let Some(win_id) = state.active_window else {
-                    return;
-                };
-                let Some(win) = state.windows.get_mut(win_id) else {
-                    return;
-                };
-                let (dx, dy) = win.take_scroll_delta();
-                let Some(position) = win.position else {
-                    return;
-                };
-                if dx != 0.0 || dy != 0.0 {
-                    state.push_window_event(WindowEvent::Scroll {
-                        window_id: win_id,
+                        button,
+                        down: true,
                         position,
-                        dy,
-                        dx,
                     });
                 }
+                PointerEventKind::Release { button, serial, .. } => {
+                    self.serial = serial;
+                    let Some(win_id) = target.or(self.active_window) else {
+                        continue;
+                    };
+                    let Some(position) = self.windows.get(win_id).and_then(|w| w.position) else {
+                        continue;
+                    };
+                    self.push_window_event(WindowEvent::Button {
+                        window_id: win_id,
+                        button,
+                        down: false,
+                        position,
+                    });
+                }
+                PointerEventKind::Axis {
+                    horizontal,
+                    vertical,
+                    ..
+                } => {
+                    let Some(win_id) = target.or(self.active_window) else {
+                        continue;
+                    };
+                    let Some(position) = self.windows.get(win_id).and_then(|w| w.position) else {
+                        continue;
+                    };
+                    let dx = scroll_steps(horizontal);
+                    let dy = scroll_steps(vertical);
+                    if dx != 0.0 || dy != 0.0 {
+                        self.push_window_event(WindowEvent::Scroll {
+                            window_id: win_id,
+                            position,
+                            dy,
+                            dx,
+                        });
+                    }
+                }
             }
-            _ => {}
         }
     }
 }
 
-impl Dispatch<WlKeyboard, ()> for WaylandState {
-    fn event(
-        state: &mut Self,
-        _: &WlKeyboard,
-        event: wl_keyboard::Event,
-        _: &(),
+impl KeyboardHandler for WaylandState {
+    fn enter(
+        &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        surface: &WlSurface,
+        serial: u32,
+        _: &[u32],
+        _: &[Keysym],
     ) {
-        match event {
-            wl_keyboard::Event::Keymap { format, fd, size } => {
-                if !matches!(format, WEnum::Value(wl_keyboard::KeymapFormat::XkbV1)) {
-                    return;
-                }
-                if state.xkb_context.is_none() {
-                    state.xkb_context = Some(xkb::Context::new(xkb::CONTEXT_NO_FLAGS));
-                }
-                let Some(ctx) = &state.xkb_context else {
-                    return;
-                };
-                // SAFETY: fd is a valid Wayland keymap shm fd of `size` bytes.
-                let compiled = unsafe {
-                    xkb::Keymap::new_from_fd(
-                        ctx,
-                        fd,
-                        size as usize,
-                        xkb::KEYMAP_FORMAT_TEXT_V1,
-                        xkb::KEYMAP_COMPILE_NO_FLAGS,
-                    )
-                };
-                if let Ok(Some(km)) = compiled {
-                    state.xkb_state = Some(xkb::State::new(&km));
-                    state.xkb_keymap = Some(km);
-                }
-            }
-            wl_keyboard::Event::Enter {
-                serial, surface, ..
-            } => {
-                state.stop_repeat();
-                state.serial = serial;
-                state.keyboard_focus = state.target_window_for_surface(&surface);
-            }
-            wl_keyboard::Event::Leave { .. } => {
-                state.stop_repeat();
-                if let Some(prev) = state.keyboard_focus.take() {
-                    state.push_window_event(WindowEvent::KeyboardLeave { window_id: prev });
-                }
-            }
-            wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.repeat_rate = rate;
-                state.repeat_delay = delay;
-                if rate <= 0 {
-                    state.stop_repeat();
-                }
-            }
-            wl_keyboard::Event::Modifiers {
-                mods_depressed,
-                mods_latched,
-                mods_locked,
-                group,
-                ..
-            } => {
-                if let Some(xkb_state) = &mut state.xkb_state {
-                    xkb_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                }
-            }
-            wl_keyboard::Event::Key {
-                serial,
-                key,
-                state: key_state,
-                ..
-            } => {
-                state.serial = serial;
-                // Wayland keycodes are Linux evdev scancodes; XKB offsets them by 8.
-                let Some(code) = key.checked_add(8) else {
-                    return;
-                };
-                let pressed = matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
+        self.stop_repeat();
+        self.serial = serial;
+        self.keyboard_focus = self.target_window_for_surface(surface);
+    }
 
-                if !pressed {
-                    if state.repeat_active.as_ref().is_some_and(|r| r.code == code) {
-                        state.stop_repeat();
-                    }
-                    return;
-                }
-
-                let (name, text) = {
-                    let Some(xkb_state) = &state.xkb_state else {
-                        return;
-                    };
-                    let keycode = xkb::Keycode::new(code);
-                    let sym = xkb_state.key_get_one_sym(keycode);
-                    let name = xkb::keysym_get_name(sym);
-                    let text = xkb_state.key_get_utf8(keycode);
-                    (name, text)
-                };
-
-                let Some(win_id) = state.keyboard_focus else {
-                    return;
-                };
-                let mods = state.current_modifiers();
-                state.push_window_event(WindowEvent::Key {
-                    window_id: win_id,
-                    name: name.clone(),
-                    text: text.clone(),
-                    mods,
-                });
-                state.start_repeat(code, name, text);
-            }
-            _ => {}
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: &WlSurface,
+        _: u32,
+    ) {
+        self.stop_repeat();
+        if let Some(prev) = self.keyboard_focus.take() {
+            self.push_window_event(WindowEvent::KeyboardLeave { window_id: prev });
         }
+    }
+
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        serial: u32,
+        event: KeyEvent,
+    ) {
+        self.serial = serial;
+        let Some(win_id) = self.keyboard_focus else {
+            return;
+        };
+        let name = xkb::keysym_get_name(xkb::Keysym::new(event.keysym.raw()));
+        let text = event.utf8.unwrap_or_default();
+        let mods = self.modifiers;
+        self.push_window_event(WindowEvent::Key {
+            window_id: win_id,
+            name: name.clone(),
+            text: text.clone(),
+            mods,
+        });
+        self.start_repeat(event.raw_code, name, text);
+    }
+
+    fn repeat_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        serial: u32,
+        event: KeyEvent,
+    ) {
+        self.serial = serial;
+        // Compositor-driven repeat (wl_keyboard v10+); disarm local fallback timer.
+        self.stop_repeat();
+        let Some(win_id) = self.keyboard_focus else {
+            return;
+        };
+        let name = xkb::keysym_get_name(xkb::Keysym::new(event.keysym.raw()));
+        let text = event.utf8.unwrap_or_default();
+        let mods = self.modifiers;
+        self.push_window_event(WindowEvent::Key {
+            window_id: win_id,
+            name,
+            text,
+            mods,
+        });
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        serial: u32,
+        event: KeyEvent,
+    ) {
+        self.serial = serial;
+        if self
+            .repeat_active
+            .as_ref()
+            .is_some_and(|r| r.raw_code == event.raw_code)
+        {
+            self.stop_repeat();
+        }
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        _: u32,
+        modifiers: SctkModifiers,
+        _: RawModifiers,
+        _: u32,
+    ) {
+        self.modifiers = Modifiers {
+            shift: modifiers.shift,
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
+            super_key: modifiers.logo,
+        };
+    }
+
+    fn update_repeat_info(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlKeyboard,
+        info: SctkRepeatInfo,
+    ) {
+        match info {
+            SctkRepeatInfo::Repeat { rate, delay } => {
+                self.repeat_rate = i32::try_from(rate.get()).unwrap_or(25);
+                self.repeat_delay = i32::try_from(delay).unwrap_or(400);
+            }
+            SctkRepeatInfo::Disable => {
+                self.repeat_rate = 0;
+                self.stop_repeat();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_steps_prefers_discrete_wheel_steps_over_touchpad_distance() {
+        assert_eq!(
+            scroll_steps(AxisScroll {
+                absolute: 15.0,
+                discrete: 2,
+                ..AxisScroll::default()
+            }),
+            -2.0
+        );
+        assert_eq!(
+            scroll_steps(AxisScroll {
+                absolute: -2.5,
+                ..AxisScroll::default()
+            }),
+            0.25
+        );
     }
 }

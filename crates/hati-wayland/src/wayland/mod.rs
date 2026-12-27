@@ -1,4 +1,4 @@
-//! Wayland client connection, event queue integration, and shared protocol state.
+//! Wayland client connection backed by `smithay-client-toolkit` and integrated with [`Reactor`].
 
 mod clipboard;
 mod input;
@@ -11,37 +11,47 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::time::Duration;
 
-use hati_core::{CursorShape, FdToken, Modifiers, Reactor, ShmBuffer, TimerToken, WindowId};
+use hati_core::{CursorShape, FdToken, Modifiers, Reactor, TimerToken, WindowId};
 use rustix::event::epoll::EventFlags;
 use slotmap::SlotMap;
+use smithay_client_toolkit::compositor::CompositorState;
+use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
+use smithay_client_toolkit::output::OutputState;
+use smithay_client_toolkit::registry::RegistryState;
+use smithay_client_toolkit::seat::SeatState;
+use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
+use smithay_client_toolkit::shell::wlr_layer::LayerShell;
+use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shm::Shm;
+use smithay_client_toolkit::shm::slot::{Buffer as ShmSlotBuffer, SlotPool};
 use thiserror::Error;
 use wayland_client::backend::ReadEventsGuard;
-use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
-use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_output::{Transform, WlOutput};
 use wayland_client::protocol::wl_pointer::WlPointer;
-use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::protocol::wl_shm::{self, WlShm};
-use wayland_client::protocol::wl_shm_pool::WlShmPool;
+use wayland_client::protocol::wl_shm;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1;
+use wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1;
 use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1;
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1;
+use wayland_protocols::ext::workspace::v1::client::ext_workspace_manager_v1::ExtWorkspaceManagerV1;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
-use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
-use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1;
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
-use xkbcommon::xkb;
 
 use crate::capture::{
     CaptureManager, OutputCaptureError, capture_output_rgba, capture_output_rgba_screencopy,
 };
 use crate::hotkeys::{HotkeyBackup, HotkeyError, HotkeyManager, XxModifiers};
+use crate::protocols::hyprland_global_shortcuts_v1::hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1;
+use crate::protocols::xx_hotkey_v1::xx_hotkey_manager_v1::XxHotkeyManagerV1;
 use crate::surface::SCALE_BASE;
 use crate::types::{
     CapturedImage, InputMode, InputRect, OutputInfo, PopupPlacement, WindowEvent, WindowKind,
@@ -49,7 +59,7 @@ use crate::types::{
 };
 use crate::wayland::clipboard::ClipboardState;
 use crate::wayland::input::{RepeatInfo, to_protocol_cursor};
-use crate::wayland::registry::{OutputSlot, probe_output_scales, probe_scale};
+use crate::wayland::registry::{probe_output_scales, probe_scale};
 use crate::window::{PlatformWindow, SurfaceEnv};
 use crate::wm::WmTracker;
 
@@ -75,30 +85,31 @@ pub enum WaylandError {
 /// Internal Wayland dispatch state owned by [`WaylandConnection`].
 pub struct WaylandState {
     pub(crate) needs_update: bool,
-    pub(crate) compositor: Option<WlCompositor>,
-    pub(crate) shm: Option<WlShm>,
+    pub(crate) registry_state: RegistryState,
+    pub(crate) compositor_state: CompositorState,
+    pub(crate) layer_shell: LayerShell,
+    pub(crate) xdg_shell: Option<XdgShell>,
+    pub(crate) shm: Option<Shm>,
+    pub(crate) output_state: OutputState,
+    pub(crate) seat_state: SeatState,
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
     pub(crate) output_source_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
     pub(crate) screencopy_mgr: Option<(ZwlrScreencopyManagerV1, u32)>,
-    pub(crate) layer_shell: Option<ZwlrLayerShellV1>,
-    pub(crate) wm_base: Option<XdgWmBase>,
     pub(crate) viewporter: Option<WpViewporter>,
     pub(crate) fractional_scale: Option<WpFractionalScaleManagerV1>,
-    pub(crate) cursor_shape_mgr: Option<WpCursorShapeManagerV1>,
+    pub(crate) cursor_shape_mgr: Option<CursorShapeManager>,
     pub(crate) cursor_device: Option<WpCursorShapeDeviceV1>,
     pub(crate) clipboard: ClipboardState,
     pub(crate) seat: Option<WlSeat>,
     pub(crate) pointer: Option<WlPointer>,
     pub(crate) keyboard: Option<WlKeyboard>,
-    pub(crate) xkb_context: Option<xkb::Context>,
-    pub(crate) xkb_keymap: Option<xkb::Keymap>,
-    pub(crate) xkb_state: Option<xkb::State>,
+    pub(crate) modifiers: Modifiers,
     pub(crate) repeat_rate: i32,
     pub(crate) repeat_delay: i32,
     pub(crate) repeat_active: Option<RepeatInfo>,
     pub(crate) repeat_needs_arm: bool,
     pub(crate) repeat_needs_disarm: bool,
-    pub(crate) outputs: Vec<Option<OutputSlot>>,
+    pub(crate) output_scales: HashMap<u32, u32>,
     pub default_scale_num: u32,
     pub scale_dirty: bool,
     pub outputs_dirty: bool,
@@ -115,55 +126,12 @@ pub struct WaylandState {
 }
 
 impl WaylandState {
-    fn new() -> Self {
-        Self {
-            needs_update: false,
-            compositor: None,
-            shm: None,
-            dmabuf: None,
-            output_source_mgr: None,
-            screencopy_mgr: None,
-            layer_shell: None,
-            wm_base: None,
-            viewporter: None,
-            fractional_scale: None,
-            cursor_shape_mgr: None,
-            cursor_device: None,
-            clipboard: ClipboardState::default(),
-            seat: None,
-            pointer: None,
-            keyboard: None,
-            xkb_context: None,
-            xkb_keymap: None,
-            xkb_state: None,
-            repeat_rate: 25,
-            repeat_delay: 400,
-            repeat_active: None,
-            repeat_needs_arm: false,
-            repeat_needs_disarm: false,
-            outputs: Vec::new(),
-            default_scale_num: SCALE_BASE,
-            scale_dirty: false,
-            outputs_dirty: false,
-            ready: false,
-            serial: 0,
-            pointer_enter_serial: 0,
-            active_window: None,
-            keyboard_focus: None,
-            windows: SlotMap::with_key(),
-            window_events: Vec::new(),
-            wm: WmTracker::new(),
-            capture: CaptureManager::new(),
-            hotkeys: HotkeyManager::new(),
-        }
-    }
-
     pub(crate) fn ensure_cursor_device(&mut self, qh: &QueueHandle<Self>) {
         if self.cursor_device.is_some() {
             return;
         }
         if let (Some(mgr), Some(pointer)) = (&self.cursor_shape_mgr, &self.pointer) {
-            self.cursor_device = Some(mgr.get_pointer(pointer, qh, ()));
+            self.cursor_device = Some(mgr.get_shape_device(pointer, qh));
         }
     }
 
@@ -185,43 +153,44 @@ impl WaylandState {
         self.viewporter.is_some() && self.fractional_scale.is_some()
     }
 
-    fn scale_for_output(&self, output: Option<&WlOutput>) -> u32 {
+    pub(crate) fn scale_for_output(&self, output: Option<&WlOutput>) -> u32 {
         if !self.supports_fractional_scale() {
             return SCALE_BASE;
         }
         match output {
-            Some(target) => {
-                let target_id = target.id();
-                for slot in self.outputs.iter().flatten() {
-                    if slot.handle.id() == target_id {
-                        return slot.scale_num;
-                    }
-                }
-                self.default_scale_num
-            }
+            Some(target) => self.resolved_output_scale(target),
             None => self
-                .outputs
-                .iter()
-                .flatten()
+                .output_state
+                .outputs()
                 .next()
-                .map(|o| o.scale_num)
+                .map(|o| self.resolved_output_scale(&o))
                 .unwrap_or(self.default_scale_num),
         }
+    }
+
+    fn resolved_output_scale(&self, output: &WlOutput) -> u32 {
+        let id = output.id().protocol_id();
+        if let Some(&scale) = self.output_scales.get(&id) {
+            return scale;
+        }
+        if let Some(info) = self.output_state.info(output)
+            && info.scale_factor > 0
+            && info.scale_factor <= 10
+            && let Ok(factor) = u32::try_from(info.scale_factor)
+            && let Some(scaled) = factor.checked_mul(SCALE_BASE)
+        {
+            return scaled;
+        }
+        self.default_scale_num
     }
 
     pub(crate) fn set_output_scale(&mut self, output: Option<&WlOutput>, scale_num: u32) {
         match output {
             Some(target) => {
-                let target_id = target.id();
-                for slot in self.outputs.iter_mut().flatten() {
-                    if slot.handle.id() == target_id {
-                        if slot.scale_num != scale_num {
-                            slot.scale_num = scale_num;
-                            self.scale_dirty = true;
-                        }
-                        slot.has_fractional_scale = true;
-                        return;
-                    }
+                let id = target.id().protocol_id();
+                let prev = self.output_scales.insert(id, scale_num);
+                if prev != Some(scale_num) {
+                    self.scale_dirty = true;
                 }
             }
             None => {
@@ -229,15 +198,15 @@ impl WaylandState {
                     self.default_scale_num = scale_num;
                     self.scale_dirty = true;
                 }
-                let mut active_outputs = self.outputs.iter_mut().flatten();
-                if let Some(single) = active_outputs.next()
-                    && active_outputs.next().is_none()
+                let mut outputs = self.output_state.outputs();
+                if let Some(single) = outputs.next()
+                    && outputs.next().is_none()
                 {
-                    if single.scale_num != scale_num {
-                        single.scale_num = scale_num;
+                    let id = single.id().protocol_id();
+                    let prev = self.output_scales.insert(id, scale_num);
+                    if prev != Some(scale_num) {
                         self.scale_dirty = true;
                     }
-                    single.has_fractional_scale = true;
                 }
             }
         }
@@ -250,54 +219,83 @@ impl WaylandState {
         }
     }
 
-    pub(crate) fn start_repeat(&mut self, code: u32, name: String, text: String) {
+    pub(crate) fn start_repeat(&mut self, raw_code: u32, name: String, text: String) {
         if self.repeat_rate <= 0 || self.repeat_delay < 0 {
             return;
         }
-        let Some(km) = &self.xkb_keymap else {
-            return;
-        };
-        if !km.key_repeats(xkb::Keycode::new(code)) {
-            return;
-        }
-        self.repeat_active = Some(RepeatInfo { code, name, text });
+        self.repeat_active = Some(RepeatInfo {
+            raw_code,
+            name,
+            text,
+        });
         self.repeat_needs_arm = true;
         self.repeat_needs_disarm = false;
     }
 
-    pub(crate) fn current_modifiers(&self) -> Modifiers {
-        let Some(state) = &self.xkb_state else {
-            return Modifiers::default();
-        };
-        Modifiers {
-            shift: state.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE),
-            ctrl: state.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE),
-            alt: state.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE),
-            super_key: state.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE),
-        }
-    }
-
     fn output_infos(&self) -> Vec<OutputInfo> {
-        self.outputs
-            .iter()
-            .flatten()
-            .map(|o| OutputInfo {
-                name: o.name.clone(),
-                model: o.model.clone(),
-                x: o.x,
-                y: o.y,
-                width: o.width,
-                height: o.height,
-                scale_num: o.scale_num,
+        self.output_state
+            .outputs()
+            .enumerate()
+            .map(|(idx, output)| {
+                let info = self.output_state.info(&output);
+                let name = info
+                    .as_ref()
+                    .and_then(|i| i.name.clone())
+                    .unwrap_or_else(|| format!("output-{idx}"));
+                let model = info.as_ref().map(|i| i.model.clone()).unwrap_or_default();
+                let (x, y) = info
+                    .as_ref()
+                    .and_then(|i| i.logical_position)
+                    .or_else(|| info.as_ref().map(|i| i.location))
+                    .unwrap_or((0, 0));
+                let (width, height) = info
+                    .as_ref()
+                    .map(|i| {
+                        let current = i
+                            .modes
+                            .iter()
+                            .find(|m| m.current)
+                            .map(|m| m.dimensions)
+                            .unwrap_or((1920, 1080));
+                        let rotated = matches!(
+                            i.transform,
+                            Transform::_90
+                                | Transform::_270
+                                | Transform::Flipped90
+                                | Transform::Flipped270
+                        );
+                        if rotated {
+                            (current.1, current.0)
+                        } else {
+                            current
+                        }
+                    })
+                    .unwrap_or((1920, 1080));
+                OutputInfo {
+                    name,
+                    model,
+                    x,
+                    y,
+                    width,
+                    height,
+                    scale_num: self.resolved_output_scale(&output),
+                }
             })
             .collect()
     }
 
     fn output_names_by_id(&self) -> HashMap<u32, String> {
-        self.outputs
-            .iter()
-            .flatten()
-            .map(|o| (o.handle.id().protocol_id(), o.name.clone()))
+        self.output_state
+            .outputs()
+            .enumerate()
+            .map(|(idx, output)| {
+                let name = self
+                    .output_state
+                    .info(&output)
+                    .and_then(|i| i.name)
+                    .unwrap_or_else(|| format!("output-{idx}"));
+                (output.id().protocol_id(), name)
+            })
             .collect()
     }
 
@@ -311,16 +309,8 @@ impl WaylandState {
 }
 
 struct TransparentShmBuffer {
-    _backing: ShmBuffer,
-    pool: WlShmPool,
-    buffer: WlBuffer,
-}
-
-impl Drop for TransparentShmBuffer {
-    fn drop(&mut self) {
-        self.buffer.destroy();
-        self.pool.destroy();
-    }
+    _pool: SlotPool,
+    buffer: ShmSlotBuffer,
 }
 
 /// Shared Wayland connection integrated with [`Reactor`].
@@ -329,7 +319,6 @@ pub struct WaylandConnection {
     event_queue: EventQueue<WaylandState>,
     qh: QueueHandle<WaylandState>,
     state: WaylandState,
-    registry: WlRegistry,
     fd_token: Option<FdToken>,
     want_write: bool,
     repeat_timer: Option<TimerToken>,
@@ -342,28 +331,121 @@ impl WaylandConnection {
     pub fn connect(reactor: &mut Reactor) -> Result<Self, WaylandError> {
         let conn =
             Connection::connect_to_env().map_err(|e| WaylandError::Connect(e.to_string()))?;
-        let mut event_queue = conn.new_event_queue::<WaylandState>();
+        let (globals, mut event_queue) = registry_queue_init::<WaylandState>(&conn)
+            .map_err(|e| WaylandError::Roundtrip(e.to_string()))?;
         let qh = event_queue.handle();
-        let mut state = WaylandState::new();
-        let registry = conn.display().get_registry(&qh, ());
+
+        let compositor_state = CompositorState::bind(&globals, &qh)
+            .map_err(|_| WaylandError::MissingGlobal("wl_compositor"))?;
+        let layer_shell = LayerShell::bind(&globals, &qh)
+            .map_err(|_| WaylandError::MissingGlobal("zwlr_layer_shell_v1"))?;
+        let xdg_shell = XdgShell::bind(&globals, &qh).ok();
+        let shm = Shm::bind(&globals, &qh).ok();
+        let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
+        let cursor_shape_mgr = CursorShapeManager::bind(&globals, &qh).ok();
+
+        let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
+        let fractional_scale = globals
+            .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
+            .ok();
+        let dmabuf = globals.bind::<ZwpLinuxDmabufV1, _, _>(&qh, 2..=4, ()).ok();
+        let screencopy_mgr = globals
+            .bind::<ZwlrScreencopyManagerV1, _, _>(&qh, 1..=3, ())
+            .ok()
+            .map(|mgr| {
+                let ver = mgr.version();
+                (mgr, ver)
+            });
+        let output_source_mgr = globals
+            .bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(&qh, 1..=1, ())
+            .ok();
+
+        let mut capture = CaptureManager::new();
+        if let Some(shm_state) = &shm {
+            capture.bind_shm(shm_state.wl_shm().clone());
+        }
+        if let Some(dmabuf_mgr) = &dmabuf {
+            capture.bind_dmabuf(dmabuf_mgr.clone());
+        }
+        if let Ok(list) = globals.bind::<ExtForeignToplevelListV1, _, _>(&qh, 1..=1, ()) {
+            capture.bind_toplevel_list(list);
+        }
+        if let Ok(mgr) =
+            globals.bind::<ExtForeignToplevelImageCaptureSourceManagerV1, _, _>(&qh, 1..=1, ())
+        {
+            capture.bind_source_manager(mgr);
+        }
+        if let Ok(mgr) = globals.bind::<ExtImageCopyCaptureManagerV1, _, _>(&qh, 1..=1, ()) {
+            capture.bind_capture_manager(mgr);
+        }
+
+        let mut wm = WmTracker::new();
+        if let Ok(mgr) = globals.bind::<ExtWorkspaceManagerV1, _, _>(&qh, 1..=1, ()) {
+            wm.bind_workspace_manager(mgr);
+        }
+        if let Ok(mgr) = globals.bind::<ZwlrForeignToplevelManagerV1, _, _>(&qh, 1..=3, ()) {
+            wm.bind_toplevel_manager(mgr);
+        }
+
+        let mut hotkeys = HotkeyManager::new();
+        if let Ok(mgr) = globals.bind::<HyprlandGlobalShortcutsManagerV1, _, _>(&qh, 1..=1, ()) {
+            hotkeys.bind_hyprland_manager(mgr);
+        }
+        if let Ok(mgr) = globals.bind::<XxHotkeyManagerV1, _, _>(&qh, 1..=1, ()) {
+            hotkeys.bind_xx_manager(mgr);
+        }
+
+        let mut clipboard = ClipboardState::default();
+        clipboard.data_device_manager = data_device_manager;
+
+        let mut state = WaylandState {
+            needs_update: false,
+            registry_state: RegistryState::new(&globals),
+            compositor_state,
+            layer_shell,
+            xdg_shell,
+            shm,
+            output_state: OutputState::new(&globals, &qh),
+            seat_state: SeatState::new(&globals, &qh),
+            dmabuf,
+            output_source_mgr,
+            screencopy_mgr,
+            viewporter,
+            fractional_scale,
+            cursor_shape_mgr,
+            cursor_device: None,
+            clipboard,
+            seat: None,
+            pointer: None,
+            keyboard: None,
+            modifiers: Modifiers::default(),
+            repeat_rate: 25,
+            repeat_delay: 400,
+            repeat_active: None,
+            repeat_needs_arm: false,
+            repeat_needs_disarm: false,
+            output_scales: HashMap::new(),
+            default_scale_num: SCALE_BASE,
+            scale_dirty: false,
+            outputs_dirty: false,
+            ready: false,
+            serial: 0,
+            pointer_enter_serial: 0,
+            active_window: None,
+            keyboard_focus: None,
+            windows: SlotMap::with_key(),
+            window_events: Vec::new(),
+            wm,
+            capture,
+            hotkeys,
+        };
 
         event_queue
             .roundtrip(&mut state)
             .map_err(|e| WaylandError::Roundtrip(e.to_string()))?;
 
-        if state.compositor.is_none() {
-            return Err(WaylandError::MissingGlobal("wl_compositor"));
-        }
-        if state.layer_shell.is_none() {
-            return Err(WaylandError::MissingGlobal("zwlr_layer_shell_v1"));
-        }
-
-        event_queue
-            .roundtrip(&mut state)
-            .map_err(|e| WaylandError::Roundtrip(e.to_string()))?;
-
-        probe_scale(&conn, &mut state);
-        probe_output_scales(&conn, &mut state);
+        probe_scale(&conn, &globals, &mut state);
+        probe_output_scales(&conn, &globals, &mut state);
         state.ready = true;
 
         let fd = conn.as_fd().as_raw_fd();
@@ -375,7 +457,6 @@ impl WaylandConnection {
             event_queue,
             qh,
             state,
-            registry,
             fd_token: Some(fd_token),
             want_write: false,
             repeat_timer: None,
@@ -485,7 +566,7 @@ impl WaylandConnection {
             if let (Some(rep), Some(win_id)) =
                 (&self.state.repeat_active, self.state.keyboard_focus)
             {
-                let mods = self.state.current_modifiers();
+                let mods = self.state.modifiers;
                 let name = rep.name.clone();
                 let text = rep.text.clone();
                 self.state.push_window_event(WindowEvent::Key {
@@ -539,24 +620,13 @@ impl WaylandConnection {
         let output = options
             .output
             .as_deref()
-            .and_then(|name| self.find_output(name).cloned());
+            .and_then(|name| self.find_output(name));
         let scale_num = self.state.scale_for_output(output.as_ref());
 
-        // Validate required globals before inserting into the SlotMap.
         match options.kind {
-            WindowKind::Layer => {
-                if self.state.compositor.is_none() {
-                    return Err(WaylandError::MissingGlobal("wl_compositor"));
-                }
-                if self.state.layer_shell.is_none() {
-                    return Err(WaylandError::MissingGlobal("zwlr_layer_shell_v1"));
-                }
-            }
+            WindowKind::Layer => {}
             WindowKind::Toplevel => {
-                if self.state.compositor.is_none() {
-                    return Err(WaylandError::MissingGlobal("wl_compositor"));
-                }
-                if self.state.wm_base.is_none() {
+                if self.state.xdg_shell.is_none() {
                     return Err(WaylandError::MissingGlobal("xdg_wm_base"));
                 }
             }
@@ -569,35 +639,27 @@ impl WaylandConnection {
             }
         }
 
-        let compositor = self.state.compositor.clone();
-        let layer_shell = self.state.layer_shell.clone();
-        let wm_base = self.state.wm_base.clone();
-        let viewporter = self.state.viewporter.clone();
-        let fractional_scale = self.state.fractional_scale.clone();
-        let qh = self.qh.clone();
-
-        let id = self.state.windows.insert_with_key(|id| match options.kind {
+        let state = &mut self.state;
+        let qh = &self.qh;
+        let id = state.windows.insert_with_key(|id| match options.kind {
             WindowKind::Layer => {
-                let comp = compositor.as_ref().expect("validated above");
-                let ls = layer_shell.as_ref().expect("validated above");
                 let env = SurfaceEnv {
-                    compositor: comp,
-                    viewporter: viewporter.as_ref(),
-                    fractional_scale: fractional_scale.as_ref(),
-                    qh: &qh,
+                    compositor: &state.compositor_state,
+                    viewporter: state.viewporter.as_ref(),
+                    fractional_scale: state.fractional_scale.as_ref(),
+                    qh,
                 };
-                PlatformWindow::new_layer(id, &env, ls, output, scale_num, options)
+                PlatformWindow::new_layer(id, &env, &state.layer_shell, output, scale_num, options)
             }
             WindowKind::Toplevel => {
-                let comp = compositor.as_ref().expect("validated above");
-                let wb = wm_base.as_ref().expect("validated above");
+                let xdg_shell = state.xdg_shell.as_ref().expect("validated above");
                 let env = SurfaceEnv {
-                    compositor: comp,
-                    viewporter: viewporter.as_ref(),
-                    fractional_scale: fractional_scale.as_ref(),
-                    qh: &qh,
+                    compositor: &state.compositor_state,
+                    viewporter: state.viewporter.as_ref(),
+                    fractional_scale: state.fractional_scale.as_ref(),
+                    qh,
                 };
-                PlatformWindow::new_toplevel(id, &env, wb, output, scale_num, options)
+                PlatformWindow::new_toplevel(id, &env, xdg_shell, output, scale_num, options)
             }
             WindowKind::Popup => {
                 PlatformWindow::new_popup(id, scale_num, options).expect("validated above")
@@ -622,36 +684,27 @@ impl WaylandConnection {
                 .ok_or(WaylandError::InvalidWindow("parent has no layer surface"))?;
             (layer, parent_win.effective_scale_num())
         };
-        let compositor = self
-            .state
-            .compositor
-            .clone()
-            .ok_or(WaylandError::MissingGlobal("wl_compositor"))?;
-        let wm_base = self
-            .state
-            .wm_base
-            .clone()
+        let state = &mut self.state;
+        let xdg_shell = state
+            .xdg_shell
+            .as_ref()
             .ok_or(WaylandError::MissingGlobal("xdg_wm_base"))?;
-        let seat = self
-            .state
+        let seat = state
             .seat
-            .clone()
+            .as_ref()
             .ok_or(WaylandError::MissingGlobal("wl_seat"))?;
-        let viewporter = self.state.viewporter.clone();
-        let fractional_scale = self.state.fractional_scale.clone();
-        let qh = self.qh.clone();
-
         let env = SurfaceEnv {
-            compositor: &compositor,
-            viewporter: viewporter.as_ref(),
-            fractional_scale: fractional_scale.as_ref(),
-            qh: &qh,
+            compositor: &state.compositor_state,
+            viewporter: state.viewporter.as_ref(),
+            fractional_scale: state.fractional_scale.as_ref(),
+            qh: &self.qh,
         };
-        let win = self
-            .window_mut(popup_id)
+        let win = state
+            .windows
+            .get_mut(popup_id)
             .ok_or(WaylandError::InvalidWindow("popup window not found"))?;
         win.scale_num = parent_scale;
-        win.show_popup(&parent, placement, &env, &wm_base, &seat)
+        win.show_popup(&parent, placement, &env, xdg_shell, seat)
             .map_err(WaylandError::InvalidWindow)
     }
 
@@ -669,10 +722,9 @@ impl WaylandConnection {
     }
 
     pub fn apply_window_options(&mut self, window_id: WindowId, options: &WindowOptions) {
-        let compositor = self.state.compositor.clone();
-        let qh = self.qh.clone();
-        if let Some(win) = self.window_mut(window_id) {
-            win.apply_options(compositor.as_ref(), options, &qh);
+        let state = &mut self.state;
+        if let Some(win) = state.windows.get_mut(window_id) {
+            win.apply_options(Some(&state.compositor_state), options);
         }
     }
 
@@ -682,10 +734,9 @@ impl WaylandConnection {
         input: InputMode,
         rects: Option<&[InputRect]>,
     ) {
-        let compositor = self.state.compositor.clone();
-        let qh = self.qh.clone();
-        if let Some(win) = self.window_mut(window_id) {
-            win.set_input(compositor.as_ref(), input, rects, &qh);
+        let state = &mut self.state;
+        if let Some(win) = state.windows.get_mut(window_id) {
+            win.set_input(Some(&state.compositor_state), input, rects);
             if let Some(surface) = &win.surface {
                 surface.commit();
             }
@@ -749,14 +800,15 @@ impl WaylandConnection {
             let Some(shm) = self.state.shm.as_ref() else {
                 return false;
             };
-            let Ok(backing) = ShmBuffer::new(c"hati-transparent", 4) else {
+            let Ok(mut pool) = SlotPool::new(4, shm) else {
                 return false;
             };
-            let pool = shm.create_pool(backing.fd().as_fd(), 4, &self.qh, ());
-            let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &self.qh, ());
+            let Ok((buffer, canvas)) = pool.create_buffer(1, 1, 4, wl_shm::Format::Argb8888) else {
+                return false;
+            };
+            canvas.fill(0);
             self.transparent_shm = Some(TransparentShmBuffer {
-                _backing: backing,
-                pool,
+                _pool: pool,
                 buffer,
             });
         }
@@ -771,7 +823,9 @@ impl WaylandConnection {
             return false;
         };
         surface.set_viewport_destination(width, height);
-        surface.wl_surface().attach(Some(&transparent.buffer), 0, 0);
+        surface
+            .wl_surface()
+            .attach(Some(transparent.buffer.wl_buffer()), 0, 0);
         surface.wl_surface().damage_buffer(0, 0, 1, 1);
         surface.commit();
         true
@@ -822,7 +876,7 @@ impl WaylandConnection {
     }
 
     pub fn modifiers(&self) -> Modifiers {
-        self.state.current_modifiers()
+        self.state.modifiers
     }
 
     pub fn set_cursor_shape(&self, shape: CursorShape) {
@@ -861,20 +915,24 @@ impl WaylandConnection {
 
     pub fn output_names(&self) -> Vec<String> {
         self.state
-            .outputs
-            .iter()
-            .flatten()
-            .map(|o| o.name.clone())
+            .output_infos()
+            .into_iter()
+            .map(|o| o.name)
             .collect()
     }
 
     pub fn output_scales(&self) -> Vec<u32> {
         let fractional = self.state.supports_fractional_scale();
         self.state
-            .outputs
-            .iter()
-            .flatten()
-            .map(|o| if fractional { o.scale_num } else { SCALE_BASE })
+            .output_state
+            .outputs()
+            .map(|o| {
+                if fractional {
+                    self.state.resolved_output_scale(&o)
+                } else {
+                    SCALE_BASE
+                }
+            })
             .collect()
     }
 
@@ -1027,7 +1085,8 @@ impl WaylandConnection {
             .state
             .shm
             .as_ref()
-            .ok_or(OutputCaptureError::Unavailable)?;
+            .ok_or(OutputCaptureError::Unavailable)?
+            .wl_shm();
         let target_output = self
             .find_output(output_name)
             .ok_or(OutputCaptureError::OutputNotFound)?;
@@ -1041,7 +1100,7 @@ impl WaylandConnection {
                 shm,
                 output_source_mgr,
                 capture_mgr,
-                target_output,
+                &target_output,
             );
         }
 
@@ -1050,7 +1109,7 @@ impl WaylandConnection {
                 &self.conn,
                 shm,
                 screencopy_mgr,
-                target_output,
+                &target_output,
                 *version,
             );
         }
@@ -1075,30 +1134,22 @@ impl WaylandConnection {
 
     fn destroy_protocol_objects(&mut self) {
         self.destroy_all_windows();
+        self.transparent_shm = None;
         drop(std::mem::take(&mut self.state.hotkeys));
         drop(std::mem::take(&mut self.state.capture));
         drop(std::mem::take(&mut self.state.wm));
-        for slot in self.state.outputs.drain(..).flatten() {
-            if slot.version >= 3 {
-                slot.handle.release();
-            }
-        }
         self.state.clipboard.destroy();
         if let Some(dev) = self.state.cursor_device.take() {
             dev.destroy();
         }
-        if let Some(mgr) = self.state.cursor_shape_mgr.take() {
-            mgr.destroy();
-        }
+        self.state.cursor_shape_mgr = None;
         if let Some(kb) = self.state.keyboard.take() {
             kb.release();
         }
         if let Some(ptr) = self.state.pointer.take() {
             ptr.release();
         }
-        if let Some(seat) = self.state.seat.take() {
-            seat.release();
-        }
+        self.state.seat = None;
         if let Some((mgr, _)) = self.state.screencopy_mgr.take() {
             mgr.destroy();
         }
@@ -1114,22 +1165,24 @@ impl WaylandConnection {
         if let Some(vp) = self.state.viewporter.take() {
             vp.destroy();
         }
-        if let Some(wm_base) = self.state.wm_base.take() {
-            wm_base.destroy();
-        }
-        if let Some(ls) = self.state.layer_shell.take() {
-            ls.destroy();
-        }
-        let _ = &self.registry;
+        self.state.xdg_shell = None;
     }
 
-    fn find_output(&self, name: &str) -> Option<&WlOutput> {
+    fn find_output(&self, name: &str) -> Option<WlOutput> {
         self.state
-            .outputs
-            .iter()
-            .flatten()
-            .find(|o| o.name == name)
-            .map(|o| &o.handle)
+            .output_state
+            .outputs()
+            .enumerate()
+            .find(|(idx, o)| {
+                let candidate = self
+                    .state
+                    .output_state
+                    .info(o)
+                    .and_then(|i| i.name)
+                    .unwrap_or_else(|| format!("output-{idx}"));
+                candidate == name
+            })
+            .map(|(_, o)| o)
     }
 
     fn sync_timers(&mut self, reactor: &mut Reactor) {

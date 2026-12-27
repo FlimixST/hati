@@ -18,6 +18,7 @@ license = "MIT"
 ash = "0.38"
 bitflags = "2"
 bytemuck = { version = "1", features = ["derive"] }
+calloop = { version = "0.14", features = ["signals"] }
 crossbeam-channel = "0.5"
 drm = "0.14"
 drm-fourcc = "2"
@@ -37,6 +38,7 @@ rustix = { version = "1", features = ["event", "fs", "mm", "net", "pipe", "proce
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 slotmap = "1"
+smithay-client-toolkit = { version = "0.21", features = ["system"] }
 taffy = "0.7"
 thiserror = "2"
 ureq = "3"

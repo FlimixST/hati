@@ -1,15 +1,24 @@
-//! Wayland `Dispatch` implementations for windows, surfaces, WM tracking,
-//! toplevel capture, hotkeys, and stateless protocol objects.
+//! SCTK shell/compositor/shm handlers and custom protocol `Dispatch` implementations
+//! for fractional scale, WM tracking, toplevel capture, and hotkeys.
 
+use smithay_client_toolkit::compositor::CompositorHandler;
+use smithay_client_toolkit::output::OutputState;
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::SeatState;
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::wlr_layer::{
+    LayerShellHandler, LayerSurface, LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::shell::xdg::XdgSurface;
+use smithay_client_toolkit::shell::xdg::popup::{Popup, PopupConfigure, PopupHandler};
+use smithay_client_toolkit::shell::xdg::window::{Window, WindowConfigure, WindowHandler};
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_callback::{self, WlCallback};
-use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
-use wayland_client::protocol::wl_region::WlRegion;
-use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_output::{Transform, WlOutput};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::{
     self, ExtForeignToplevelHandleV1,
 };
@@ -35,8 +44,6 @@ use wayland_protocols::ext::workspace::v1::client::ext_workspace_handle_v1::{
 use wayland_protocols::ext::workspace::v1::client::ext_workspace_manager_v1::{
     self, ExtWorkspaceManagerV1,
 };
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
@@ -45,20 +52,12 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
-use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
 use wayland_protocols::xdg::shell::client::xdg_positioner::XdgPositioner;
-use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
-use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
-use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::{
     self, ZwlrForeignToplevelHandleV1,
 };
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::{
     self, ZwlrForeignToplevelManagerV1,
-};
-use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1;
-use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
-    self, ZwlrLayerSurfaceV1,
 };
 use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
@@ -69,223 +68,241 @@ use crate::protocols::hyprland_global_shortcuts_v1::hyprland_global_shortcut_v1:
 use crate::protocols::hyprland_global_shortcuts_v1::hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1;
 use crate::protocols::xx_hotkey_v1::xx_hotkey_manager_v1::XxHotkeyManagerV1;
 use crate::protocols::xx_hotkey_v1::xx_hotkey_v1::{self, XxHotkeyV1};
-use crate::surface::{FrameCallbackData, SurfaceScaleData};
+use crate::surface::SurfaceScaleData;
 use crate::types::WindowEvent;
 use crate::wayland::WaylandState;
-use crate::window::WindowUserData;
 
-impl Dispatch<XdgWmBase, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
-        wm_base: &XdgWmBase,
-        event: xdg_wm_base::Event,
-        _: &(),
+delegate_registry!(WaylandState);
+delegate_dispatch2!(WaylandState);
+
+impl ProvidesRegistryState for WaylandState {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+
+    registry_handlers![OutputState, SeatState];
+}
+
+impl CompositorHandler for WaylandState {
+    fn scale_factor_changed(
+        &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
+        _: &WlSurface,
+        _: i32,
     ) {
-        if let xdg_wm_base::Event::Ping { serial } = event {
-            wm_base.pong(serial);
+    }
+
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlSurface,
+        _: Transform,
+    ) {
+    }
+
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &WlSurface, _: u32) {
+        if let Some(win_id) = self.target_window_for_surface(surface)
+            && let Some(win) = self.windows.get_mut(win_id)
+            && let Some(surf) = &mut win.surface
+        {
+            surf.clear_frame_callback();
+            self.needs_update = true;
         }
+    }
+
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlSurface,
+        _: &WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &WlSurface,
+        _: &WlOutput,
+    ) {
     }
 }
 
-impl Dispatch<ZwlrLayerSurfaceV1, WindowUserData> for WaylandState {
-    fn event(
-        state: &mut Self,
-        layer: &ZwlrLayerSurfaceV1,
-        event: zwlr_layer_surface_v1::Event,
-        data: &WindowUserData,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let win_id = data.0;
-        let Some(win) = state.windows.get_mut(win_id) else {
-            return;
-        };
-        if win.layer_surface().is_none_or(|h| h.id() != layer.id()) {
-            return;
-        }
-        match event {
-            zwlr_layer_surface_v1::Event::Configure {
-                serial,
-                width,
-                height,
-            } => {
-                layer.ack_configure(serial);
-                let resolved_w = if width != 0 {
-                    let Ok(w) = i32::try_from(width) else {
-                        return;
-                    };
-                    w
-                } else if win.requested_width > 0 {
-                    win.requested_width
-                } else {
-                    win.width
-                };
-                let resolved_h = if height != 0 {
-                    let Ok(h) = i32::try_from(height) else {
-                        return;
-                    };
-                    h
-                } else if win.requested_height > 0 {
-                    win.requested_height
-                } else {
-                    win.height
-                };
-                if resolved_w <= 0 || resolved_h <= 0 {
-                    return;
-                }
-                let prev_w = win.width;
-                let prev_h = win.height;
-                win.width = resolved_w;
-                win.height = resolved_h;
-                win.configured = true;
-                if resolved_w != prev_w || resolved_h != prev_h {
-                    state.push_window_event(WindowEvent::Resize {
-                        window_id: win_id,
-                        width: resolved_w,
-                        height: resolved_h,
-                    });
-                }
-                state.needs_update = true;
-            }
-            zwlr_layer_surface_v1::Event::Closed => {
-                state.push_window_event(WindowEvent::Closed { window_id: win_id });
-                state.needs_update = true;
-            }
-            _ => {}
-        }
+impl ShmHandler for WaylandState {
+    fn shm_state(&mut self) -> &mut Shm {
+        self.shm
+            .as_mut()
+            .expect("ShmHandler only invoked when wl_shm is bound")
     }
 }
 
-impl Dispatch<XdgSurface, WindowUserData> for WaylandState {
-    fn event(
-        state: &mut Self,
-        surface: &XdgSurface,
-        event: xdg_surface::Event,
-        data: &WindowUserData,
+impl LayerShellHandler for WaylandState {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if let Some(win_id) = self.target_window_for_surface(layer.wl_surface()) {
+            self.push_window_event(WindowEvent::Closed { window_id: win_id });
+            self.needs_update = true;
+        }
+    }
+
+    fn configure(
+        &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
+        layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _: u32,
     ) {
-        let Some(win) = state.windows.get_mut(data.0) else {
+        let Some(win_id) = self.target_window_for_surface(layer.wl_surface()) else {
             return;
         };
-        if win.xdg_surface().is_none_or(|h| h.id() != surface.id()) {
+        let Some(win) = self.windows.get_mut(win_id) else {
+            return;
+        };
+        let (width, height) = configure.new_size;
+        let resolved_w = if width != 0 {
+            let Ok(w) = i32::try_from(width) else {
+                return;
+            };
+            w
+        } else if win.requested_width > 0 {
+            win.requested_width
+        } else {
+            win.width
+        };
+        let resolved_h = if height != 0 {
+            let Ok(h) = i32::try_from(height) else {
+                return;
+            };
+            h
+        } else if win.requested_height > 0 {
+            win.requested_height
+        } else {
+            win.height
+        };
+        if resolved_w <= 0 || resolved_h <= 0 {
             return;
         }
-        if let xdg_surface::Event::Configure { serial } = event {
-            surface.ack_configure(serial);
-            if win.width > 0 && win.height > 0 {
-                surface.set_window_geometry(0, 0, win.width, win.height);
-            }
-            state.needs_update = true;
+        let prev_w = win.width;
+        let prev_h = win.height;
+        win.width = resolved_w;
+        win.height = resolved_h;
+        win.configured = true;
+        if resolved_w != prev_w || resolved_h != prev_h {
+            self.push_window_event(WindowEvent::Resize {
+                window_id: win_id,
+                width: resolved_w,
+                height: resolved_h,
+            });
         }
+        self.needs_update = true;
     }
 }
 
-impl Dispatch<XdgToplevel, WindowUserData> for WaylandState {
-    fn event(
-        state: &mut Self,
-        toplevel: &XdgToplevel,
-        event: xdg_toplevel::Event,
-        data: &WindowUserData,
+impl WindowHandler for WaylandState {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window) {
+        if let Some(win_id) = self.target_window_for_surface(window.wl_surface()) {
+            self.push_window_event(WindowEvent::Closed { window_id: win_id });
+            self.needs_update = true;
+        }
+    }
+
+    fn configure(
+        &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
+        window: &Window,
+        configure: WindowConfigure,
+        _: u32,
     ) {
-        let win_id = data.0;
-        let Some(win) = state.windows.get_mut(win_id) else {
+        let Some(win_id) = self.target_window_for_surface(window.wl_surface()) else {
             return;
         };
-        if win.xdg_toplevel().is_none_or(|h| h.id() != toplevel.id()) {
+        let Some(win) = self.windows.get_mut(win_id) else {
             return;
-        }
-        match event {
-            xdg_toplevel::Event::Configure { width, height, .. } => {
-                let prev_w = win.width;
-                let prev_h = win.height;
-                win.width = if width > 0 {
-                    width
-                } else {
-                    win.requested_width
-                };
-                win.height = if height > 0 {
-                    height
-                } else {
-                    win.requested_height
-                };
-                win.configured = true;
-                let new_w = win.width;
-                let new_h = win.height;
-                if new_w > 0 && new_h > 0 && (new_w != prev_w || new_h != prev_h) {
-                    state.push_window_event(WindowEvent::Resize {
-                        window_id: win_id,
-                        width: new_w,
-                        height: new_h,
-                    });
-                }
-                state.needs_update = true;
+        };
+        let prev_w = win.width;
+        let prev_h = win.height;
+        win.width = configure
+            .new_size
+            .0
+            .and_then(|w| i32::try_from(w.get()).ok())
+            .unwrap_or(win.requested_width);
+        win.height = configure
+            .new_size
+            .1
+            .and_then(|h| i32::try_from(h.get()).ok())
+            .unwrap_or(win.requested_height);
+        win.configured = true;
+        let new_w = win.width;
+        let new_h = win.height;
+        if new_w > 0 && new_h > 0 {
+            window.xdg_surface().set_window_geometry(0, 0, new_w, new_h);
+            if new_w != prev_w || new_h != prev_h {
+                self.push_window_event(WindowEvent::Resize {
+                    window_id: win_id,
+                    width: new_w,
+                    height: new_h,
+                });
             }
-            xdg_toplevel::Event::Close => {
-                state.push_window_event(WindowEvent::Closed { window_id: win_id });
-                state.needs_update = true;
-            }
-            _ => {}
         }
+        self.needs_update = true;
     }
 }
 
-impl Dispatch<XdgPopup, WindowUserData> for WaylandState {
-    fn event(
-        state: &mut Self,
-        popup: &XdgPopup,
-        event: xdg_popup::Event,
-        data: &WindowUserData,
+impl PopupHandler for WaylandState {
+    fn configure(
+        &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
+        popup: &Popup,
+        config: PopupConfigure,
     ) {
-        let win_id = data.0;
-        let Some(win) = state.windows.get_mut(win_id) else {
+        if config.width <= 0 || config.height <= 0 {
+            return;
+        }
+        let Some(win_id) = self.target_window_for_surface(popup.wl_surface()) else {
             return;
         };
-        if win.xdg_popup().is_none_or(|h| h.id() != popup.id()) {
+        let Some(win) = self.windows.get_mut(win_id) else {
             return;
+        };
+        let prev_w = win.width;
+        let prev_h = win.height;
+        win.width = config.width;
+        win.height = config.height;
+        win.configured = true;
+        popup
+            .xdg_surface()
+            .set_window_geometry(0, 0, config.width, config.height);
+        if config.width != prev_w || config.height != prev_h {
+            self.push_window_event(WindowEvent::Resize {
+                window_id: win_id,
+                width: config.width,
+                height: config.height,
+            });
         }
-        match event {
-            xdg_popup::Event::Configure { width, height, .. } => {
-                if width <= 0 || height <= 0 {
-                    return;
-                }
-                let prev_w = win.width;
-                let prev_h = win.height;
-                win.width = width;
-                win.height = height;
-                win.configured = true;
-                if let Some(xdg_surface) = win.xdg_surface() {
-                    xdg_surface.set_window_geometry(0, 0, width, height);
-                }
-                if width != prev_w || height != prev_h {
-                    state.push_window_event(WindowEvent::Resize {
-                        window_id: win_id,
-                        width,
-                        height,
-                    });
-                }
-                state.needs_update = true;
-            }
-            xdg_popup::Event::PopupDone => {
-                win.configured = false;
-                if state.active_window == Some(win_id) {
-                    state.active_window = None;
-                }
-                if state.keyboard_focus == Some(win_id) {
-                    state.stop_repeat();
-                    state.keyboard_focus = None;
-                }
-                state.push_window_event(WindowEvent::PopupDone { window_id: win_id });
-                state.needs_update = true;
-            }
-            _ => {}
+        self.needs_update = true;
+    }
+
+    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
+        let Some(win_id) = self.target_window_for_surface(popup.wl_surface()) else {
+            return;
+        };
+        if let Some(win) = self.windows.get_mut(win_id) {
+            win.configured = false;
         }
+        if self.active_window == Some(win_id) {
+            self.active_window = None;
+        }
+        if self.keyboard_focus == Some(win_id) {
+            self.stop_repeat();
+            self.keyboard_focus = None;
+        }
+        self.push_window_event(WindowEvent::PopupDone { window_id: win_id });
+        self.needs_update = true;
     }
 }
 
@@ -328,26 +345,6 @@ impl Dispatch<WpFractionalScaleV1, SurfaceScaleData> for WaylandState {
             scale_num: scale,
         });
         state.needs_update = true;
-    }
-}
-
-impl Dispatch<WlCallback, FrameCallbackData> for WaylandState {
-    fn event(
-        state: &mut Self,
-        cb: &WlCallback,
-        event: wl_callback::Event,
-        data: &FrameCallbackData,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_callback::Event::Done { .. } = event
-            && let Some(win) = state.windows.get_mut(data.window_id)
-            && let Some(surface) = &mut win.surface
-            && surface.matches_frame_callback(cb)
-        {
-            surface.clear_frame_callback();
-            state.needs_update = true;
-        }
     }
 }
 
@@ -531,21 +528,13 @@ impl Dispatch<XxHotkeyV1, HotkeySlotData> for WaylandState {
     }
 }
 
-// --- No-op Dispatch for stateless globals and helper objects ---
+// --- No-op Dispatch for custom stateless globals and helper objects ---
 
-wayland_client::delegate_noop!(WaylandState: ignore WlCompositor);
-wayland_client::delegate_noop!(WaylandState: ignore WlSurface);
-wayland_client::delegate_noop!(WaylandState: ignore WlRegion);
-wayland_client::delegate_noop!(WaylandState: ignore WlShm);
 wayland_client::delegate_noop!(WaylandState: ignore WlShmPool);
 wayland_client::delegate_noop!(WaylandState: ignore WlBuffer);
-wayland_client::delegate_noop!(WaylandState: ignore WlDataDeviceManager);
 wayland_client::delegate_noop!(WaylandState: ignore WpViewporter);
 wayland_client::delegate_noop!(WaylandState: ignore WpViewport);
 wayland_client::delegate_noop!(WaylandState: ignore WpFractionalScaleManagerV1);
-wayland_client::delegate_noop!(WaylandState: ignore WpCursorShapeManagerV1);
-wayland_client::delegate_noop!(WaylandState: ignore WpCursorShapeDeviceV1);
-wayland_client::delegate_noop!(WaylandState: ignore ZwlrLayerShellV1);
 wayland_client::delegate_noop!(WaylandState: ignore ZwlrScreencopyManagerV1);
 wayland_client::delegate_noop!(WaylandState: ignore XdgPositioner);
 wayland_client::delegate_noop!(WaylandState: ignore ZwpLinuxDmabufV1);
