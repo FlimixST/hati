@@ -11,18 +11,20 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::time::Duration;
 
-use hati_core::{CursorShape, FdToken, Modifiers, Reactor, TimerToken, WindowId};
+use hati_core::{CursorShape, FdToken, Modifiers, Reactor, ShmBuffer, TimerToken, WindowId};
 use rustix::event::epoll::EventFlags;
 use slotmap::SlotMap;
 use thiserror::Error;
 use wayland_client::backend::ReadEventsGuard;
+use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_pointer::WlPointer;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_shm::{self, WlShm};
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1;
@@ -308,6 +310,19 @@ impl WaylandState {
     }
 }
 
+struct TransparentShmBuffer {
+    _backing: ShmBuffer,
+    pool: WlShmPool,
+    buffer: WlBuffer,
+}
+
+impl Drop for TransparentShmBuffer {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
 /// Shared Wayland connection integrated with [`Reactor`].
 pub struct WaylandConnection {
     conn: Connection,
@@ -320,6 +335,7 @@ pub struct WaylandConnection {
     repeat_timer: Option<TimerToken>,
     capture_retry_timer: Option<TimerToken>,
     read_guard: Option<ReadEventsGuard>,
+    transparent_shm: Option<TransparentShmBuffer>,
 }
 
 impl WaylandConnection {
@@ -365,6 +381,7 @@ impl WaylandConnection {
             repeat_timer: None,
             capture_retry_timer: None,
             read_guard: None,
+            transparent_shm: None,
         })
     }
 
@@ -703,6 +720,61 @@ impl WaylandConnection {
         if let Some(win) = self.window_mut(window_id) {
             win.set_viewport_destination(width, height);
         }
+    }
+
+    /// Commits a shared 1x1 transparent `wl_shm` buffer scaled via `wp_viewport` to `(width, height)`.
+    ///
+    /// Keeps invisible hit-only and hidden overlay windows mapped without allocating a Vulkan
+    /// swapchain. Returns `false` when `wl_shm` or `wp_viewport` is unavailable.
+    pub fn commit_transparent_window(
+        &mut self,
+        window_id: WindowId,
+        width: i32,
+        height: i32,
+    ) -> bool {
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        let has_viewport = self
+            .state
+            .windows
+            .get(window_id)
+            .and_then(|w| w.surface.as_ref())
+            .is_some_and(crate::surface::Surface::has_viewport);
+        if !has_viewport {
+            return false;
+        }
+
+        if self.transparent_shm.is_none() {
+            let Some(shm) = self.state.shm.as_ref() else {
+                return false;
+            };
+            let Ok(backing) = ShmBuffer::new(c"hati-transparent", 4) else {
+                return false;
+            };
+            let pool = shm.create_pool(backing.fd().as_fd(), 4, &self.qh, ());
+            let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &self.qh, ());
+            self.transparent_shm = Some(TransparentShmBuffer {
+                _backing: backing,
+                pool,
+                buffer,
+            });
+        }
+
+        let Some(transparent) = self.transparent_shm.as_ref() else {
+            return false;
+        };
+        let Some(win) = self.state.windows.get_mut(window_id) else {
+            return false;
+        };
+        let Some(surface) = win.surface.as_mut() else {
+            return false;
+        };
+        surface.set_viewport_destination(width, height);
+        surface.wl_surface().attach(Some(&transparent.buffer), 0, 0);
+        surface.wl_surface().damage_buffer(0, 0, 1, 1);
+        surface.commit();
+        true
     }
 
     pub fn destroy_window(&mut self, window_id: WindowId) {

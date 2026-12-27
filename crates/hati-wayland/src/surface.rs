@@ -92,6 +92,10 @@ impl Surface {
         f64::from(self.effective_scale_num()) / f64::from(SCALE_BASE)
     }
 
+    pub fn has_viewport(&self) -> bool {
+        self.viewport.is_some()
+    }
+
     pub fn set_viewport_destination(&mut self, width: i32, height: i32) {
         if let Some(vp) = &self.viewport
             && width > 0

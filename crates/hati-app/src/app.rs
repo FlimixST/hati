@@ -1867,16 +1867,7 @@ fn render_single_window(
         return Ok(());
     }
 
-    // SAFETY: Wayland display and surface stay alive until Compositor::destroy_surface is called.
-    unsafe {
-        h.compositor
-            .ensure_surface(wid, raw_display, raw_surface, width_px, height_px)?;
-    }
     h.compositor.set_ui_time(time_sec);
-
-    if let Some(wl) = h.wayland.as_mut() {
-        wl.set_window_viewport_destination(wid, logical_w as i32, logical_h as i32);
-    }
 
     let h_ref = &mut *h;
     let Some(win) = h_ref.windows.get_mut(&wid) else {
@@ -1978,6 +1969,7 @@ fn render_single_window(
         && canvas_batches.is_empty()
         && let Some((path, fit, max_dim)) =
             detect_direct_image_backdrop(&win.tree, logical_w, logical_h)
+        && h_ref.compositor.ensure_context().is_ok()
         && let Some(ctx) = h_ref.compositor.context()
         && let Some((view, tex_w, tex_h)) = h_ref.assets.acquire_image_gpu(ctx, &path, max_dim)
     {
@@ -2020,6 +2012,37 @@ fn render_single_window(
     } else {
         scene
     };
+
+    if scene_id.is_none() && direct_wallpaper.is_none() && final_scene.encoding().is_empty() {
+        for img in registered_externals.drain(..) {
+            h_ref.compositor.unregister_external_texture(img);
+        }
+        h_ref.compositor.destroy_surface(wid);
+        if let Some(wl) = h_ref.wayland.as_mut()
+            && wl.commit_transparent_window(wid, logical_w as i32, logical_h as i32)
+        {
+            wl.capture_mut().commit_rendered_previews(wid);
+            wl.pump_capture_streaming();
+            let _ = wl.flush(&mut h_ref.reactor);
+            if let Some(win) = h_ref.windows.get_mut(&wid) {
+                win.dirty = false;
+                win.repaint_dirty = false;
+                win.render_retry = 0;
+                win.next_retry_at = None;
+            }
+            return Ok(());
+        }
+    }
+
+    // SAFETY: Wayland display and surface stay alive until Compositor::destroy_surface is called.
+    unsafe {
+        h_ref
+            .compositor
+            .ensure_surface(wid, raw_display, raw_surface, width_px, height_px)?;
+    }
+    if let Some(wl) = h_ref.wayland.as_mut() {
+        wl.set_window_viewport_destination(wid, logical_w as i32, logical_h as i32);
+    }
 
     let mut scene_backdrop_storage = scene_id.and_then(|sid| {
         h_ref.scenes.as_mut().map(|mgr| {
