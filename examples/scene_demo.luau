@@ -7,11 +7,11 @@ local ui = require("@hati/ui")
 local world = scene.new()
 world
     :sky({
-        sun_direction = { 0.4, 0.45, -0.75 },
+        sun_direction = { 0.4, 0.65, 0.5 },
         ibl = 1.0,
     })
     :sun({
-        direction = { 0.4, 0.45, -0.75 },
+        direction = { 0.4, 0.65, 0.5 },
         color = { 1.0, 0.95, 0.88 },
         intensity = 3.2,
     })
@@ -28,9 +28,10 @@ world
         pos = { 0, 2.2, 6.5 },
         target = { 0, 0.6, 0 },
         fov = 55,
+        far = 5000,
     })
 
-local floor = world:primitive("plane", { width = 20, depth = 20 })
+local floor = world:primitive("plane", { width = 10000, depth = 10000 })
 floor:pos(0, 0, 0):material({ color = "#3b4261", roughness = 0.75, metallic = 0.1 })
 
 local cube = world:primitive("box", { size = { 1.4, 1.4, 1.4 } })

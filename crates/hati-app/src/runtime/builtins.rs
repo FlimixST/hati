@@ -518,7 +518,6 @@ export type SceneHandle = {
     sun: (self: SceneHandle, opts: { [string]: any }) -> SceneHandle,
     sky: (self: SceneHandle, opts: { [string]: any }) -> SceneHandle,
     env: (self: SceneHandle, hdr_path: string) -> SceneHandle,
-    fog: (self: SceneHandle, opts: { [string]: any }) -> SceneHandle,
     post: (self: SceneHandle, opts: { [string]: any }) -> SceneHandle,
     physics: (self: SceneHandle, opts: { [string]: any }) -> SceneHandle,
     camera: (self: SceneHandle, opts: { [string]: any }) -> SceneHandle,

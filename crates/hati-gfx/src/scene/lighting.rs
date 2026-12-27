@@ -17,6 +17,10 @@ use super::{LightId, SceneError};
 #[derive(Debug, Clone, PartialEq)]
 pub enum EnvSource {
     SolidColor(LinearColor),
+    GradientSky {
+        top: LinearColor,
+        bottom: LinearColor,
+    },
     ProceduralSky(ProceduralSkyParams),
     EquirectHdr(PathBuf),
 }
@@ -168,6 +172,12 @@ impl SceneLighting {
         self.env_dirty = true;
     }
 
+    /// Configures a vertical two-stop gradient background without daytime physical sky IBL.
+    pub fn set_gradient_sky(&mut self, top: LinearColor, bottom: LinearColor) {
+        self.env = EnvSource::GradientSky { top, bottom };
+        self.env_dirty = true;
+    }
+
     /// Configures a Radiance `.hdr` equirectangular file as this scene's IBL environment.
     pub fn set_env_hdr(&mut self, path: impl Into<PathBuf>) {
         self.env = EnvSource::EquirectHdr(path.into());
@@ -252,11 +262,12 @@ impl SceneLighting {
 
     fn sync_sun(&mut self, scene: &mut Scene, shadows_enabled: bool) {
         let color = Vec3::new(self.sun.color.r, self.sun.color.g, self.sun.color.b);
+        let cast_shadows = shadows_enabled && self.sun.intensity > 0.0;
         let node = match self.sun_node {
             Some(handle) if scene.node(handle).is_some() => handle,
             _ => {
                 let mut light = Light::new_directional(color, self.sun.intensity);
-                light.cast_shadows = shadows_enabled;
+                light.cast_shadows = cast_shadows;
                 let handle = scene.add_light(light);
                 self.sun_node = Some(handle);
                 self.sun_dirty = true;
@@ -265,8 +276,8 @@ impl SceneLighting {
         };
 
         if let Some(light) = scene.light_mut(node) {
-            if light.cast_shadows != shadows_enabled {
-                light.cast_shadows = shadows_enabled;
+            if light.cast_shadows != cast_shadows {
+                light.cast_shadows = cast_shadows;
             }
             if self.sun_dirty {
                 light.color = color;
@@ -351,6 +362,15 @@ impl SceneLighting {
                 scene.background.set_mode(BackgroundMode::Color(Vec4::new(
                     color.r, color.g, color.b, color.a,
                 )));
+                scene
+                    .environment
+                    .set_env_map(None::<mani::render3d::myth_resources::TextureHandle>);
+            }
+            EnvSource::GradientSky { top, bottom } => {
+                scene.background.set_mode(BackgroundMode::Gradient {
+                    top: Vec4::new(top.r, top.g, top.b, 1.0),
+                    bottom: Vec4::new(bottom.r, bottom.g, bottom.b, 1.0),
+                });
                 scene
                     .environment
                     .set_env_map(None::<mani::render3d::myth_resources::TextureHandle>);

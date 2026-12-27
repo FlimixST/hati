@@ -7,7 +7,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use hati_core::{ReactorEvent, TimerToken, WindowId};
-use hati_gfx::{Compositor, CompositorError, SceneId, encode_blit, encode_blit_uv};
+use hati_gfx::{
+    Compositor, CompositorError, SceneId, encode_blit, encode_blit_uv, encode_custom_post,
+};
 use hati_services::{AudioEvent, DbusEvent, FsWatchEvent, IpcEvent, ProcessEvent};
 use hati_ui::{CanvasDrawer, LayoutBox, PreviewResolver, UiEvent, paint_tree};
 use hati_wayland::{HotkeyEvent, WaylandError, WindowEvent};
@@ -2064,9 +2066,25 @@ fn render_single_window(
                   h: u32,
                   premul: bool|
                   -> Result<(), CompositorError> {
+                let custom_post = mgr.scene(sid).and_then(|s| {
+                    s.post
+                        .custom_effects
+                        .iter()
+                        .find(|e| e.enabled)
+                        .map(|e| (e.shader_id, e.params, s.time_sec()))
+                });
                 let src_view = mgr
                     .render_scene(ctx, sid, w, h)
                     .map_err(|e| CompositorError::Backdrop(e.to_string()))?;
+                if let Some((shader_id, params, time_sec)) = custom_post {
+                    match encode_custom_post(
+                        ctx, shaders, fullscreen, shader_id, params, time_sec, encoder, src_view,
+                        dst_view, dst_format, w, h,
+                    ) {
+                        Ok(()) => return Ok(()),
+                        Err(err) => log::error!("custom post shader failed: {err}"),
+                    }
+                }
                 encode_blit(
                     ctx,
                     shaders,

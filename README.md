@@ -2,7 +2,7 @@
 
 A Wayland desktop shell runtime written in Rust and scripted in Luau.
 
-> **Pre-1.0.** `hati` is under active development. Luau APIs, module signatures, window options, and internal contracts can change without notice.
+> **Pre-1.0 / Work in progress.** The `hati` rewrite on top of `mani`, `vello`, `myth`, `calloop`, and `smithay-client-toolkit` was put together quickly. Expect rough edges, unfinished corners, and workarounds that I am still cleaning up and fixing over time. Luau APIs, module signatures, window options, and internal contracts can change without notice.
 
 ## Why I built this
 
@@ -19,10 +19,10 @@ That was my breaking point with Quickshell: frequent crashes on my machine, a ma
 
 `hati` v0.3 is organized as a 6-crate Rust workspace built on top of [`mani`](https://github.com/Flimixst/mani) v0.3:
 
-- `crates/hati-core` - single-threaded `epoll` reactor, multiplexed `timerfd` min-heap, `eventfd` waker, `memfd` SHM buffers, non-blocking fd I/O, shared geometry/input types
-- `crates/hati-wayland` - Wayland client backend (`wlr-layer-shell`, `xdg-shell`, `wp-viewporter`, `wp-fractional-scale`, `wp-cursor-shape`), zero-copy Vulkan DMA-BUF + SHM capture (`ext-image-copy-capture-v1`, `zwlr-screencopy`), global hotkeys (`xx-hotkey-v1`, `hyprland-global-shortcuts-v1`), clipboard, generic Wayland WM state
-- `crates/hati-gfx` - `wgpu` compositor, single-encoder frame rendering (3D backdrop + Dual Kawase blur + 2D UI), offscreen canvas export (`ui.export_canvas`), font/SVG/image/pixmap caches (`parley` + `swash` + `resvg`), palette extraction, 3D scene manager (`mani` renderer, physics, particles, MMD, custom WGSL shaders)
-- `crates/hati-ui` - declarative `UiTree`, `taffy` Flexbox layout with text measurement cache, clip-culled painting with interactive scrollbars, pointer/focus/keyboard/text-input routing
+- `crates/hati-core` - `calloop`-backed single-threaded reactor, timers, waker, `memfd` SHM buffers, non-blocking fd I/O, shared geometry/input types
+- `crates/hati-wayland` - `smithay-client-toolkit` Wayland client backend (`wlr-layer-shell`, `xdg-shell`, `wp-viewporter`, `wp-fractional-scale`, `wp-cursor-shape`), zero-copy Vulkan DMA-BUF + SHM capture (`ext-image-copy-capture-v1`, `zwlr-screencopy`), global hotkeys (`xx-hotkey-v1`, `hyprland-global-shortcuts-v1`), clipboard, generic Wayland WM state
+- `crates/hati-gfx` - `wgpu` compositor, single-encoder frame rendering (3D backdrop + Dual Kawase blur + `vello` 2D UI), offscreen canvas export (`ui.export_canvas`), font/SVG/image/pixmap caches (`parley` + `vello_svg` + `resvg`), `material-colors` palette extraction, 3D scene manager (`myth` renderer, `rapier3d` physics, particles, MMD, custom WGSL shaders)
+- `crates/hati-ui` - declarative `UiTree`, `taffy` Flexbox layout with text measurement cache, clip-culled `vello` painting with interactive scrollbars, pointer/focus/keyboard/text-input (`parley::PlainEditor`) routing
 - `crates/hati-services` - background workers for D-Bus (`zbus`), PipeWire mixer and FFT audio monitor (`pipewire-rs`), HTTP/HTTPS (`ureq`), Unix IPC, `pidfd` process spawning, `inotify` file watching, and safe `/proc`/`/sys` fs helpers
 - `crates/hati-app` - CLI binary (`hati`), Luau VM (`mlua`), native bridges, embedded SDK (`sdk/`), atomic hot reload, error banner surface, and `--perf` profiler
 

@@ -602,7 +602,16 @@ impl UserData for SceneHandle {
                 .get::<Value>("ground_color")
                 .ok()
                 .and_then(|v| parse_linear_color(&v));
-            let custom_gradient_color = zenith.or(horizon).or(ground);
+            let custom_gradient = if zenith.is_some() || horizon.is_some() || ground.is_some() {
+                let top = zenith
+                    .or(horizon)
+                    .or(ground)
+                    .unwrap_or(LinearColor::rgb(0.04, 0.05, 0.07));
+                let bottom = ground.or(horizon).or(zenith).unwrap_or(top);
+                Some((top, bottom))
+            } else {
+                None
+            };
 
             let mut params = ProceduralSkyParams::default();
             if let Some(dir) = parse_vec3_field(&opts, "sun_direction")
@@ -619,9 +628,8 @@ impl UserData for SceneHandle {
                     scene.lighting.ibl_intensity = intensity.max(0.0);
                 }
                 if enabled {
-                    if let Some(bg_color) = custom_gradient_color {
-                        // Custom gradient colors describe a dark/stylized backdrop, not a daytime sun sky.
-                        scene.lighting.set_solid_sky(bg_color);
+                    if let Some((top, bottom)) = custom_gradient {
+                        scene.lighting.set_gradient_sky(top, bottom);
                     } else {
                         scene.lighting.set_sky(params);
                     }
@@ -650,8 +658,6 @@ impl UserData for SceneHandle {
             }
             Ok(this.clone())
         });
-
-        methods.add_method("fog", |_, this, _opts: Table| Ok(this.clone()));
 
         methods.add_method("post", |_, this, opts: Table| {
             let mut h = this.host.borrow_mut();

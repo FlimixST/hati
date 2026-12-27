@@ -58,7 +58,10 @@ new_key_type! {
     pub struct EmitterId;
 }
 
-const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+// Myth renders linear light and expects an sRGB target for hardware linear-to-sRGB encoding.
+// Sampling into our non-sRGB (Bgra8Unorm) Wayland surface uses the paired Unorm view.
+const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const SCENE_SAMPLE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const SCENE_DIM_MAX: u32 = 8192;
 
 #[derive(Debug, Error)]
@@ -184,9 +187,12 @@ impl SceneInstance {
             WGSL_MMD_EDGE_BODY,
             ShaderTemplateMode::MaterialBody,
         )?;
-        let headless_view = renderer
-            .headless_texture()
-            .map(|tex| tex.create_view(&wgpu::TextureViewDescriptor::default()));
+        let headless_view = renderer.headless_texture().map(|tex| {
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(SCENE_SAMPLE_FORMAT),
+                ..Default::default()
+            })
+        });
 
         Ok(Self {
             camera: SceneCamera::default(),
@@ -1063,10 +1069,15 @@ impl SceneManager {
 
         let now = Instant::now();
         let (cur_w, cur_h) = scene.renderer.size();
+        // Multiple monitor windows sharing one SceneId render within the same tick;
+        // reuse the fresh headless frame instead of re-running the full 3D pass per output.
+        let rendered_this_tick = scene
+            .last_render_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(4));
         let reuse_cached = cur_w == width
             && cur_h == height
             && scene.headless_view.is_some()
-            && !scene.is_due(now);
+            && (!scene.is_due(now) || rendered_this_tick);
         if reuse_cached {
             return scene
                 .headless_view
@@ -1076,10 +1087,12 @@ impl SceneManager {
 
         if cur_w != width || cur_h != height {
             scene.renderer.resize(width, height)?;
-            scene.headless_view = scene
-                .renderer
-                .headless_texture()
-                .map(|tex| tex.create_view(&wgpu::TextureViewDescriptor::default()));
+            scene.headless_view = scene.renderer.headless_texture().map(|tex| {
+                tex.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(SCENE_SAMPLE_FORMAT),
+                    ..Default::default()
+                })
+            });
         }
 
         scene.lighting.sync_to_myth_scene(

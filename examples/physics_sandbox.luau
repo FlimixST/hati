@@ -138,13 +138,6 @@ s:background("#0f131d")
         ground_color = "#1f283b",
         ibl = 0.55,
     })
-    :fog({
-        enabled = true,
-        color = "#1d2638",
-        near = 12,
-        far = 32,
-        mode = "linear",
-    })
     :sun({
         direction = { 0.32, 0.88, 0.35 },
         color = "#fff3e2",

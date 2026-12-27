@@ -1193,6 +1193,56 @@ pub fn encode_blit_uv(
     Ok(())
 }
 
+/// Runs a user-registered fullscreen post-processing WGSL shader reading `src_view` into `dst_view`.
+///
+/// The shader imports `mani::fullscreen` and binds [`crate::CustomPostUniforms`] at
+/// `@group(0) @binding(0)` plus `src_tex` / `src_sampler` at `@group(1) @binding(0..1)`.
+///
+/// # Errors
+/// Returns [`CompositorError`] if shader compilation, pipeline creation, or uniform staging fails.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_custom_post(
+    ctx: &GpuContext,
+    shaders: &ShaderRegistry,
+    fullscreen: &mut FullscreenPass,
+    shader_id: ShaderId,
+    params: [f32; 12],
+    time_sec: f32,
+    encoder: &mut wgpu::CommandEncoder,
+    src_view: &wgpu::TextureView,
+    dst_view: &wgpu::TextureView,
+    dst_format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> Result<(), CompositorError> {
+    let pipeline =
+        fullscreen.prepare_pipeline(ctx, shaders, shader_id, dst_format, BlendMode::Opaque)?;
+    let offset = fullscreen.push_uniform(&crate::CustomPostUniforms {
+        params,
+        viewport_time: [width as f32, height as f32, time_sec, 0.0],
+    })?;
+    fullscreen.flush_uniforms(ctx);
+    let tex_bg = fullscreen.create_texture_bind_group(ctx, src_view, SamplerKey::LINEAR_CLAMP);
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("hati-custom-post-pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: dst_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        occlusion_query_set: None,
+        timestamp_writes: None,
+        multiview_mask: None,
+    });
+    fullscreen.draw(&mut pass, &pipeline, &tex_bg, offset);
+    Ok(())
+}
+
 fn compute_readback_layout(
     width_px: u32,
     height_px: u32,
