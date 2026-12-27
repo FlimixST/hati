@@ -1496,7 +1496,7 @@ fn blit_view_to_vello_image(
     compositor.register_external_texture(tex).ok()
 }
 
-const PREVIEW_DIM_MAX: u32 = 640;
+const PREVIEW_DIM_MAX: u32 = 480;
 
 fn fit_preview_dims(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
     let longest = width.max(height);
@@ -1559,18 +1559,37 @@ impl PreviewResolver for AppPreviewResolver<'_> {
     fn resolve_blurred_image(
         &mut self,
         cache_key: u64,
-        texture: &GpuTexture,
+        image: &peniko::ImageData,
         blur_radius: f32,
     ) -> Option<peniko::ImageData> {
-        let (w, h) = texture.size();
+        let blur_key =
+            cache_key.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(blur_radius.to_bits());
+        if let Some(cached) = self.compositor.get_cached_external_image(blur_key) {
+            return Some(cached);
+        }
+        let w = image.width;
+        let h = image.height;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let src_img = mani::core::ImageData::from_rgba(w, h, image.data.as_ref().to_vec()).ok()?;
+        let src_tex = {
+            let ctx = self.compositor.context()?;
+            GpuTexture::from_image(
+                ctx,
+                &src_img,
+                mani::core::ColorSpace::Linear,
+                false,
+                Some("hati-blur-src"),
+            )
+            .ok()?
+        };
         let blurred_view = self
             .compositor
-            .blur_image_cached(cache_key, texture.view(), w, h, blur_radius)
+            .blur_image_cached(cache_key, src_tex.view(), w, h, blur_radius)
             .ok()?
             .view()
             .clone();
-        let blur_key =
-            cache_key.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(blur_radius.to_bits());
         self.compositor
             .blit_cached_external_image(blur_key, &blurred_view, w, h, false, 1)
             .ok()

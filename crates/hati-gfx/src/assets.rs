@@ -21,7 +21,8 @@ use thiserror::Error;
 use crate::fontconfig;
 use crate::palette::{self, PaletteError};
 
-const IMAGE_BUDGET_BYTES_MAX: usize = 96 * 1024 * 1024;
+const IMAGE_BUDGET_BYTES_MAX: usize = 32 * 1024 * 1024;
+const IMAGE_DATA_BUDGET_BYTES_MAX: usize = 48 * 1024 * 1024;
 const IMAGE_ENTRIES_MAX: usize = 256;
 const FAILED_IMAGES_MAX: usize = 2048;
 const FONT_SPECS_MAX: usize = 256;
@@ -130,11 +131,10 @@ pub struct MemoryPixmap {
     pub generation: u64,
 }
 
-/// Outcome of requesting an image texture from [`UiAssets`].
+/// Outcome of requesting an image from [`UiAssets`].
 #[derive(Debug)]
 pub enum AcquireImageResult<'a> {
     Ready {
-        texture: &'a GpuTexture,
         image: &'a peniko::ImageData,
         width: u32,
         height: u32,
@@ -142,6 +142,12 @@ pub enum AcquireImageResult<'a> {
     },
     Loading,
     Failed,
+}
+
+struct CachedImageData {
+    image: peniko::ImageData,
+    bytes: usize,
+    last_used: u64,
 }
 
 /// Long-lived UI asset cache preserved across script hot reloads.
@@ -153,7 +159,9 @@ pub struct UiAssets {
     svg_trees: HashMap<u64, Arc<vello_svg::usvg::Tree>>,
     svg_path_trees: HashMap<PathBuf, Arc<vello_svg::usvg::Tree>>,
     image_cache: TextureCache<u64>,
-    image_data_cache: HashMap<u64, peniko::ImageData>,
+    image_data_cache: HashMap<u64, CachedImageData>,
+    image_data_bytes: usize,
+    image_data_tick: u64,
     pixmap_cache: TextureCache<String>,
     pixmap_generations: HashMap<String, u64>,
     image_loader: Option<AsyncImageLoader>,
@@ -176,6 +184,8 @@ impl UiAssets {
             svg_path_trees: HashMap::new(),
             image_cache: TextureCache::new(IMAGE_ENTRIES_MAX, IMAGE_BUDGET_BYTES_MAX),
             image_data_cache: HashMap::new(),
+            image_data_bytes: 0,
+            image_data_tick: 0,
             pixmap_cache: TextureCache::new(PIXMAPS_MAX, PIXMAP_BUDGET_BYTES_MAX),
             pixmap_generations: HashMap::new(),
             image_loader: None,
@@ -206,6 +216,7 @@ impl UiAssets {
     pub fn release_gpu(&mut self) {
         self.image_cache.clear();
         self.image_data_cache.clear();
+        self.image_data_bytes = 0;
         self.pixmap_cache.clear();
         self.pixmap_generations.clear();
     }
@@ -408,15 +419,15 @@ impl UiAssets {
         let resolved = self.resolve_path(raw_path);
         let key_hash = fnv1a_64(u64::from(bucket), resolved.as_os_str().as_encoded_bytes());
 
-        if self.image_cache.contains_key(&key_hash) && self.image_data_cache.contains_key(&key_hash)
-        {
-            if let Some(texture) = self.image_cache.get(&key_hash)
-                && let Some(image) = self.image_data_cache.get(&key_hash)
-            {
-                let (width, height) = texture.size();
+        if self.image_data_cache.contains_key(&key_hash) {
+            self.image_data_tick = self.image_data_tick.wrapping_add(1);
+            let tick = self.image_data_tick;
+            if let Some(entry) = self.image_data_cache.get_mut(&key_hash) {
+                entry.last_used = tick;
+                let width = entry.image.width;
+                let height = entry.image.height;
                 return AcquireImageResult::Ready {
-                    texture,
-                    image,
+                    image: &entry.image,
                     width,
                     height,
                     cache_key: key_hash,
@@ -448,7 +459,7 @@ impl UiAssets {
 
     /// Returns a cached CPU-backed [`peniko::ImageData`] by key without issuing a load.
     pub fn get_cached_image_data(&self, key_hash: u64) -> Option<&peniko::ImageData> {
-        self.image_data_cache.get(&key_hash)
+        self.image_data_cache.get(&key_hash).map(|e| &e.image)
     }
 
     /// Inserts an externally constructed GPU texture (such as an imported DMA-BUF) into the cache.
@@ -467,12 +478,9 @@ impl UiAssets {
         !self.pending_decoded.is_empty() || self.images_dirty.load(Ordering::Acquire)
     }
 
-    /// Uploads a bounded batch of decoded images to GPU VRAM and caches their `peniko::ImageData`.
+    /// Drains a bounded batch of decoded images into the CPU `peniko::ImageData` cache.
     /// Returns true if any changed.
     pub fn pump_images(&mut self, ctx: Option<&GpuContext>) -> bool {
-        let Some(ctx) = ctx else {
-            return false;
-        };
         if self.images_dirty.swap(false, Ordering::AcqRel)
             && let Some(loader) = self.image_loader.as_ref()
         {
@@ -483,7 +491,7 @@ impl UiAssets {
         }
 
         let batch_count = self.pending_decoded.len().min(UPLOAD_BATCH_MAX);
-        let max_dim = ctx.limits().max_texture_dimension_2d;
+        let max_dim = ctx.map_or(4096, |c| c.limits().max_texture_dimension_2d);
         let mut changed = false;
 
         for item in self.pending_decoded.drain(..batch_count) {
@@ -495,23 +503,16 @@ impl UiAssets {
                         && img.width <= max_dim
                         && img.height <= max_dim =>
                 {
-                    if let Err(err) = self.image_cache.insert_image(
-                        ctx,
+                    let bytes = img.rgba.len();
+                    let peniko_img = rgba_to_peniko_image(img.width, img.height, img.rgba);
+                    insert_image_data(
+                        &mut self.image_data_cache,
+                        &mut self.image_data_bytes,
+                        &mut self.image_data_tick,
                         key_hash,
-                        &img,
-                        ColorSpace::Linear,
-                        false,
-                    ) {
-                        log::warn!("failed to upload decoded image: {err}");
-                        record_failed_image(&mut self.failed_images, key_hash);
-                    } else {
-                        let peniko_img = rgba_to_peniko_image(img.width, img.height, img.rgba);
-                        self.image_data_cache.insert(key_hash, peniko_img);
-                        if self.image_data_cache.len() > IMAGE_ENTRIES_MAX {
-                            let cache = &self.image_cache;
-                            self.image_data_cache.retain(|k, _| cache.contains_key(k));
-                        }
-                    }
+                        peniko_img,
+                        bytes,
+                    );
                 }
                 Ok(img) => {
                     log::warn!(
@@ -729,6 +730,44 @@ impl UiAssets {
                 waker.wake();
             }),
         ));
+    }
+}
+
+fn insert_image_data(
+    cache: &mut HashMap<u64, CachedImageData>,
+    total_bytes: &mut usize,
+    tick: &mut u64,
+    key_hash: u64,
+    image: peniko::ImageData,
+    bytes: usize,
+) {
+    *tick = tick.wrapping_add(1);
+    if let Some(prev) = cache.insert(
+        key_hash,
+        CachedImageData {
+            image,
+            bytes,
+            last_used: *tick,
+        },
+    ) {
+        *total_bytes = total_bytes.saturating_sub(prev.bytes);
+    }
+    *total_bytes = total_bytes.saturating_add(bytes);
+
+    while (cache.len() > IMAGE_ENTRIES_MAX || *total_bytes > IMAGE_DATA_BUDGET_BYTES_MAX)
+        && cache.len() > 1
+    {
+        let victim = cache
+            .iter()
+            .filter(|&(&k, _)| k != key_hash)
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(&k, _)| k);
+        let Some(victim_key) = victim else {
+            break;
+        };
+        if let Some(removed) = cache.remove(&victim_key) {
+            *total_bytes = total_bytes.saturating_sub(removed.bytes);
+        }
     }
 }
 

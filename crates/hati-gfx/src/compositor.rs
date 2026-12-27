@@ -424,6 +424,11 @@ impl Compositor {
         Ok(image)
     }
 
+    /// Returns a cached external image handle if already registered under `key`.
+    pub fn get_cached_external_image(&self, key: u64) -> Option<peniko::ImageData> {
+        self.cached_externals.get(&key).map(|e| e.image.clone())
+    }
+
     /// Unregisters and drops all cached external textures created via [`Self::blit_cached_external_image`].
     pub fn clear_cached_external_images(&mut self) {
         if let Some(r2d) = self.renderer_2d.as_mut() {
@@ -550,7 +555,7 @@ impl Compositor {
 
         let mut config = SurfaceConfig::new(w, h)?;
         config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
-        config.present_mode = wgpu::PresentMode::Mailbox;
+        config.present_mode = wgpu::PresentMode::Fifo;
         config.srgb = false;
 
         let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display_nn));
@@ -954,7 +959,13 @@ impl Compositor {
             .as_ref()
             .ok_or(CompositorError::ContextUnavailable)?;
         if self.renderer_2d.is_none() {
-            self.renderer_2d = Some(Renderer2D::with_default_options(ctx)?);
+            self.renderer_2d = Some(Renderer2D::new(
+                ctx,
+                vello::RendererOptions {
+                    antialiasing_support: vello::AaSupport::area_only(),
+                    ..Default::default()
+                },
+            )?);
         }
         if self.fullscreen.is_none() {
             self.fullscreen = Some(FullscreenPass::new(ctx));

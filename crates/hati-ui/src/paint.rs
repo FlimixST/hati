@@ -2,7 +2,7 @@
 
 use glam::Vec2;
 use hati_gfx::{AcquireImageResult, PIXMAP_URI_PREFIX, UiAssets};
-use mani::gpu::{GpuContext, GpuTexture};
+use mani::gpu::GpuContext;
 use mani::render2d::kurbo::{Affine, Rect, RoundedRect, RoundedRectRadii, Stroke};
 use mani::render2d::peniko::{self, Fill, Gradient, ImageBrush};
 use mani::render2d::{append_svg_tree, draw_layout, vello};
@@ -26,7 +26,7 @@ pub trait PreviewResolver {
     fn resolve_blurred_image(
         &mut self,
         _cache_key: u64,
-        _texture: &GpuTexture,
+        _image: &peniko::ImageData,
         _blur_radius: f32,
     ) -> Option<peniko::ImageData> {
         None
@@ -487,10 +487,7 @@ fn paint_image<P, C>(
         .max_dim
         .unwrap_or_else(|| size.x.max(size.y).ceil().max(1.0) as u32);
     let AcquireImageResult::Ready {
-        texture,
-        image,
-        cache_key,
-        ..
+        image, cache_key, ..
     } = ctx.assets.acquire_image(&props.path, max_dim)
     else {
         return;
@@ -498,7 +495,7 @@ fn paint_image<P, C>(
 
     let image_data = if props.blur_radius > 0.0 {
         ctx.previews
-            .resolve_blurred_image(cache_key, texture, props.blur_radius)
+            .resolve_blurred_image(cache_key, image, props.blur_radius)
             .unwrap_or_else(|| image.clone())
     } else {
         image.clone()
