@@ -116,6 +116,7 @@ struct CachedExternalImage {
     image: peniko::ImageData,
     width: u32,
     height: u32,
+    revision: u64,
 }
 
 /// Split-borrow handle allowing callers to queue transient Kawase blurs while holding `&GpuContext`.
@@ -294,8 +295,9 @@ impl Compositor {
 
     /// Blits `src_view` into a persistent `Rgba8Unorm` external Vello texture keyed by `key`.
     ///
-    /// Reuses the same `Blob` ID across frames while `(width_px, height_px)` stays unchanged so
-    /// Vello updates its atlas slot in place instead of allocating new slots every frame.
+    /// Reuses the same `Blob` ID across frames while `(width_px, height_px)` stays unchanged.
+    /// When `revision` matches the already-blitted revision, returns the cached handle with no
+    /// GPU work or atlas re-upload.
     ///
     /// # Errors
     /// Returns [`CompositorError`] if dimensions are invalid or GPU initialization fails.
@@ -306,6 +308,7 @@ impl Compositor {
         width_px: u32,
         height_px: u32,
         force_opaque: bool,
+        revision: u64,
     ) -> Result<peniko::ImageData, CompositorError> {
         if width_px == 0 || height_px == 0 {
             return Err(CompositorError::InvalidDimensions);
@@ -320,6 +323,14 @@ impl Compositor {
         let max_dim = OFFSCREEN_DIM_MAX.min(ctx.limits().max_texture_dimension_2d.max(1));
         let w = width_px.min(max_dim);
         let h = height_px.min(max_dim);
+
+        if let Some(entry) = self.cached_externals.get(&key)
+            && entry.width == w
+            && entry.height == h
+            && entry.revision == revision
+        {
+            return Ok(entry.image.clone());
+        }
 
         let needs_alloc = self
             .cached_externals
@@ -369,6 +380,7 @@ impl Compositor {
                     image,
                     width: w,
                     height: h,
+                    revision: u64::MAX,
                 },
             );
         }
@@ -383,7 +395,7 @@ impl Compositor {
             .ok_or(CompositorError::ContextUnavailable)?;
         let entry = self
             .cached_externals
-            .get(&key)
+            .get_mut(&key)
             .ok_or(CompositorError::ContextUnavailable)?;
         let mut encoder = ctx
             .device()
@@ -403,6 +415,7 @@ impl Compositor {
             force_opaque,
         )?;
         ctx.queue().submit(std::iter::once(encoder.finish()));
+        entry.revision = revision;
 
         let image = entry.image.clone();
         if let Some(r2d) = self.renderer_2d.as_mut() {

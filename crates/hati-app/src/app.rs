@@ -1545,7 +1545,14 @@ impl PreviewResolver for AppPreviewResolver<'_> {
         let (dst_w, dst_h) = fit_preview_dims(frame.width, frame.height, PREVIEW_DIM_MAX);
         let key = preview_cache_key(toplevel_id);
         self.compositor
-            .blit_cached_external_image(key, &frame.view, dst_w, dst_h, frame.force_opaque)
+            .blit_cached_external_image(
+                key,
+                &frame.view,
+                dst_w,
+                dst_h,
+                frame.force_opaque,
+                frame.revision,
+            )
             .ok()
     }
 
@@ -1562,9 +1569,11 @@ impl PreviewResolver for AppPreviewResolver<'_> {
             .ok()?
             .view()
             .clone();
-        let img = blit_view_to_vello_image(self.compositor, &blurred_view, w, h)?;
-        self.registered_images.push(img.clone());
-        Some(img)
+        let blur_key =
+            cache_key.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(blur_radius.to_bits());
+        self.compositor
+            .blit_cached_external_image(blur_key, &blurred_view, w, h, false, 1)
+            .ok()
     }
 
     fn resolve_viewport(

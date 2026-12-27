@@ -65,6 +65,7 @@ pub struct CaptureFrame {
     pub width: u32,
     pub height: u32,
     pub force_opaque: bool,
+    pub revision: u64,
 }
 
 struct ShmSlotBuffer {
@@ -294,6 +295,7 @@ pub struct CaptureSlot {
 
     pending_frame_damage: BufferDamage,
     session_has_ready_frame: bool,
+    frame_revision: u64,
     stats_ready_frames: u32,
     stats_full_damage_sent: u32,
     stats_partial_damage_sent: u32,
@@ -350,6 +352,7 @@ impl Default for CaptureSlot {
             dmabuf_disabled: false,
             pending_frame_damage: BufferDamage::clean(),
             session_has_ready_frame: false,
+            frame_revision: 0,
             stats_ready_frames: 0,
             stats_full_damage_sent: 0,
             stats_partial_damage_sent: 0,
@@ -417,12 +420,15 @@ impl CaptureSlot {
         let force_opaque = front.force_opaque;
         let modifier = front.modifier;
 
+        let revision = self.frame_revision;
+
         match front.acquire_texture_view(device) {
             Some(view) => Some(CaptureFrame {
                 view,
                 width,
                 height,
                 force_opaque,
+                revision,
             }),
             None => {
                 if !self.dmabuf_linear_only && self.dmabuf_has_linear {
@@ -526,6 +532,7 @@ impl CaptureSlot {
             width: self.gpu_width,
             height: self.gpu_height,
             force_opaque: self.gpu_force_opaque,
+            revision: self.frame_revision,
         })
     }
 
@@ -1274,6 +1281,7 @@ impl CaptureManager {
             CaptureBackend::None => {}
         }
 
+        slot.frame_revision = slot.frame_revision.wrapping_add(1);
         slot.capturing = false;
         slot.retry_count = 0;
         slot.retry_after = None;
@@ -1330,6 +1338,7 @@ impl CaptureManager {
         {
             let has_shm = self.shm.is_some() && self.slots[slot_idx].shm_format.is_some();
             let slot = &mut self.slots[slot_idx];
+            slot.frame_revision = slot.frame_revision.wrapping_add(1);
             slot.capturing = false;
             if !slot.dmabuf_linear_only && slot.dmabuf_has_linear {
                 log::warn!("capture: dmabuf frame failed, retrying linear");
