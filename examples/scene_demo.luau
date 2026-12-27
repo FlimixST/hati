@@ -7,22 +7,13 @@ local ui = require("@hati/ui")
 local world = scene.new()
 world
     :sky({
-        sun_direction = { 0.4, 0.65, 0.5 },
-        zenith_color = "#1a2b4c",
-        horizon_color = "#5c7fa3",
+        sun_direction = { 0.4, 0.45, -0.75 },
+        ibl = 1.0,
     })
     :sun({
-        direction = { 0.4, 0.65, 0.5 },
+        direction = { 0.4, 0.45, -0.75 },
         color = { 1.0, 0.95, 0.88 },
-        intensity = 2.8,
-    })
-    :fog({
-        enabled = true,
-        color = "#101624",
-        near = 6.0,
-        far = 42.0,
-        density = 0.03,
-        mode = "linear",
+        intensity = 3.2,
     })
     :post({
         exposure = 1.05,
@@ -40,10 +31,10 @@ world
     })
 
 local floor = world:primitive("plane", { width = 20, depth = 20 })
-floor:pos(0, 0, 0):material({ color = "#24283b", roughness = 0.85, metallic = 0.05 })
+floor:pos(0, 0, 0):material({ color = "#3b4261", roughness = 0.75, metallic = 0.1 })
 
 local cube = world:primitive("box", { size = { 1.4, 1.4, 1.4 } })
-cube:pos(0, 1.1, 0):material({ color = "#7aa2f7", roughness = 0.25, metallic = 0.7 })
+cube:pos(0, 1.1, 0):material({ color = "#7aa2f7", roughness = 0.25, metallic = 0.6 })
 
 world:particles({
     origin = { 0, 1.2, 0 },
@@ -66,10 +57,11 @@ ui.window({
     height = 600,
     scene = world,
 }, function()
-    return ui.box({
+    return ui.column({
         width = "100%",
         height = "100%",
         padding = 16,
+        align = "start",
     }, {
         ui.box({
             padding_x = 12,
@@ -78,7 +70,7 @@ ui.window({
             background = "#0f111acc",
             border = { width = 1, color = "#ffffff20" },
         }, {
-            ui.text("3D Scene: Procedural Sky + Fog + Bloom + Particles", {
+            ui.text("3D Scene: Procedural Sky + Bloom + Particles", {
                 font_size = 13,
                 color = "#e0e6f8",
             }),

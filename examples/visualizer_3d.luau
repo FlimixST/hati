@@ -207,7 +207,7 @@ local last_now = time.now()
 
 time.every(16, function()
     local now = time.now()
-    local dt = math.clamp(now - last_now, 0.001, 0.05)
+    local dt = math.clamp((now - last_now) * 0.001, 0.001, 0.05)
     last_now = now
     t += dt
 
