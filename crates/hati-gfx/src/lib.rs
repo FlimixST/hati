@@ -11,12 +11,14 @@ pub mod png;
 pub mod scene;
 
 pub use assets::{
-    AcquireImageResult, AssetError, FontVariation, MemoryPixmap, PIXMAP_URI_PREFIX, PixmapFormat,
-    TextMetrics, TextStyle, UiAssets,
+    AcquireImageResult, AssetError, AssetMemStats, FontVariation, MemoryPixmap, PIXMAP_URI_PREFIX,
+    PixmapFormat, TextMetrics, TextStyle, UiAssets,
 };
 pub use blur::{BLUR_FORMAT, BLUR_RADIUS_PX_MAX, BlurEngine};
 pub use canvas_shader::{CanvasShaderUniform, wrap_canvas_shader_source};
-pub use compositor::{BackdropHook, BlurQueue, Compositor, CompositorError, encode_blit};
+pub use compositor::{
+    BackdropHook, BlurQueue, Compositor, CompositorError, CompositorMemStats, encode_blit,
+};
 pub use fontconfig::resolve_font_family;
 pub use palette::{
     PaletteError, extract_palette_from_rgba, extract_seed_from_file, extract_seed_from_rgba,

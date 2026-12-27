@@ -3,7 +3,11 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use hati_gfx::{AssetMemStats, CompositorMemStats};
+
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+const MEM_REPORT_EVERY_N_FLUSHES: u32 = 3;
+const TOP_GPU_ALLOC_LABELS: usize = 8;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FrameReason {
@@ -51,6 +55,7 @@ pub struct PerfTracker {
     other_fd: u32,
     capture_revs: u32,
     img_uploads: u32,
+    flush_count: u32,
     windows: BTreeMap<String, WindowAccum>,
 }
 
@@ -68,6 +73,7 @@ impl PerfTracker {
             other_fd: 0,
             capture_revs: 0,
             img_uploads: 0,
+            flush_count: 0,
             windows: BTreeMap::new(),
         }
     }
@@ -151,7 +157,11 @@ impl PerfTracker {
         entry.last_nodes = timings.nodes;
     }
 
-    pub fn maybe_flush(&mut self, now: Instant) {
+    pub fn maybe_flush(
+        &mut self,
+        now: Instant,
+        mem_provider: impl FnOnce() -> (CompositorMemStats, AssetMemStats),
+    ) {
         if !self.enabled {
             return;
         }
@@ -202,6 +212,12 @@ impl PerfTracker {
             );
         }
 
+        self.flush_count = self.flush_count.wrapping_add(1);
+        if self.flush_count == 1 || self.flush_count.is_multiple_of(MEM_REPORT_EVERY_N_FLUSHES) {
+            let (comp_mem, asset_mem) = mem_provider();
+            log_memory_report(&comp_mem, &asset_mem);
+        }
+
         self.window_start = now;
         self.polls = 0;
         self.zero_timeout = 0;
@@ -220,4 +236,72 @@ pub fn elapsed_us(start: Option<Instant>) -> u64 {
     start.map_or(0, |t| {
         t.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
     })
+}
+
+fn log_memory_report(comp: &CompositorMemStats, assets: &AssetMemStats) {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let rss_mib = read_proc_rss_bytes().map_or(0.0, |b| b as f64 / MIB);
+    let (gpu_alloc_mib, gpu_res_mib, block_count) =
+        comp.allocator.as_ref().map_or((0.0, 0.0, 0usize), |rep| {
+            (
+                rep.total_allocated_bytes as f64 / MIB,
+                rep.total_reserved_bytes as f64 / MIB,
+                rep.blocks.len(),
+            )
+        });
+
+    log::info!(
+        target: "hati::perf",
+        "[perf mem] rss={rss_mib:.1}MiB | gpu_alloc={gpu_alloc_mib:.1}MiB gpu_res={gpu_res_mib:.1}MiB blocks={block_count} | surfaces={} (~{:.1}MiB) ext={} ({:.1}MiB) | imgs={} ({:.1}MiB) pixmaps={} ({:.1}MiB) svgs={}",
+        comp.surface_count,
+        comp.surface_est_bytes as f64 / MIB,
+        comp.cached_external_count,
+        comp.cached_external_bytes as f64 / MIB,
+        assets.image_data_count,
+        assets.image_data_bytes as f64 / MIB,
+        assets.pixmap_count,
+        assets.pixmap_bytes as f64 / MIB,
+        assets.svg_count,
+    );
+
+    let Some(report) = comp.allocator.as_ref() else {
+        return;
+    };
+    let mut by_label: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    for alloc in &report.allocations {
+        let key = if alloc.name.is_empty() {
+            "<unnamed>"
+        } else {
+            alloc.name.as_str()
+        };
+        let entry = by_label.entry(key).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(alloc.size);
+    }
+    let mut sorted: Vec<(&str, usize, u64)> = by_label
+        .into_iter()
+        .map(|(k, (n, bytes))| (k, n, bytes))
+        .collect();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.2));
+    for (label, count, bytes) in sorted.into_iter().take(TOP_GPU_ALLOC_LABELS) {
+        if bytes < 64 * 1024 {
+            break;
+        }
+        log::info!(
+            target: "hati::perf",
+            "  gpu: {label:<36} x{count:<3} {:.2}MiB",
+            bytes as f64 / MIB,
+        );
+    }
+}
+
+fn read_proc_rss_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
 }

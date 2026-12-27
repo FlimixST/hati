@@ -170,6 +170,16 @@ impl BlurQueue<'_> {
     }
 }
 
+/// Snapshot of GPU and surface memory usage owned by [`Compositor`].
+#[derive(Debug, Default)]
+pub struct CompositorMemStats {
+    pub surface_count: usize,
+    pub surface_est_bytes: u64,
+    pub cached_external_count: usize,
+    pub cached_external_bytes: u64,
+    pub allocator: Option<wgpu::AllocatorReport>,
+}
+
 /// Shared WebGPU context, shader registry, blur engine, Vello 2D renderer, and Wayland surfaces.
 pub struct Compositor {
     ctx: Option<GpuContext>,
@@ -493,7 +503,11 @@ impl Compositor {
     /// Returns [`CompositorError::Gpu`] if no compatible GPU adapter/device is available.
     pub fn ensure_context(&mut self) -> Result<&GpuContext, CompositorError> {
         if self.ctx.is_none() {
-            self.ctx = Some(GpuContext::new_headless(GpuConfig::default())?);
+            let config = GpuConfig {
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..GpuConfig::default()
+            };
+            self.ctx = Some(GpuContext::new_headless(config)?);
         }
         self.ctx.as_ref().ok_or(CompositorError::ContextUnavailable)
     }
@@ -506,13 +520,45 @@ impl Compositor {
         &mut self,
     ) -> Result<(&GpuContext, &mut ShaderRegistry), CompositorError> {
         if self.ctx.is_none() {
-            self.ctx = Some(GpuContext::new_headless(GpuConfig::default())?);
+            let config = GpuConfig {
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..GpuConfig::default()
+            };
+            self.ctx = Some(GpuContext::new_headless(config)?);
         }
         let ctx = self
             .ctx
             .as_ref()
             .ok_or(CompositorError::ContextUnavailable)?;
         Ok((ctx, &mut self.shaders))
+    }
+
+    /// Returns live surface, cached external texture, and `wgpu` allocator memory stats.
+    pub fn memory_stats(&self) -> CompositorMemStats {
+        let surface_est_bytes: u64 = self
+            .surfaces
+            .values()
+            .map(|s| {
+                let (w, h) = s.size();
+                u64::from(w) * u64::from(h) * 4 * 2
+            })
+            .sum();
+        let cached_external_bytes: u64 = self
+            .cached_externals
+            .values()
+            .map(|e| u64::from(e.width) * u64::from(e.height) * 4)
+            .sum();
+        let allocator = self
+            .ctx
+            .as_ref()
+            .and_then(|ctx| ctx.device().generate_allocator_report());
+        CompositorMemStats {
+            surface_count: self.surfaces.len(),
+            surface_est_bytes,
+            cached_external_count: self.cached_externals.len(),
+            cached_external_bytes,
+            allocator,
+        }
     }
 
     /// Creates or resizes a Wayland `SurfaceTarget` keyed by `id`.

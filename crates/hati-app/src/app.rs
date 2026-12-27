@@ -259,7 +259,10 @@ pub fn run(options: RunOptions) -> Result<(), AppError> {
 
         pump_assets_and_scenes(&runtime, &host, dt_sec, &mut perf);
         render_dirty_windows(&runtime, &host, &mut perf);
-        perf.maybe_flush(Instant::now());
+        perf.maybe_flush(Instant::now(), || {
+            let h = host.borrow();
+            (h.compositor.memory_stats(), h.assets.memory_stats())
+        });
 
         let needs_timer_tick = host_needs_timer_tick(&host, &runtime);
         if needs_timer_tick {

@@ -150,6 +150,16 @@ struct CachedImageData {
     last_used: u64,
 }
 
+/// Snapshot of CPU asset caches owned by [`UiAssets`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AssetMemStats {
+    pub image_data_count: usize,
+    pub image_data_bytes: usize,
+    pub pixmap_count: usize,
+    pub pixmap_bytes: usize,
+    pub svg_count: usize,
+}
+
 /// Long-lived UI asset cache preserved across script hot reloads.
 pub struct UiAssets {
     base_dir: PathBuf,
@@ -227,6 +237,16 @@ impl UiAssets {
 
     pub fn text_engine_mut(&mut self) -> &mut TextEngine {
         &mut self.text_engine
+    }
+
+    pub fn memory_stats(&self) -> AssetMemStats {
+        AssetMemStats {
+            image_data_count: self.image_data_cache.len(),
+            image_data_bytes: self.image_data_bytes,
+            pixmap_count: self.pixmaps.len(),
+            pixmap_bytes: self.pixmap_bytes,
+            svg_count: self.svg_trees.len() + self.svg_path_trees.len(),
+        }
     }
 
     /// Loads a font file from disk into the text engine and returns its primary family name.
