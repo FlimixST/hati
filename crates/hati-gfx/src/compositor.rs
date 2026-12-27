@@ -904,6 +904,38 @@ impl Compositor {
                     format,
                 )?;
             }
+        } else if premul {
+            let Some(nw) = NonZeroU32::new(w) else {
+                return Err(CompositorError::InvalidDimensions);
+            };
+            let Some(nh) = NonZeroU32::new(h) else {
+                return Err(CompositorError::InvalidDimensions);
+            };
+            // Vello writes straight alpha (fine.wgsl unpremultiplies); Wayland PreMultiplied
+            // surfaces require rgb * a so low-alpha fades do not glow additively.
+            let ui_tex = self.transient_pool.acquire(
+                ctx,
+                TransientTextureDesc {
+                    width: nw,
+                    height: nh,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                },
+            );
+            r2d.render_to_storage_texture(ctx, scene, &ui_tex.view, &params)?;
+            encode_blit(
+                ctx,
+                &self.shaders,
+                fullscreen,
+                self.blit_shader,
+                &mut encoder,
+                &ui_tex.view,
+                &back_view,
+                format,
+                true,
+                false,
+            )?;
         } else {
             r2d.render_to_view_in_encoder(ctx, &mut encoder, scene, &back_view, format, &params)?;
         }
@@ -1051,7 +1083,8 @@ fn encode_composite_over(
         BlendMode::AlphaPremultiplied,
     )?;
     let offset = fullscreen.push_uniform(&BlitUniform {
-        premultiply: 0,
+        // Vello outputs straight alpha; premultiply before AlphaPremultiplied blending.
+        premultiply: 1,
         force_opaque: 0,
         _pad0: 0,
         _pad1: 0,
