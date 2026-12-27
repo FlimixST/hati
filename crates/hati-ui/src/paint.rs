@@ -1,10 +1,11 @@
-//! Single-pass recursive UI painter emitting directly into `mani::render2d::UiDrawList`.
+//! Single-pass recursive UI painter emitting directly into `mani::render2d::vello::Scene`.
 
 use glam::Vec2;
 use hati_gfx::{AcquireImageResult, PIXMAP_URI_PREFIX, UiAssets};
-use mani::core::LinearColor;
-use mani::gpu::{GpuContext, GpuTexture, TextureId};
-use mani::render2d::{ClipRect, RoundedRectDesc, UiDrawList};
+use mani::gpu::{GpuContext, GpuTexture};
+use mani::render2d::kurbo::{Affine, Rect, RoundedRect, RoundedRectRadii, Stroke};
+use mani::render2d::peniko::{self, Fill, Gradient, ImageBrush};
+use mani::render2d::{append_svg_tree, draw_layout, vello};
 
 use crate::interaction::{ScrollbarAxis, UiWindowState, scrollbar_track};
 use crate::layout::{TREE_DEPTH_MAX, resolve_input_text_style, resolve_text_style};
@@ -16,31 +17,28 @@ use crate::style::{GradientKind, ImageFit, TextAlign};
 
 const CARET_WIDTH_PX: f32 = 2.0;
 
-/// Resolves live toplevel preview textures and optional blurred image variants during paint.
+/// Resolves live toplevel preview images and optional blurred image variants during paint.
 pub trait PreviewResolver {
-    fn resolve_preview(
-        &mut self,
-        toplevel_id: &str,
-        blur_radius: f32,
-    ) -> Option<(TextureId, u32, u32)>;
+    fn resolve_preview(&mut self, toplevel_id: &str, blur_radius: f32)
+    -> Option<peniko::ImageData>;
 
-    /// Optionally returns a blurred texture ID for a cached image with `blur_radius > 0`.
+    /// Optionally returns a blurred image handle for a cached image with `blur_radius > 0`.
     fn resolve_blurred_image(
         &mut self,
         _cache_key: u64,
         _texture: &GpuTexture,
         _blur_radius: f32,
-    ) -> Option<TextureId> {
+    ) -> Option<peniko::ImageData> {
         None
     }
 
-    /// Resolves an embedded 3D scene viewport texture for `scene_id` at `(width_px, height_px)`.
+    /// Resolves an embedded 3D scene viewport image for `scene_id` at `(width_px, height_px)`.
     fn resolve_viewport(
         &mut self,
         _scene_id: u64,
         _width_px: u32,
         _height_px: u32,
-    ) -> Option<(TextureId, u32, u32)> {
+    ) -> Option<peniko::ImageData> {
         None
     }
 }
@@ -53,7 +51,7 @@ pub trait CanvasDrawer {
         bounds: LayoutBox,
         assets: &mut UiAssets,
         gpu: Option<&GpuContext>,
-        draw_list: &mut UiDrawList,
+        scene: &mut vello::Scene,
     );
 }
 
@@ -66,7 +64,7 @@ impl PreviewResolver for NoopPreviewResolver {
         &mut self,
         _toplevel_id: &str,
         _blur_radius: f32,
-    ) -> Option<(TextureId, u32, u32)> {
+    ) -> Option<peniko::ImageData> {
         None
     }
 }
@@ -82,19 +80,19 @@ impl CanvasDrawer for NoopCanvasDrawer {
         _bounds: LayoutBox,
         _assets: &mut UiAssets,
         _gpu: Option<&GpuContext>,
-        _draw_list: &mut UiDrawList,
+        _scene: &mut vello::Scene,
     ) {
     }
 }
 
-/// Walks `tree` once in paint order and emits all geometry into `draw_list`.
+/// Walks `tree` once in paint order and encodes all geometry into `scene`.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_tree<P, C>(
     tree: &UiTree,
     state: &UiWindowState,
     assets: &mut UiAssets,
     gpu: Option<&GpuContext>,
-    draw_list: &mut UiDrawList,
+    scene: &mut vello::Scene,
     previews: &mut P,
     canvas_drawer: &mut C,
 ) where
@@ -109,7 +107,7 @@ pub fn paint_tree<P, C>(
         state,
         assets,
         gpu,
-        draw_list,
+        scene,
         previews,
         canvas_drawer,
     };
@@ -156,7 +154,7 @@ struct PaintContext<'a, P: PreviewResolver + ?Sized, C: CanvasDrawer + ?Sized> {
     state: &'a UiWindowState,
     assets: &'a mut UiAssets,
     gpu: Option<&'a GpuContext>,
-    draw_list: &'a mut UiDrawList,
+    scene: &'a mut vello::Scene,
     previews: &'a mut P,
     canvas_drawer: &'a mut C,
 }
@@ -216,11 +214,12 @@ fn paint_node<P, C>(
         }
     }
 
-    paint_chrome(ctx.draw_list, node, pos, size, radii, opacity);
+    paint_chrome(ctx.scene, node, pos, size, radii, opacity);
 
     let next_clip = if pushed_clip {
-        ctx.draw_list
-            .push_clip(ClipRect::from_pos_size_rounded(pos, size, radii));
+        let rrect = make_rounded_rect(pos, size, radii);
+        ctx.scene
+            .push_clip_layer(Fill::NonZero, Affine::IDENTITY, &rrect);
         let own = CullRect::from_pos_size(pos, size);
         Some(clip_bounds.map_or(own, |c| c.intersect(own)))
     } else {
@@ -245,7 +244,7 @@ fn paint_node<P, C>(
                 content_height: layout.content_height,
             };
             ctx.canvas_drawer
-                .draw_canvas(*canvas_id, shifted, ctx.assets, ctx.gpu, ctx.draw_list);
+                .draw_canvas(*canvas_id, shifted, ctx.assets, ctx.gpu, ctx.scene);
         }
     }
 
@@ -261,15 +260,15 @@ fn paint_node<P, C>(
         );
     }
 
-    paint_scrollbars(ctx.draw_list, node, ctx.state, pos, size, layout, opacity);
+    paint_scrollbars(ctx.scene, node, ctx.state, pos, size, layout, opacity);
 
     if pushed_clip {
-        let _ = ctx.draw_list.pop_clip();
+        ctx.scene.pop_layer();
     }
 }
 
 fn paint_scrollbars(
-    draw_list: &mut UiDrawList,
+    scene: &mut vello::Scene,
     node: &UiNode,
     state: &UiWindowState,
     pos: Vec2,
@@ -289,13 +288,18 @@ fn paint_scrollbars(
         let hovered = key.is_some_and(|k| state.is_scrollbar_hovered(k, ScrollbarAxis::Vertical));
         let (thumb_w, alpha) = scrollbar_style(active, hovered);
         let thumb_pos = Vec2::new(pos.x + size.x - thumb_w - 2.0, track.thumb_pos);
-        draw_list.push_rounded_rect(&RoundedRectDesc {
-            pos: thumb_pos,
-            size: Vec2::new(thumb_w, track.thumb_len),
-            color: LinearColor::new(1.0, 1.0, 1.0, alpha * opacity),
-            corner_radii: [thumb_w * 0.5; 4],
-            ..RoundedRectDesc::default()
-        });
+        let rrect = make_rounded_rect(
+            thumb_pos,
+            Vec2::new(thumb_w, track.thumb_len),
+            [thumb_w * 0.5; 4],
+        );
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            peniko::Color::new([1.0, 1.0, 1.0, (alpha * opacity).clamp(0.0, 1.0)]),
+            None,
+            &rrect,
+        );
     }
 
     if node.style.scroll_x
@@ -305,13 +309,18 @@ fn paint_scrollbars(
         let hovered = key.is_some_and(|k| state.is_scrollbar_hovered(k, ScrollbarAxis::Horizontal));
         let (thumb_h, alpha) = scrollbar_style(active, hovered);
         let thumb_pos = Vec2::new(track.thumb_pos, pos.y + size.y - thumb_h - 2.0);
-        draw_list.push_rounded_rect(&RoundedRectDesc {
-            pos: thumb_pos,
-            size: Vec2::new(track.thumb_len, thumb_h),
-            color: LinearColor::new(1.0, 1.0, 1.0, alpha * opacity),
-            corner_radii: [thumb_h * 0.5; 4],
-            ..RoundedRectDesc::default()
-        });
+        let rrect = make_rounded_rect(
+            thumb_pos,
+            Vec2::new(track.thumb_len, thumb_h),
+            [thumb_h * 0.5; 4],
+        );
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            peniko::Color::new([1.0, 1.0, 1.0, (alpha * opacity).clamp(0.0, 1.0)]),
+            None,
+            &rrect,
+        );
     }
 }
 
@@ -326,7 +335,7 @@ fn scrollbar_style(active: bool, hovered: bool) -> (f32, f32) {
 }
 
 fn paint_chrome(
-    draw_list: &mut UiDrawList,
+    scene: &mut vello::Scene,
     node: &UiNode,
     pos: Vec2,
     size: Vec2,
@@ -334,68 +343,91 @@ fn paint_chrome(
     opacity: f32,
 ) {
     let style = &node.style;
-    if let Some(gradient) = style.gradient {
-        if let Some(shadow) = style.shadow {
-            draw_list.push_rounded_rect(&RoundedRectDesc {
-                pos,
-                size,
-                color: LinearColor::TRANSPARENT,
-                corner_radii: radii,
-                shadow_color: shadow.color.scale_alpha(opacity).to_linear(),
-                shadow_blur: shadow.blur,
-                shadow_offset: Vec2::new(shadow.offset_x, shadow.offset_y),
-                shadow_spread: shadow.spread,
-                ..RoundedRectDesc::default()
-            });
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return;
+    }
+
+    if let Some(shadow) = style.shadow {
+        let shadow_w = (size.x + shadow.spread * 2.0).max(0.0);
+        let shadow_h = (size.y + shadow.spread * 2.0).max(0.0);
+        if shadow_w > 0.0 && shadow_h > 0.0 {
+            let shadow_rect = Rect::from_origin_size(
+                (
+                    f64::from(pos.x + shadow.offset_x - shadow.spread),
+                    f64::from(pos.y + shadow.offset_y - shadow.spread),
+                ),
+                (f64::from(shadow_w), f64::from(shadow_h)),
+            );
+            let avg_r = f64::from(
+                ((radii[0] + radii[1] + radii[2] + radii[3]) * 0.25 + shadow.spread).max(0.0),
+            );
+            let std_dev = f64::from((shadow.blur * 0.5).max(0.0));
+            scene.draw_blurred_rounded_rect(
+                Affine::IDENTITY,
+                shadow_rect,
+                shadow.color.scale_alpha(opacity).to_peniko(),
+                avg_r,
+                std_dev,
+            );
         }
-        let from = gradient.from.scale_alpha(opacity).to_linear();
-        let to = gradient.to.scale_alpha(opacity).to_linear();
-        match gradient.kind {
+    }
+
+    let rrect = make_rounded_rect(pos, size, radii);
+
+    if let Some(gradient) = style.gradient {
+        let from = gradient.from.scale_alpha(opacity).to_peniko();
+        let to = gradient.to.scale_alpha(opacity).to_peniko();
+        let cx = f64::from(pos.x) + f64::from(size.x) * 0.5;
+        let cy = f64::from(pos.y) + f64::from(size.y) * 0.5;
+        let grad = match gradient.kind {
             GradientKind::Linear { angle_deg } => {
-                draw_list.push_gradient_rect(pos, size, from, to, angle_deg.to_radians(), radii);
+                let rad = f64::from(angle_deg.to_radians());
+                let dx = rad.cos() * f64::from(size.x) * 0.5;
+                let dy = rad.sin() * f64::from(size.y) * 0.5;
+                Gradient::new_linear((cx - dx, cy - dy), (cx + dx, cy + dy))
+                    .with_stops([(0.0, from), (1.0, to)])
             }
             GradientKind::Radial => {
-                draw_list.push_radial_gradient_rect(pos, size, from, to, radii);
+                let radius = (size.x.max(size.y) * 0.5).max(1.0);
+                Gradient::new_radial((cx, cy), radius).with_stops([(0.0, from), (1.0, to)])
             }
-        }
-        if let Some(border) = style.border {
-            draw_list.push_rounded_rect(&RoundedRectDesc {
-                pos,
-                size,
-                color: LinearColor::TRANSPARENT,
-                corner_radii: radii,
-                border_width: border.width,
-                border_color: border.color.scale_alpha(opacity).to_linear(),
-                ..RoundedRectDesc::default()
-            });
-        }
-        return;
+        };
+        scene.fill(Fill::NonZero, Affine::IDENTITY, &grad, None, &rrect);
+    } else if let Some(bg) = style.background {
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            bg.scale_alpha(opacity).to_peniko(),
+            None,
+            &rrect,
+        );
     }
 
-    if style.background.is_none() && style.border.is_none() && style.shadow.is_none() {
-        return;
+    if let Some(border) = style.border
+        && border.width > 0.0
+    {
+        let inset = border.width * 0.5;
+        let inner_w = (size.x - border.width).max(0.0);
+        let inner_h = (size.y - border.width).max(0.0);
+        let inner_radii = [
+            (radii[0] - inset).max(0.0),
+            (radii[1] - inset).max(0.0),
+            (radii[2] - inset).max(0.0),
+            (radii[3] - inset).max(0.0),
+        ];
+        let stroke_rect = make_rounded_rect(
+            Vec2::new(pos.x + inset, pos.y + inset),
+            Vec2::new(inner_w, inner_h),
+            inner_radii,
+        );
+        scene.stroke(
+            &Stroke::new(f64::from(border.width)),
+            Affine::IDENTITY,
+            border.color.scale_alpha(opacity).to_peniko(),
+            None,
+            &stroke_rect,
+        );
     }
-
-    let mut desc = RoundedRectDesc {
-        pos,
-        size,
-        color: style.background.map_or(LinearColor::TRANSPARENT, |c| {
-            c.scale_alpha(opacity).to_linear()
-        }),
-        corner_radii: radii,
-        ..RoundedRectDesc::default()
-    };
-    if let Some(border) = style.border {
-        desc.border_width = border.width;
-        desc.border_color = border.color.scale_alpha(opacity).to_linear();
-    }
-    if let Some(shadow) = style.shadow {
-        desc.shadow_color = shadow.color.scale_alpha(opacity).to_linear();
-        desc.shadow_blur = shadow.blur;
-        desc.shadow_offset = Vec2::new(shadow.offset_x, shadow.offset_y);
-        desc.shadow_spread = shadow.spread;
-    }
-    draw_list.push_rounded_rect(&desc);
 }
 
 fn paint_text<P, C>(
@@ -413,23 +445,18 @@ fn paint_text<P, C>(
     }
     let max_width = props.wrap.then_some(size.x);
     let text_style = resolve_text_style(ctx.assets, props, max_width);
-    let Ok(fonts) = ctx.assets.ensure_fonts() else {
-        return;
-    };
-    let mask_size = fonts.atlas().size();
-    let color_size = fonts.color_atlas().size();
-    let Ok(shaped) = fonts.shape_and_cache(&props.text, &text_style) else {
-        return;
-    };
+    let color = props.color.scale_alpha(opacity).to_peniko();
+    let layout = ctx.assets.layout_text(&props.text, &text_style, color);
     let align_x = match props.align {
         TextAlign::Left => 0.0,
-        TextAlign::Center => ((size.x - shaped.metrics.width) * 0.5).max(0.0),
-        TextAlign::Right => (size.x - shaped.metrics.width).max(0.0),
+        TextAlign::Center => ((size.x - layout.width()) * 0.5).max(0.0),
+        TextAlign::Right => (size.x - layout.width()).max(0.0),
     };
-    let origin = Vec2::new(pos.x + align_x, pos.y);
-    let color = props.color.scale_alpha(opacity).to_linear();
-    ctx.draw_list
-        .push_text_run_with_color_atlas(origin, shaped, mask_size, color_size, color);
+    draw_layout(
+        ctx.scene,
+        &layout,
+        Affine::translate((f64::from(pos.x + align_x), f64::from(pos.y))),
+    );
 }
 
 fn paint_image<P, C>(
@@ -446,26 +473,13 @@ fn paint_image<P, C>(
     if props.path.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
         return;
     }
-    let tint = props.tint.scale_alpha(opacity).to_linear();
+    let alpha = (props.tint.a * opacity).clamp(0.0, 1.0);
 
     if let Some(pixmap_key) = props.path.strip_prefix(PIXMAP_URI_PREFIX) {
-        let Some(gpu) = ctx.gpu else {
+        let Some(image) = ctx.assets.pixmap_image(pixmap_key) else {
             return;
         };
-        let Ok(tex) = ctx.assets.acquire_pixmap_gpu(gpu, pixmap_key) else {
-            return;
-        };
-        let (tw, th) = tex.size();
-        let (draw_pos, draw_size, uv_min, uv_max) = compute_fit_rect(pos, size, tw, th, props.fit);
-        ctx.draw_list.push_textured_quad(
-            tex.id(),
-            draw_pos,
-            draw_size,
-            uv_min,
-            uv_max,
-            tint,
-            radii,
-        );
+        draw_fitted_image(ctx.scene, image, pos, size, radii, props.fit, alpha);
         return;
     }
 
@@ -474,26 +488,23 @@ fn paint_image<P, C>(
         .unwrap_or_else(|| size.x.max(size.y).ceil().max(1.0) as u32);
     let AcquireImageResult::Ready {
         texture,
-        width,
-        height,
+        image,
         cache_key,
+        ..
     } = ctx.assets.acquire_image(&props.path, max_dim)
     else {
         return;
     };
 
-    let texture_id = if props.blur_radius > 0.0 {
+    let image_data = if props.blur_radius > 0.0 {
         ctx.previews
             .resolve_blurred_image(cache_key, texture, props.blur_radius)
-            .unwrap_or_else(|| texture.id())
+            .unwrap_or_else(|| image.clone())
     } else {
-        texture.id()
+        image.clone()
     };
 
-    let (draw_pos, draw_size, uv_min, uv_max) =
-        compute_fit_rect(pos, size, width, height, props.fit);
-    ctx.draw_list
-        .push_textured_quad(texture_id, draw_pos, draw_size, uv_min, uv_max, tint, radii);
+    draw_fitted_image(ctx.scene, image_data, pos, size, radii, props.fit, alpha);
 }
 
 fn paint_svg<P, C>(
@@ -510,29 +521,48 @@ fn paint_svg<P, C>(
     if props.source.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
         return;
     }
-    let width = size.x.round().max(1.0) as u32;
-    let height = size.y.round().max(1.0) as u32;
-
-    let Ok(rect) = (if props.is_inline {
-        ctx.assets
-            .rasterize_svg(props.source.as_bytes(), width, height)
+    let Ok(tree) = (if props.is_inline {
+        ctx.assets.load_svg_str(&props.source)
     } else {
-        ctx.assets.rasterize_svg_path(&props.source, width, height)
+        ctx.assets.load_svg_path(&props.source)
     }) else {
         return;
     };
-    let Some(gpu) = ctx.gpu else {
+
+    let svg_size = tree.size();
+    if svg_size.width() <= 0.0 || svg_size.height() <= 0.0 {
         return;
-    };
-    let Some(svg_tex) = ctx.assets.sync_svg_atlas(gpu) else {
-        return;
-    };
-    let (aw, ah) = svg_tex.size();
-    let uv_min = rect.uv_min(aw, ah);
-    let uv_max = rect.uv_max(aw, ah);
-    let tint = props.tint.scale_alpha(opacity).to_linear();
-    ctx.draw_list
-        .push_textured_quad(svg_tex.id(), pos, size, uv_min, uv_max, tint, radii);
+    }
+
+    let scale_x = f64::from(size.x) / f64::from(svg_size.width());
+    let scale_y = f64::from(size.y) / f64::from(svg_size.height());
+    let transform = Affine::new([
+        scale_x,
+        0.0,
+        0.0,
+        scale_y,
+        f64::from(pos.x),
+        f64::from(pos.y),
+    ]);
+
+    let alpha = (props.tint.a * opacity).clamp(0.0, 1.0);
+    let needs_layer = alpha < 1.0 || has_corner_radii(radii);
+    if needs_layer {
+        let rrect = make_rounded_rect(pos, size, radii);
+        ctx.scene.push_layer(
+            Fill::NonZero,
+            peniko::BlendMode::default(),
+            alpha,
+            Affine::IDENTITY,
+            &rrect,
+        );
+    }
+
+    append_svg_tree(ctx.scene, &tree, transform);
+
+    if needs_layer {
+        ctx.scene.pop_layer();
+    }
 }
 
 fn paint_preview<P, C>(
@@ -549,16 +579,14 @@ fn paint_preview<P, C>(
     if props.toplevel_id.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
         return;
     }
-    let Some((texture_id, tw, th)) = ctx
+    let Some(image) = ctx
         .previews
         .resolve_preview(&props.toplevel_id, props.blur_radius)
     else {
         return;
     };
-    let tint = props.tint.scale_alpha(opacity).to_linear();
-    let (draw_pos, draw_size, uv_min, uv_max) = compute_fit_rect(pos, size, tw, th, props.fit);
-    ctx.draw_list
-        .push_textured_quad(texture_id, draw_pos, draw_size, uv_min, uv_max, tint, radii);
+    let alpha = (props.tint.a * opacity).clamp(0.0, 1.0);
+    draw_fitted_image(ctx.scene, image, pos, size, radii, props.fit, alpha);
 }
 
 fn paint_viewport<P, C>(
@@ -577,14 +605,11 @@ fn paint_viewport<P, C>(
     }
     let w_px = size.x.round().max(1.0) as u32;
     let h_px = size.y.round().max(1.0) as u32;
-    let Some((texture_id, tw, th)) = ctx.previews.resolve_viewport(props.scene_id, w_px, h_px)
-    else {
+    let Some(image) = ctx.previews.resolve_viewport(props.scene_id, w_px, h_px) else {
         return;
     };
-    let tint = props.tint.scale_alpha(opacity).to_linear();
-    let (draw_pos, draw_size, uv_min, uv_max) = compute_fit_rect(pos, size, tw, th, props.fit);
-    ctx.draw_list
-        .push_textured_quad(texture_id, draw_pos, draw_size, uv_min, uv_max, tint, radii);
+    let alpha = (props.tint.a * opacity).clamp(0.0, 1.0);
+    draw_fitted_image(ctx.scene, image, pos, size, radii, props.fit, alpha);
 }
 
 fn paint_input<P, C>(
@@ -600,7 +625,12 @@ fn paint_input<P, C>(
     if size.x <= 0.0 || size.y <= 0.0 {
         return;
     }
-    ctx.draw_list.push_clip(ClipRect::from_pos_size(pos, size));
+    let clip_rect = Rect::from_origin_size(
+        (f64::from(pos.x), f64::from(pos.y)),
+        (f64::from(size.x), f64::from(size.y)),
+    );
+    ctx.scene
+        .push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip_rect);
 
     let is_focused =
         !props.disabled && ctx.state.focused_key.as_deref() == Some(props.key.as_str());
@@ -624,10 +654,16 @@ fn paint_input<P, C>(
             .map_or(start_x, |m| m.width);
         let sel_w = (end_x - start_x).max(0.0);
         if sel_w > 0.0 {
-            ctx.draw_list.push_rect(
-                Vec2::new(pos.x + start_x - scroll_x, pos.y),
-                Vec2::new(sel_w, size.y),
-                props.selection_color.scale_alpha(opacity).to_linear(),
+            let sel_rect = Rect::from_origin_size(
+                (f64::from(pos.x + start_x - scroll_x), f64::from(pos.y)),
+                (f64::from(sel_w), f64::from(size.y)),
+            );
+            ctx.scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                props.selection_color.scale_alpha(opacity).to_peniko(),
+                None,
+                &sel_rect,
             );
         }
     }
@@ -638,21 +674,18 @@ fn paint_input<P, C>(
         (props.value.as_str(), props.color)
     };
 
-    if !display_text.is_empty()
-        && let Ok(fonts) = ctx.assets.ensure_fonts()
-    {
-        let mask_size = fonts.atlas().size();
-        let color_size = fonts.color_atlas().size();
-        if let Ok(shaped) = fonts.shape_and_cache(display_text, &text_style) {
-            let text_y = pos.y + ((size.y - shaped.metrics.height) * 0.5).max(0.0);
-            ctx.draw_list.push_text_run_with_color_atlas(
-                Vec2::new(pos.x - scroll_x, text_y),
-                shaped,
-                mask_size,
-                color_size,
-                display_color.scale_alpha(opacity).to_linear(),
-            );
-        }
+    if !display_text.is_empty() {
+        let layout = ctx.assets.layout_text(
+            display_text,
+            &text_style,
+            display_color.scale_alpha(opacity).to_peniko(),
+        );
+        let text_y = pos.y + ((size.y - layout.height()) * 0.5).max(0.0);
+        draw_layout(
+            ctx.scene,
+            &layout,
+            Affine::translate((f64::from(pos.x - scroll_x), f64::from(text_y))),
+        );
     }
 
     if is_focused && ctx.state.caret_visible {
@@ -663,14 +696,75 @@ fn paint_input<P, C>(
             .map_or(0.0, |m| m.width);
         let caret_h = (props.font_size * 1.2).min(size.y).max(1.0);
         let caret_y = pos.y + ((size.y - caret_h) * 0.5).max(0.0);
-        ctx.draw_list.push_rect(
-            Vec2::new(pos.x + caret_x - scroll_x, caret_y),
-            Vec2::new(CARET_WIDTH_PX, caret_h),
-            props.caret_color.scale_alpha(opacity).to_linear(),
+        let caret_rect = Rect::from_origin_size(
+            (f64::from(pos.x + caret_x - scroll_x), f64::from(caret_y)),
+            (f64::from(CARET_WIDTH_PX), f64::from(caret_h)),
+        );
+        ctx.scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            props.caret_color.scale_alpha(opacity).to_peniko(),
+            None,
+            &caret_rect,
         );
     }
 
-    let _ = ctx.draw_list.pop_clip();
+    ctx.scene.pop_layer();
+}
+
+fn draw_fitted_image(
+    scene: &mut vello::Scene,
+    image: peniko::ImageData,
+    pos: Vec2,
+    size: Vec2,
+    radii: [f32; 4],
+    fit: ImageFit,
+    alpha: f32,
+) {
+    if image.width == 0 || image.height == 0 || size.x <= 0.0 || size.y <= 0.0 {
+        return;
+    }
+    let (draw_pos, draw_size, uv_min, uv_max) =
+        compute_fit_rect(pos, size, image.width, image.height, fit);
+    let src_w = ((uv_max.x - uv_min.x) * image.width as f32).max(1e-4);
+    let src_h = ((uv_max.y - uv_min.y) * image.height as f32).max(1e-4);
+    let scale_x = f64::from(draw_size.x) / f64::from(src_w);
+    let scale_y = f64::from(draw_size.y) / f64::from(src_h);
+    let tx = f64::from(draw_pos.x) - f64::from(uv_min.x * image.width as f32) * scale_x;
+    let ty = f64::from(draw_pos.y) - f64::from(uv_min.y * image.height as f32) * scale_y;
+    let transform = Affine::new([scale_x, 0.0, 0.0, scale_y, tx, ty]);
+
+    let needs_clip = has_corner_radii(radii) || matches!(fit, ImageFit::Cover | ImageFit::None);
+    if needs_clip {
+        let clip_shape = make_rounded_rect(pos, size, radii);
+        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip_shape);
+    }
+
+    let brush = ImageBrush::new(image).with_alpha(alpha);
+    scene.draw_image(&brush, transform);
+
+    if needs_clip {
+        scene.pop_layer();
+    }
+}
+
+fn make_rounded_rect(pos: Vec2, size: Vec2, radii: [f32; 4]) -> RoundedRect {
+    RoundedRect::new(
+        f64::from(pos.x),
+        f64::from(pos.y),
+        f64::from(pos.x + size.x.max(0.0)),
+        f64::from(pos.y + size.y.max(0.0)),
+        RoundedRectRadii::new(
+            f64::from(radii[0].max(0.0)),
+            f64::from(radii[1].max(0.0)),
+            f64::from(radii[2].max(0.0)),
+            f64::from(radii[3].max(0.0)),
+        ),
+    )
+}
+
+fn has_corner_radii(radii: [f32; 4]) -> bool {
+    radii.iter().any(|&r| r > 0.0)
 }
 
 fn next_scroll_offset(node: &UiNode, state: &UiWindowState, scroll_offset: Vec2) -> Vec2 {
@@ -734,20 +828,28 @@ fn compute_fit_rect(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::layout::LayoutEngine;
     use crate::node::PreviewProps;
     use crate::style::{Border, Color, CornerRadii, Gradient, Shadow};
     use hati_core::{Reactor, ReactorOptions};
-    use mani::render2d::{UiQuadKind, quad_flags};
 
-    struct TestPreview(TextureId);
+    struct TestPreview;
     impl PreviewResolver for TestPreview {
         fn resolve_preview(
             &mut self,
             _toplevel_id: &str,
             _blur_radius: f32,
-        ) -> Option<(TextureId, u32, u32)> {
-            Some((self.0, 200, 100))
+        ) -> Option<peniko::ImageData> {
+            Some(peniko::ImageData {
+                data: peniko::Blob::new(Arc::new(vec![255u8; 4 * 4 * 4])),
+                format: peniko::ImageFormat::Rgba8,
+                alpha_type: peniko::ImageAlphaType::Alpha,
+                width: 4,
+                height: 4,
+            })
         }
     }
 
@@ -759,13 +861,19 @@ mod tests {
             bounds: LayoutBox,
             _assets: &mut UiAssets,
             _gpu: Option<&GpuContext>,
-            draw_list: &mut UiDrawList,
+            scene: &mut vello::Scene,
         ) {
             self.0.push((canvas_id, bounds));
-            draw_list.push_rect(
-                Vec2::new(bounds.x, bounds.y),
-                Vec2::new(bounds.width, bounds.height),
-                LinearColor::WHITE,
+            let rect = Rect::from_origin_size(
+                (f64::from(bounds.x), f64::from(bounds.y)),
+                (f64::from(bounds.width), f64::from(bounds.height)),
+            );
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                peniko::Color::WHITE,
+                None,
+                &rect,
             );
         }
     }
@@ -780,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn paints_radial_gradient_preview_and_canvas_into_draw_list() {
+    fn paints_radial_gradient_preview_and_canvas_into_vello_scene() {
         let (_reactor, mut assets) = test_assets();
         let mut tree = UiTree::new();
 
@@ -802,69 +910,47 @@ mod tests {
             color: Color::WHITE,
         });
         root_node.style.radius = CornerRadii::uniform(12.0);
-        let root = tree.add_node(root_node).expect("root");
+        let root = tree.add_node(root_node).expect("add root");
         tree.set_root(root).expect("set root");
-        tree.layout_boxes[root.0] = LayoutBox {
-            x: 0.0,
-            y: 0.0,
-            width: 300.0,
-            height: 200.0,
-            content_width: 300.0,
-            content_height: 200.0,
-        };
 
-        let preview = tree
-            .add_node(UiNode::new(NodeKind::Preview(PreviewProps {
-                toplevel_id: "win-1".to_string(),
-                fit: ImageFit::Cover,
-                ..PreviewProps::default()
-            })))
-            .expect("preview");
-        tree.layout_boxes[preview.0] = LayoutBox {
-            x: 10.0,
-            y: 10.0,
-            width: 100.0,
-            height: 100.0,
-            content_width: 100.0,
-            content_height: 100.0,
-        };
+        let mut preview_node = UiNode::new(NodeKind::Preview(PreviewProps {
+            toplevel_id: "win-1".to_string(),
+            fit: ImageFit::Cover,
+            ..PreviewProps::default()
+        }));
+        preview_node.style.layout.size.width = taffy::prelude::length(100.0_f32);
+        preview_node.style.layout.size.height = taffy::prelude::length(100.0_f32);
+        let preview = tree.add_node(preview_node).expect("add preview");
         tree.append_child(root, preview).expect("append preview");
 
-        let canvas = tree
-            .add_node(UiNode::new(NodeKind::Canvas(7)))
-            .expect("canvas");
-        tree.layout_boxes[canvas.0] = LayoutBox {
-            x: 120.0,
-            y: 20.0,
-            width: 50.0,
-            height: 50.0,
-            content_width: 50.0,
-            content_height: 50.0,
-        };
+        let mut canvas_node = UiNode::new(NodeKind::Canvas(7));
+        canvas_node.style.layout.size.width = taffy::prelude::length(50.0_f32);
+        canvas_node.style.layout.size.height = taffy::prelude::length(50.0_f32);
+        let canvas = tree.add_node(canvas_node).expect("add canvas");
         tree.append_child(root, canvas).expect("append canvas");
 
-        let state = UiWindowState::new();
-        let mut draw_list = UiDrawList::new();
-        let mut previews = TestPreview(TextureId::next());
-        let mut canvas_drawer = RecordingCanvas(Vec::new());
+        let mut layout = LayoutEngine::new();
+        layout
+            .compute(&mut tree, 300.0, 200.0, &mut assets)
+            .expect("layout");
+
+        let state = UiWindowState::default();
+        let mut scene = vello::Scene::new();
+        let mut previews = TestPreview;
+        let mut drawer = RecordingCanvas(Vec::new());
 
         paint_tree(
             &tree,
             &state,
             &mut assets,
             None,
-            &mut draw_list,
+            &mut scene,
             &mut previews,
-            &mut canvas_drawer,
+            &mut drawer,
         );
 
-        let has_radial = draw_list.quads().iter().any(|q| {
-            q.kind == UiQuadKind::GradientRect as u32
-                && (q.flags & quad_flags::RADIAL_GRADIENT) != 0
-        });
-        assert!(has_radial);
-        assert_eq!(canvas_drawer.0.len(), 1);
-        assert_eq!(canvas_drawer.0[0].0, 7);
-        assert!(draw_list.quads().len() >= 5);
+        assert!(!scene.encoding().is_empty());
+        assert_eq!(drawer.0.len(), 1);
+        assert_eq!(drawer.0[0].0, 7);
     }
 }

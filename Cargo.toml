@@ -23,7 +23,7 @@ drm = "0.14"
 drm-fourcc = "2"
 env_logger = "0.11"
 gbm = "0.18"
-glam = "0.30"
+glam = "0.32.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tga"] }
 libc = "0.2"
 log = "0.4"
@@ -42,7 +42,7 @@ wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-scanner = "0.31"
-wgpu = "24"
+wgpu = "29.0.4"
 xkbcommon = { version = "0.8", features = ["wayland"] }
 zbus = { version = "5", default-features = false, features = ["async-io"] }
 

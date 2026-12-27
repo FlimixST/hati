@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use glam::Vec2;
 use hati_core::{CursorShape, WindowId};
-use hati_gfx::{AcquireImageResult, PIXMAP_URI_PREFIX, PixmapFormat, UiAssets};
+use hati_gfx::{AcquireImageResult, PIXMAP_URI_PREFIX, PixmapFormat, TextStyle, UiAssets};
 use hati_ui::{
     Border, Color, CornerRadii, EventMask, Gradient, GradientKind, ImageFit, ImageProps,
     InputProps, LayoutBox, NodeId, NodeKind, NodeStyle, PreviewProps, Shadow, SvgProps, TextAlign,
@@ -18,9 +18,9 @@ use hati_wayland::{
     PopupPlacement, WindowKind, WindowOptions,
 };
 use mani::core::LinearColor;
-use mani::gpu::GpuContext;
-use mani::render2d::{ClipRect, RoundedRectDesc, UiDrawList};
-use mani::shader::ShaderId;
+use mani::render2d::kurbo::{Affine, Rect as KurboRect, RoundedRect, RoundedRectRadii, Stroke};
+use mani::render2d::peniko::{self, Fill, Gradient as PenikoGradient, ImageBrush};
+use mani::render2d::{append_svg_tree, draw_layout, vello};
 use mlua::{Function, Lua, RegistryKey, Table, UserData, UserDataMethods, Value};
 use slotmap::Key;
 use taffy::prelude::{
@@ -218,7 +218,7 @@ impl UserData for WindowHandle {
     }
 }
 
-/// Recorded 2D canvas drawing command replayed into `UiDrawList` after Luau returns.
+/// Recorded 2D canvas drawing command replayed into `vello::Scene` after Luau returns.
 pub enum CanvasCmd {
     Rect {
         x: f32,
@@ -550,16 +550,12 @@ impl UserData for CanvasCtx {
     }
 }
 
-/// Replays recorded [`CanvasCmd`]s into `draw_list` offset by `bounds`.
-#[allow(clippy::too_many_arguments)]
+/// Replays recorded [`CanvasCmd`]s into `scene` offset by `bounds`.
 pub fn replay_canvas_cmds(
     cmds: &[CanvasCmd],
     bounds: LayoutBox,
-    draw_list: &mut UiDrawList,
+    scene: &mut vello::Scene,
     assets: &mut UiAssets,
-    gpu: Option<&GpuContext>,
-    ui_shaders: &HashMap<String, ShaderId>,
-    time_sec: f32,
 ) {
     let origin = Vec2::new(bounds.x, bounds.y);
     for cmd in cmds {
@@ -574,24 +570,68 @@ pub fn replay_canvas_cmds(
                 border,
                 shadow,
             } => {
-                let mut desc = RoundedRectDesc {
-                    pos: origin + Vec2::new(*x, *y),
-                    size: Vec2::new(*w, *h),
-                    color: color.to_linear(),
-                    corner_radii: radius.to_array(),
-                    ..RoundedRectDesc::default()
-                };
-                if let Some(b) = border {
-                    desc.border_width = b.width;
-                    desc.border_color = b.color.to_linear();
+                let pos = origin + Vec2::new(*x, *y);
+                let size = Vec2::new(*w, *h);
+                if size.x <= 0.0 || size.y <= 0.0 {
+                    continue;
                 }
+                let radii = radius.to_array();
                 if let Some(s) = shadow {
-                    desc.shadow_color = s.color.to_linear();
-                    desc.shadow_blur = s.blur;
-                    desc.shadow_offset = Vec2::new(s.offset_x, s.offset_y);
-                    desc.shadow_spread = s.spread;
+                    let sw = (size.x + s.spread * 2.0).max(0.0);
+                    let sh = (size.y + s.spread * 2.0).max(0.0);
+                    if sw > 0.0 && sh > 0.0 {
+                        let srect = KurboRect::from_origin_size(
+                            (
+                                f64::from(pos.x + s.offset_x - s.spread),
+                                f64::from(pos.y + s.offset_y - s.spread),
+                            ),
+                            (f64::from(sw), f64::from(sh)),
+                        );
+                        let avg_r = f64::from(
+                            ((radii[0] + radii[1] + radii[2] + radii[3]) * 0.25 + s.spread)
+                                .max(0.0),
+                        );
+                        let std_dev = f64::from((s.blur * 0.5).max(0.0));
+                        scene.draw_blurred_rounded_rect(
+                            Affine::IDENTITY,
+                            srect,
+                            s.color.to_peniko(),
+                            avg_r,
+                            std_dev,
+                        );
+                    }
                 }
-                draw_list.push_rounded_rect(&desc);
+                let rrect = make_canvas_rrect(pos, size, radii);
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    color.to_peniko(),
+                    None,
+                    &rrect,
+                );
+                if let Some(b) = border
+                    && b.width > 0.0
+                {
+                    let inset = b.width * 0.5;
+                    let inner_radii = [
+                        (radii[0] - inset).max(0.0),
+                        (radii[1] - inset).max(0.0),
+                        (radii[2] - inset).max(0.0),
+                        (radii[3] - inset).max(0.0),
+                    ];
+                    let stroke_rect = make_canvas_rrect(
+                        Vec2::new(pos.x + inset, pos.y + inset),
+                        Vec2::new((size.x - b.width).max(0.0), (size.y - b.width).max(0.0)),
+                        inner_radii,
+                    );
+                    scene.stroke(
+                        &Stroke::new(f64::from(b.width)),
+                        Affine::IDENTITY,
+                        b.color.to_peniko(),
+                        None,
+                        &stroke_rect,
+                    );
+                }
             }
             CanvasCmd::Gradient {
                 x,
@@ -603,23 +643,28 @@ pub fn replay_canvas_cmds(
             } => {
                 let pos = origin + Vec2::new(*x, *y);
                 let size = Vec2::new(*w, *h);
-                let from = gradient.from.to_linear();
-                let to = gradient.to.to_linear();
-                match gradient.kind {
+                if size.x <= 0.0 || size.y <= 0.0 {
+                    continue;
+                }
+                let from = gradient.from.to_peniko();
+                let to = gradient.to.to_peniko();
+                let cx = f64::from(pos.x) + f64::from(size.x) * 0.5;
+                let cy = f64::from(pos.y) + f64::from(size.y) * 0.5;
+                let grad = match gradient.kind {
                     GradientKind::Linear { angle_deg } => {
-                        draw_list.push_gradient_rect(
-                            pos,
-                            size,
-                            from,
-                            to,
-                            angle_deg.to_radians(),
-                            radius.to_array(),
-                        );
+                        let rad = f64::from(angle_deg.to_radians());
+                        let dx = rad.cos() * f64::from(size.x) * 0.5;
+                        let dy = rad.sin() * f64::from(size.y) * 0.5;
+                        PenikoGradient::new_linear((cx - dx, cy - dy), (cx + dx, cy + dy))
+                            .with_stops([(0.0, from), (1.0, to)])
                     }
                     GradientKind::Radial => {
-                        draw_list.push_radial_gradient_rect(pos, size, from, to, radius.to_array());
+                        let r = (size.x.max(size.y) * 0.5).max(1.0);
+                        PenikoGradient::new_radial((cx, cy), r).with_stops([(0.0, from), (1.0, to)])
                     }
-                }
+                };
+                let rrect = make_canvas_rrect(pos, size, radius.to_array());
+                scene.fill(Fill::NonZero, Affine::IDENTITY, &grad, None, &rrect);
             }
             CanvasCmd::Text {
                 text,
@@ -637,20 +682,13 @@ pub fn replay_canvas_cmds(
                 else {
                     continue;
                 };
-                let Ok(fonts) = assets.ensure_fonts() else {
-                    continue;
-                };
-                let mask_size = fonts.atlas().size();
-                let color_size = fonts.color_atlas().size();
-                if let Ok(shaped) = fonts.shape_and_cache(text, &style) {
-                    draw_list.push_text_run_with_color_atlas(
-                        origin + Vec2::new(*x, *y),
-                        shaped,
-                        mask_size,
-                        color_size,
-                        color.to_linear(),
-                    );
-                }
+                let layout = assets.layout_text(text, &style, color.to_peniko());
+                let pos = origin + Vec2::new(*x, *y);
+                draw_layout(
+                    scene,
+                    &layout,
+                    Affine::translate((f64::from(pos.x), f64::from(pos.y))),
+                );
             }
             CanvasCmd::Image {
                 path,
@@ -663,34 +701,36 @@ pub fn replay_canvas_cmds(
             } => {
                 let pos = origin + Vec2::new(*x, *y);
                 let size = Vec2::new(*w, *h);
-                if let Some(key) = path.strip_prefix(PIXMAP_URI_PREFIX) {
-                    if let Some(gpu_ctx) = gpu
-                        && let Ok(tex) = assets.acquire_pixmap_gpu(gpu_ctx, key)
-                    {
-                        draw_list.push_textured_quad(
-                            tex.id(),
-                            pos,
-                            size,
-                            Vec2::ZERO,
-                            Vec2::ONE,
-                            tint.to_linear(),
-                            radius.to_array(),
-                        );
-                    }
+                if size.x <= 0.0 || size.y <= 0.0 {
+                    continue;
+                }
+                let image_opt = if let Some(key) = path.strip_prefix(PIXMAP_URI_PREFIX) {
+                    assets.pixmap_image(key)
                 } else {
                     let max_dim = w.max(*h).ceil().max(1.0) as u32;
-                    if let AcquireImageResult::Ready { texture, .. } =
-                        assets.acquire_image(path, max_dim)
-                    {
-                        draw_list.push_textured_quad(
-                            texture.id(),
-                            pos,
-                            size,
-                            Vec2::ZERO,
-                            Vec2::ONE,
-                            tint.to_linear(),
-                            radius.to_array(),
-                        );
+                    match assets.acquire_image(path, max_dim) {
+                        AcquireImageResult::Ready { image, .. } => Some(image.clone()),
+                        _ => None,
+                    }
+                };
+                if let Some(image) = image_opt
+                    && image.width > 0
+                    && image.height > 0
+                {
+                    let radii = radius.to_array();
+                    let has_radii = radii.iter().any(|&r| r > 0.0);
+                    if has_radii {
+                        let clip_shape = make_canvas_rrect(pos, size, radii);
+                        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip_shape);
+                    }
+                    let sx = f64::from(size.x) / f64::from(image.width);
+                    let sy = f64::from(size.y) / f64::from(image.height);
+                    let transform =
+                        Affine::new([sx, 0.0, 0.0, sy, f64::from(pos.x), f64::from(pos.y)]);
+                    let brush = ImageBrush::new(image).with_alpha(tint.a.clamp(0.0, 1.0));
+                    scene.draw_image(&brush, transform);
+                    if has_radii {
+                        scene.pop_layer();
                     }
                 }
             }
@@ -704,69 +744,94 @@ pub fn replay_canvas_cmds(
                 tint,
                 radius,
             } => {
-                let rw = w.round().max(1.0) as u32;
-                let rh = h.round().max(1.0) as u32;
-                let raster = if *is_inline {
-                    assets.rasterize_svg(src.as_bytes(), rw, rh)
+                let pos = origin + Vec2::new(*x, *y);
+                let size = Vec2::new(*w, *h);
+                if src.is_empty() || size.x <= 0.0 || size.y <= 0.0 {
+                    continue;
+                }
+                let Ok(tree) = (if *is_inline {
+                    assets.load_svg_str(src)
                 } else {
-                    assets.rasterize_svg_path(src, rw, rh)
+                    assets.load_svg_path(src)
+                }) else {
+                    continue;
                 };
-                if let Ok(rect) = raster
-                    && let Some(gpu_ctx) = gpu
-                    && let Some(tex) = assets.sync_svg_atlas(gpu_ctx)
-                {
-                    let (aw, ah) = tex.size();
-                    draw_list.push_textured_quad(
-                        tex.id(),
-                        origin + Vec2::new(*x, *y),
-                        Vec2::new(*w, *h),
-                        rect.uv_min(aw, ah),
-                        rect.uv_max(aw, ah),
-                        tint.to_linear(),
-                        radius.to_array(),
+                let svg_size = tree.size();
+                if svg_size.width() <= 0.0 || svg_size.height() <= 0.0 {
+                    continue;
+                }
+                let sx = f64::from(size.x) / f64::from(svg_size.width());
+                let sy = f64::from(size.y) / f64::from(svg_size.height());
+                let transform = Affine::new([sx, 0.0, 0.0, sy, f64::from(pos.x), f64::from(pos.y)]);
+                let alpha = tint.a.clamp(0.0, 1.0);
+                let radii = radius.to_array();
+                let needs_layer = alpha < 1.0 || radii.iter().any(|&r| r > 0.0);
+                if needs_layer {
+                    let clip_shape = make_canvas_rrect(pos, size, radii);
+                    scene.push_layer(
+                        Fill::NonZero,
+                        peniko::BlendMode::default(),
+                        alpha,
+                        Affine::IDENTITY,
+                        &clip_shape,
                     );
+                }
+                append_svg_tree(scene, &tree, transform);
+                if needs_layer {
+                    scene.pop_layer();
                 }
             }
             CanvasCmd::Shader {
-                name,
                 x,
                 y,
                 w,
                 h,
                 color,
-                extra,
-                params,
                 radius,
+                ..
             } => {
-                let Some(&shader_id) = ui_shaders.get(name) else {
-                    continue;
-                };
+                // Vello does not execute custom WGSL fragment shaders inline; fill with base color.
                 let pos = origin + Vec2::new(*x, *y);
                 let size = Vec2::new(*w, *h);
-                // Matches `CustomUiUniform` in `hati-gfx/src/compositor.rs`.
-                let mut payload = [0.0f32; 28];
-                payload[0..4].copy_from_slice(&color.to_linear_array());
-                payload[4..8].copy_from_slice(extra);
-                payload[8..12].copy_from_slice(params);
-                payload[12..16].copy_from_slice(&radius.to_array());
-                payload[16..20].copy_from_slice(&[pos.x, pos.y, size.x, size.y]);
-                payload[20..24].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
-                payload[24..28].copy_from_slice(&[time_sec, 0.0, 0.0, 0.0]);
-                let bytes: &[u8] = bytemuck::cast_slice(&payload);
-                draw_list.push_custom_shader(shader_id, pos, size, bytes);
+                if size.x > 0.0 && size.y > 0.0 {
+                    let rrect = make_canvas_rrect(pos, size, radius.to_array());
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        color.to_peniko(),
+                        None,
+                        &rrect,
+                    );
+                }
             }
             CanvasCmd::PushClip { x, y, w, h, radius } => {
-                draw_list.push_clip(ClipRect::from_pos_size_rounded(
+                let rrect = make_canvas_rrect(
                     origin + Vec2::new(*x, *y),
                     Vec2::new(*w, *h),
                     radius.to_array(),
-                ));
+                );
+                scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &rrect);
             }
             CanvasCmd::PopClip => {
-                let _ = draw_list.pop_clip();
+                scene.pop_layer();
             }
         }
     }
+}
+
+fn make_canvas_rrect(pos: Vec2, size: Vec2, radii: [f32; 4]) -> RoundedRect {
+    RoundedRect::new(
+        f64::from(pos.x),
+        f64::from(pos.y),
+        f64::from(pos.x + size.x.max(0.0)),
+        f64::from(pos.y + size.y.max(0.0)),
+        RoundedRectRadii::new(
+            f64::from(radii[0].max(0.0)),
+            f64::from(radii[1].max(0.0)),
+            f64::from(radii[2].max(0.0)),
+            f64::from(radii[3].max(0.0)),
+        ),
+    )
 }
 
 /// Result of converting a Luau UI node table into a [`UiTree`] and callback maps.
@@ -1761,10 +1826,10 @@ pub fn create_native_ui_module(
             lua.create_function(
                 move |_, (text, size, font): (String, Option<f32>, Option<String>)| {
                     let mut h = host.borrow_mut();
-                    let style = mani::render2d::TextStyle {
+                    let style = TextStyle {
                         font_size: size.unwrap_or(14.0).max(1.0),
                         family: font,
-                        ..mani::render2d::TextStyle::default()
+                        ..TextStyle::default()
                     };
                     let (w, h_px) = match h.assets.measure_text(&text, &style) {
                         Ok(m) => (m.width, m.height),
@@ -1887,8 +1952,8 @@ pub fn create_native_ui_module(
                 let mut h = host.borrow_mut();
                 let id = h
                     .compositor
-                    .register_ui_shader(&wgsl)
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    .shaders_mut()
+                    .register_source(name.clone(), wgsl);
                 h.ui_shaders.insert(name, id);
                 Ok(true)
             })?,
@@ -1977,12 +2042,11 @@ pub fn create_native_ui_module(
 
                     let png_bytes = {
                         let mut h = host.borrow_mut();
-                        let time_sec = h.elapsed_sec() as f32;
                         let h_ref = &mut *h;
                         if let Err(err) = h_ref.compositor.ensure_context() {
                             return Ok((Value::Nil, Some(err.to_string())));
                         }
-                        let mut draw_list = UiDrawList::new();
+                        let mut scene = vello::Scene::new();
                         let bounds = LayoutBox {
                             x: 0.0,
                             y: 0.0,
@@ -1991,28 +2055,18 @@ pub fn create_native_ui_module(
                             content_width: logical_w,
                             content_height: logical_h,
                         };
-                        replay_canvas_cmds(
-                            &cmds,
-                            bounds,
-                            &mut draw_list,
-                            &mut h_ref.assets,
-                            h_ref.compositor.context(),
-                            &h_ref.ui_shaders,
-                            time_sec,
-                        );
-                        if let Some(gpu_ctx) = h_ref.compositor.context() {
-                            let _ = h_ref.assets.sync_svg_atlas(gpu_ctx);
-                        }
-                        let (font_atlas, textures) = h_ref.assets.render_resources();
-                        let tex_map: HashMap<_, _> = textures.into_iter().collect();
-                        let rgba = match h_ref.compositor.render_offscreen(
-                            &draw_list,
-                            font_atlas,
-                            &tex_map,
-                            width_px,
-                            height_px,
-                            Vec2::new(logical_w, logical_h),
-                        ) {
+                        replay_canvas_cmds(&cmds, bounds, &mut scene, &mut h_ref.assets);
+                        let final_scene = if (scale - 1.0).abs() > 1e-4 {
+                            let mut scaled = vello::Scene::new();
+                            scaled.append(&scene, Some(Affine::scale(f64::from(scale))));
+                            scaled
+                        } else {
+                            scene
+                        };
+                        let rgba = match h_ref
+                            .compositor
+                            .render_offscreen(&final_scene, width_px, height_px)
+                        {
                             Ok(px) => px,
                             Err(err) => return Ok((Value::Nil, Some(err.to_string()))),
                         };

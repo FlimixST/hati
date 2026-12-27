@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use hati_gfx::UiAssets;
-use mani::render2d::{FontVariation, TextStyle};
+use hati_gfx::{FontVariation, TextStyle, UiAssets};
 use taffy::prelude::{AvailableSpace, Dimension, Size, TaffyTree};
 use taffy::{FlexDirection, Overflow};
 

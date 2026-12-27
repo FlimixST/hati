@@ -10,7 +10,8 @@ pub mod png;
 pub mod scene;
 
 pub use assets::{
-    AcquireImageResult, AssetError, MemoryPixmap, PIXMAP_URI_PREFIX, PixmapFormat, UiAssets,
+    AcquireImageResult, AssetError, FontVariation, MemoryPixmap, PIXMAP_URI_PREFIX, PixmapFormat,
+    TextMetrics, TextStyle, UiAssets,
 };
 pub use blur::{BLUR_FORMAT, BLUR_RADIUS_PX_MAX, BlurEngine};
 pub use compositor::{BackdropHook, BlurQueue, Compositor, CompositorError, encode_blit};

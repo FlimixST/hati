@@ -7,12 +7,13 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use hati_core::{ReactorEvent, TimerToken, WindowId};
-use hati_gfx::{BlurQueue, CompositorError, SceneId, encode_blit};
+use hati_gfx::{Compositor, CompositorError, SceneId, encode_blit};
 use hati_services::{AudioEvent, DbusEvent, FsWatchEvent, IpcEvent, ProcessEvent};
 use hati_ui::{CanvasDrawer, LayoutBox, PreviewResolver, UiEvent, paint_tree};
 use hati_wayland::{HotkeyEvent, WaylandError, WindowEvent};
-use mani::gpu::{GpuContext, GpuTexture, TextureId};
-use mani::render2d::UiDrawList;
+use mani::gpu::{GpuContext, GpuTexture};
+use mani::render2d::kurbo::Affine;
+use mani::render2d::{peniko, vello};
 use mlua::{Function, Lua, Value};
 use thiserror::Error;
 
@@ -1317,14 +1318,12 @@ fn pump_assets_and_scenes(rt: &Runtime, host: &SharedHost, dt_sec: f32, perf: &m
         let mut completed = Vec::new();
         if let Some(mgr) = h_ref.scenes.as_mut() {
             mgr.drain_async_models(&mut completed);
-            if let Some(ctx) = h_ref.compositor.context() {
-                let mut scene_ids = Vec::new();
-                for w in h_ref.windows.values() {
-                    collect_window_scene_ids(w, &mut scene_ids);
-                }
-                for sid in scene_ids {
-                    let _ = mgr.update_scene(ctx, sid, dt_sec);
-                }
+            let mut scene_ids = Vec::new();
+            for w in h_ref.windows.values() {
+                collect_window_scene_ids(w, &mut scene_ids);
+            }
+            for sid in scene_ids {
+                let _ = mgr.update_scene(sid, dt_sec);
             }
         }
         completed
@@ -1346,12 +1345,11 @@ fn pump_assets_and_scenes(rt: &Runtime, host: &SharedHost, dt_sec: f32, perf: &m
             Ok(loaded) => {
                 let inst_res = {
                     let mut h = host.borrow_mut();
-                    let h_ref = &mut *h;
-                    match (h_ref.compositor.context(), h_ref.scenes.as_mut()) {
-                        (Some(ctx), Some(mgr)) => mgr
-                            .instantiate_loaded_model(ctx, scene_id, loaded)
+                    match h.scenes.as_mut() {
+                        Some(mgr) => mgr
+                            .instantiate_loaded_model(scene_id, loaded)
                             .map_err(|e| e.to_string()),
-                        _ => Err("scene manager unavailable".to_string()),
+                        None => Err("scene manager unavailable".to_string()),
                     }
                 };
                 match inst_res {
@@ -1385,8 +1383,6 @@ fn pump_assets_and_scenes(rt: &Runtime, host: &SharedHost, dt_sec: f32, perf: &m
 
 struct ReplayCanvasDrawer<'a> {
     batches: &'a HashMap<u32, Vec<CanvasCmd>>,
-    ui_shaders: &'a HashMap<String, mani::shader::ShaderId>,
-    time_sec: f32,
 }
 
 impl CanvasDrawer for ReplayCanvasDrawer<'_> {
@@ -1395,19 +1391,11 @@ impl CanvasDrawer for ReplayCanvasDrawer<'_> {
         canvas_id: u32,
         bounds: LayoutBox,
         assets: &mut hati_gfx::UiAssets,
-        gpu: Option<&GpuContext>,
-        draw_list: &mut UiDrawList,
+        _gpu: Option<&GpuContext>,
+        scene: &mut vello::Scene,
     ) {
         if let Some(cmds) = self.batches.get(&canvas_id) {
-            replay_canvas_cmds(
-                cmds,
-                bounds,
-                draw_list,
-                assets,
-                gpu,
-                self.ui_shaders,
-                self.time_sec,
-            );
+            replay_canvas_cmds(cmds, bounds, scene, assets);
         }
     }
 }
@@ -1461,68 +1449,90 @@ fn collect_canvas_batches(
     recorded
 }
 
+fn blit_view_to_vello_image(
+    compositor: &mut Compositor,
+    src_view: &wgpu::TextureView,
+    width: u32,
+    height: u32,
+) -> Option<peniko::ImageData> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let tex = {
+        let ctx = compositor.context()?;
+        let device = ctx.device();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hati-vello-external-blit"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dst_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let blitter = wgpu::util::TextureBlitter::new(device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hati-vello-external-blit-enc"),
+        });
+        blitter.copy(device, &mut encoder, src_view, &dst_view);
+        ctx.queue().submit(std::iter::once(encoder.finish()));
+        texture
+    };
+    compositor.register_external_texture(tex).ok()
+}
+
 struct AppPreviewResolver<'a> {
     wayland: Option<&'a mut hati_wayland::WaylandConnection>,
-    gpu: Option<&'a GpuContext>,
-    blur_queue: Option<BlurQueue<'a>>,
-    viewport_textures: &'a HashMap<u64, (TextureId, u32, u32)>,
+    compositor: &'a mut Compositor,
+    viewport_images: &'a HashMap<u64, peniko::ImageData>,
     window_id: WindowId,
-    temp_textures: Vec<GpuTexture>,
+    registered_images: Vec<peniko::ImageData>,
 }
 
 impl PreviewResolver for AppPreviewResolver<'_> {
     fn resolve_preview(
         &mut self,
         toplevel_id: &str,
-        blur_radius: f32,
-    ) -> Option<(TextureId, u32, u32)> {
+        _blur_radius: f32,
+    ) -> Option<peniko::ImageData> {
         let wl = self.wayland.as_deref_mut()?;
-        let gpu = self.gpu?;
-        let slot = wl
-            .capture_mut()
-            .find_slot(toplevel_id, toplevel_id, toplevel_id)?;
-        let frame = slot.acquire_frame(gpu.device(), gpu.queue())?;
-        slot.mark_drawn_by_window(Some(self.window_id));
-        if blur_radius > 0.0
-            && let Some(queue) = self.blur_queue.as_mut()
-            && let Ok(blurred) = queue.queue(
-                gpu,
-                frame.view.clone(),
-                frame.width,
-                frame.height,
-                blur_radius,
-            )
-        {
-            let id = blurred.id();
-            self.temp_textures.push(blurred);
-            return Some((id, frame.width, frame.height));
-        }
-        let tex = GpuTexture::from_external_view(
-            frame.view,
-            frame.width,
-            frame.height,
-            wgpu::TextureFormat::Bgra8Unorm,
-        );
-        let id = tex.id();
-        self.temp_textures.push(tex);
-        Some((id, frame.width, frame.height))
+        let frame = {
+            let gpu = self.compositor.context()?;
+            let slot = wl
+                .capture_mut()
+                .find_slot(toplevel_id, toplevel_id, toplevel_id)?;
+            let frame = slot.acquire_frame(gpu.device(), gpu.queue())?;
+            slot.mark_drawn_by_window(Some(self.window_id));
+            frame
+        };
+        let img =
+            blit_view_to_vello_image(self.compositor, &frame.view, frame.width, frame.height)?;
+        self.registered_images.push(img.clone());
+        Some(img)
     }
 
     fn resolve_blurred_image(
         &mut self,
-        _cache_key: u64,
+        cache_key: u64,
         texture: &GpuTexture,
         blur_radius: f32,
-    ) -> Option<TextureId> {
-        let gpu = self.gpu?;
-        let queue = self.blur_queue.as_mut()?;
+    ) -> Option<peniko::ImageData> {
         let (w, h) = texture.size();
-        let blurred = queue
-            .queue(gpu, texture.view().clone(), w, h, blur_radius)
-            .ok()?;
-        let id = blurred.id();
-        self.temp_textures.push(blurred);
-        Some(id)
+        let blurred_view = self
+            .compositor
+            .blur_image_cached(cache_key, texture.view(), w, h, blur_radius)
+            .ok()?
+            .view()
+            .clone();
+        let img = blit_view_to_vello_image(self.compositor, &blurred_view, w, h)?;
+        self.registered_images.push(img.clone());
+        Some(img)
     }
 
     fn resolve_viewport(
@@ -1530,8 +1540,8 @@ impl PreviewResolver for AppPreviewResolver<'_> {
         scene_id: u64,
         _width_px: u32,
         _height_px: u32,
-    ) -> Option<(TextureId, u32, u32)> {
-        self.viewport_textures.get(&scene_id).copied()
+    ) -> Option<peniko::ImageData> {
+        self.viewport_images.get(&scene_id).cloned()
     }
 }
 
@@ -1748,9 +1758,9 @@ fn render_single_window(
     let Some(win) = h_ref.windows.get(&wid) else {
         return Ok(());
     };
-    let mut draw_list = UiDrawList::new();
-    let mut temp_preview_textures = Vec::new();
-    let mut viewport_map: HashMap<u64, (TextureId, u32, u32)> = HashMap::new();
+    let mut scene = vello::Scene::new();
+    let mut registered_externals: Vec<peniko::ImageData> = Vec::new();
+    let mut viewport_map: HashMap<u64, peniko::ImageData> = HashMap::new();
     if !win.tree.is_empty() {
         let mut vp_requests: Vec<(u64, u32, u32)> = Vec::new();
         for (idx, node) in win.tree.nodes.iter().enumerate() {
@@ -1765,68 +1775,60 @@ fn render_single_window(
         }
         if !vp_requests.is_empty()
             && let Some(mgr) = h_ref.scenes.as_mut()
-            && let Ok((ctx, shaders)) = h_ref.compositor.ensure_context_and_shaders()
+            && h_ref.compositor.ensure_context().is_ok()
         {
             for (raw_sid, w_px, h_px) in vp_requests {
                 if viewport_map.contains_key(&raw_sid) {
                     continue;
                 }
                 let sid = SceneId::from(slotmap::KeyData::from_ffi(raw_sid));
-                if let Ok(view) = mgr.render_scene(ctx, shaders, sid, w_px, h_px) {
-                    let tex = GpuTexture::from_external_view(
-                        view.clone(),
-                        w_px,
-                        h_px,
-                        wgpu::TextureFormat::Rgba8Unorm,
-                    );
-                    let tid = tex.id();
-                    temp_preview_textures.push(tex);
-                    viewport_map.insert(raw_sid, (tid, w_px, h_px));
+                let view_opt = h_ref
+                    .compositor
+                    .context()
+                    .and_then(|ctx| mgr.render_scene(ctx, sid, w_px, h_px).ok())
+                    .cloned();
+                if let Some(view) = view_opt
+                    && let Some(img) =
+                        blit_view_to_vello_image(&mut h_ref.compositor, &view, w_px, h_px)
+                {
+                    registered_externals.push(img.clone());
+                    viewport_map.insert(raw_sid, img);
                 }
             }
         }
     }
     let t_paint = perf_on.then(Instant::now);
     if !win.tree.is_empty() {
-        let (gpu_ctx, blur_queue) = match h_ref.compositor.context_and_blur_queue() {
-            Some((ctx, q)) => (Some(ctx), Some(q)),
-            None => (None, None),
-        };
         let mut preview_resolver = AppPreviewResolver {
             wayland: h_ref.wayland.as_mut(),
-            gpu: gpu_ctx,
-            blur_queue,
-            viewport_textures: &viewport_map,
+            compositor: &mut h_ref.compositor,
+            viewport_images: &viewport_map,
             window_id: wid,
-            temp_textures: Vec::new(),
+            registered_images: Vec::new(),
         };
         let mut canvas_drawer = ReplayCanvasDrawer {
             batches: &canvas_batches,
-            ui_shaders: &h_ref.ui_shaders,
-            time_sec,
         };
         paint_tree(
             &win.tree,
             &win.ui_state,
             &mut h_ref.assets,
-            gpu_ctx,
-            &mut draw_list,
+            None,
+            &mut scene,
             &mut preview_resolver,
             &mut canvas_drawer,
         );
-        temp_preview_textures.extend(preview_resolver.temp_textures);
+        registered_externals.extend(preview_resolver.registered_images);
     }
     timings.paint_us = elapsed_us(t_paint);
 
-    let (font_atlas, asset_textures) = h_ref.assets.render_resources();
-    let mut textures: HashMap<TextureId, &GpuTexture> =
-        HashMap::with_capacity(temp_preview_textures.len() + asset_textures.len());
-    for tex in &temp_preview_textures {
-        textures.insert(tex.id(), tex);
-    }
-    for (id, tex) in asset_textures {
-        textures.insert(id, tex);
-    }
+    let final_scene = if (scale - 1.0).abs() > 1e-4 && !scene.encoding().is_empty() {
+        let mut scaled = vello::Scene::new();
+        scaled.append(&scene, Some(Affine::scale(scale)));
+        scaled
+    } else {
+        scene
+    };
 
     let mut backdrop_storage = scene_id.and_then(|sid| {
         h_ref.scenes.as_mut().map(|mgr| {
@@ -1842,7 +1844,7 @@ fn render_single_window(
                   premul: bool|
                   -> Result<(), CompositorError> {
                 let src_view = mgr
-                    .render_scene(ctx, shaders, sid, w, h)
+                    .render_scene(ctx, sid, w, h)
                     .map_err(|e| CompositorError::Backdrop(e.to_string()))?;
                 encode_blit(
                     ctx,
@@ -1867,15 +1869,15 @@ fn render_single_window(
     }
 
     let t_gpu = perf_on.then(Instant::now);
-    let render_res = h_ref.compositor.render_window(
-        wid,
-        glam::Vec2::new(logical_w, logical_h),
-        &draw_list,
-        font_atlas,
-        &textures,
-        backdrop_hook,
-    );
+    let render_res = h_ref
+        .compositor
+        .render_window(wid, &final_scene, backdrop_hook);
     timings.gpu_us = elapsed_us(t_gpu);
+
+    for img in registered_externals {
+        h_ref.compositor.unregister_external_texture(img);
+    }
+
     if let Err(err) = render_res {
         if let Some(wl) = h_ref.wayland.as_mut() {
             wl.cancel_window_frame(wid);

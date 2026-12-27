@@ -2,6 +2,7 @@
 
 use hati_core::CursorShape;
 use mani::core::LinearColor;
+use mani::render2d::peniko;
 
 /// sRGB color with components in `0.0..=1.0`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -82,6 +83,12 @@ impl Color {
     #[inline]
     pub fn to_linear(self) -> LinearColor {
         LinearColor::new(self.r, self.g, self.b, self.a)
+    }
+
+    /// Converts sRGB channels into [`peniko::Color`] for Vello 2D scenes.
+    #[inline]
+    pub fn to_peniko(self) -> peniko::Color {
+        peniko::Color::new([self.r, self.g, self.b, self.a])
     }
 
     /// Returns linear-light `[r, g, b, a]` components.

@@ -1,5 +1,5 @@
-//! Shared WebGPU compositor managing Wayland `SurfaceTarget`s, single-encoder
-//! frame rendering (3D backdrop + transient blur + 2D UI), and offscreen readback.
+//! Shared WebGPU compositor managing Wayland `SurfaceTarget`s, single-frame
+//! rendering (3D backdrop + transient Kawase blur + Vello 2D UI), and offscreen readback.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -8,13 +8,12 @@ use std::ptr::NonNull;
 use std::sync::{Arc, mpsc};
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec2;
 use hati_core::WindowId;
 use mani::gpu::{
     BlendMode, GpuConfig, GpuContext, GpuError, GpuTexture, PooledTexture, SamplerKey,
-    SurfaceConfig, SurfaceTarget, TextureId, TransientTextureDesc, TransientTexturePool,
+    SurfaceConfig, SurfaceTarget, TransientTextureDesc, TransientTexturePool,
 };
-use mani::render2d::{Error2D, FontAtlas, FullscreenPass, UiDrawList, UiRenderer};
+use mani::render2d::{Error2D, FullscreenPass, Renderer2D, peniko, vello};
 use mani::shader::{ShaderError, ShaderId, ShaderRegistry};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
@@ -51,106 +50,6 @@ fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-const WGSL_UI_CUSTOM_PREAMBLE: &str = r#"
-struct UiViewUniform {
-    viewport: vec2<f32>,
-    premultiply_output: u32,
-    _pad: u32,
-};
-
-struct CustomUiUniform {
-    color: vec4<f32>,
-    extra: vec4<f32>,
-    params: vec4<f32>,
-    radii: vec4<f32>,
-    rect: vec4<f32>,
-    uv_rect: vec4<f32>,
-    time: vec4<f32>,
-};
-
-struct UiShaderInput {
-    px_pos: vec2<f32>,
-    local_pos: vec2<f32>,
-    half_size: vec2<f32>,
-    uv: vec2<f32>,
-    color: vec4<f32>,
-    extra: vec4<f32>,
-    radii: vec4<f32>,
-    params: vec4<f32>,
-    tex_color: vec4<f32>,
-    viewport: vec2<f32>,
-    time: f32,
-};
-
-fn sdRoundedBox(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>) -> f32 {
-    let rx = select(r.xw, r.yz, p.x > 0.0);
-    let raw_rad = select(rx.x, rx.y, p.y > 0.0);
-    let rad = clamp(raw_rad, 0.0, max(min(b.x, b.y), 0.0));
-    let q = abs(p) - b + vec2<f32>(rad);
-    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - rad;
-}
-
-struct CustomVertexOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) px_pos: vec2<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) local_pos: vec2<f32>,
-};
-
-@group(0) @binding(0) var<uniform> view: UiViewUniform;
-@group(1) @binding(0) var<uniform> custom: CustomUiUniform;
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> CustomVertexOut {
-    var corner = vec2<f32>(0.0, 0.0);
-    switch vid {
-        case 0u: { corner = vec2<f32>(0.0, 0.0); }
-        case 1u: { corner = vec2<f32>(1.0, 0.0); }
-        case 2u: { corner = vec2<f32>(1.0, 1.0); }
-        case 3u: { corner = vec2<f32>(0.0, 0.0); }
-        case 4u: { corner = vec2<f32>(1.0, 1.0); }
-        default: { corner = vec2<f32>(0.0, 1.0); }
-    }
-    let pos = custom.rect.xy + corner * custom.rect.zw;
-    let inv_vp = 1.0 / max(view.viewport, vec2<f32>(1.0, 1.0));
-    let ndc_x = pos.x * inv_vp.x * 2.0 - 1.0;
-    let ndc_y = 1.0 - pos.y * inv_vp.y * 2.0;
-
-    var out: CustomVertexOut;
-    out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-    out.px_pos = pos;
-    out.uv = mix(custom.uv_rect.xy, custom.uv_rect.zw, corner);
-    out.local_pos = (corner - vec2<f32>(0.5)) * custom.rect.zw;
-    return out;
-}
-"#;
-
-const WGSL_UI_CUSTOM_EPILOGUE: &str = r#"
-@fragment
-fn fs_main(in: CustomVertexOut) -> @location(0) vec4<f32> {
-    var inp: UiShaderInput;
-    inp.px_pos = in.px_pos;
-    inp.local_pos = in.local_pos;
-    inp.half_size = custom.rect.zw * 0.5;
-    inp.uv = in.uv;
-    inp.color = custom.color;
-    inp.extra = custom.extra;
-    inp.radii = custom.radii;
-    inp.params = custom.params;
-    inp.tex_color = vec4<f32>(1.0);
-    inp.viewport = view.viewport;
-    inp.time = custom.time.x;
-    var out_color = ui_shader(inp);
-    if (out_color.a <= 0.0001) {
-        discard;
-    }
-    if (view.premultiply_output != 0u) {
-        out_color = vec4<f32>(out_color.rgb * out_color.a, out_color.a);
-    }
-    return out_color;
-}
-"#;
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct BlitUniform {
@@ -184,7 +83,7 @@ pub enum CompositorError {
     Backdrop(String),
 }
 
-/// Callback invoked inside `render_window`'s single `CommandEncoder` to draw a 3D or custom backdrop.
+/// Callback invoked inside `render_window` to draw a 3D or custom backdrop onto the surface.
 pub type BackdropHook<'a> = dyn FnMut(
         &GpuContext,
         &mut ShaderRegistry,
@@ -214,7 +113,7 @@ pub struct BlurQueue<'a> {
 }
 
 impl BlurQueue<'_> {
-    /// Queues a transient Dual Kawase blur into the next `render_window` command encoder.
+    /// Queues a transient Dual Kawase blur into the next `render_window` submission.
     ///
     /// # Errors
     /// Returns [`CompositorError::InvalidDimensions`] when width or height is zero.
@@ -239,7 +138,8 @@ impl BlurQueue<'_> {
                 height: h,
                 format: BLUR_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
             },
         );
         let view = target
@@ -257,14 +157,14 @@ impl BlurQueue<'_> {
     }
 }
 
-/// Shared WebGPU context, shader registry, blur engine, and Wayland surface manager.
+/// Shared WebGPU context, shader registry, blur engine, Vello 2D renderer, and Wayland surfaces.
 pub struct Compositor {
     ctx: Option<GpuContext>,
     shaders: ShaderRegistry,
     blit_shader: ShaderId,
     transient_pool: TransientTexturePool,
     fullscreen: Option<FullscreenPass>,
-    ui_renderer: Option<UiRenderer>,
+    renderer_2d: Option<Renderer2D>,
     blur_engine: Option<BlurEngine>,
     surfaces: HashMap<WindowId, SurfaceTarget<'static>>,
     pending_blurs: Vec<PendingBlur>,
@@ -287,7 +187,7 @@ impl Compositor {
             blit_shader,
             transient_pool: TransientTexturePool::default(),
             fullscreen: None,
-            ui_renderer: None,
+            renderer_2d: None,
             blur_engine: None,
             surfaces: HashMap::new(),
             pending_blurs: Vec::new(),
@@ -300,10 +200,10 @@ impl Compositor {
         self.pending_blurs.clear();
         self.surfaces.clear();
         if let Some(ctx) = self.ctx.as_ref() {
-            ctx.device().poll(wgpu::Maintain::Wait);
+            let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
         }
         self.blur_engine = None;
-        self.ui_renderer = None;
+        self.renderer_2d = None;
         self.fullscreen = None;
         self.transient_pool.clear();
         self.ctx = None;
@@ -333,6 +233,47 @@ impl Compositor {
         self.ui_time_sec
     }
 
+    pub fn renderer_2d(&self) -> Option<&Renderer2D> {
+        self.renderer_2d.as_ref()
+    }
+
+    /// Lazily initializes the GPU context and returns a mutable reference to [`Renderer2D`].
+    ///
+    /// # Errors
+    /// Returns [`CompositorError`] if GPU or Vello initialization fails.
+    pub fn renderer_2d_mut(&mut self) -> Result<&mut Renderer2D, CompositorError> {
+        self.ensure_context()?;
+        self.ensure_2d_pipelines()?;
+        self.renderer_2d
+            .as_mut()
+            .ok_or(CompositorError::ContextUnavailable)
+    }
+
+    /// Registers an external `Rgba8Unorm` (`COPY_SRC`) texture so it can be drawn in a `vello::Scene`.
+    ///
+    /// # Errors
+    /// Returns [`CompositorError`] if GPU or Vello initialization fails.
+    pub fn register_external_texture(
+        &mut self,
+        texture: wgpu::Texture,
+    ) -> Result<peniko::ImageData, CompositorError> {
+        Ok(self.renderer_2d_mut()?.register_texture(texture))
+    }
+
+    /// Unregisters a texture previously registered with [`Self::register_external_texture`].
+    pub fn unregister_external_texture(&mut self, handle: peniko::ImageData) {
+        if let Some(r2d) = self.renderer_2d.as_mut() {
+            r2d.unregister_texture(handle);
+        }
+    }
+
+    /// Marks an override texture dirty so Vello re-copies it into its image atlas on the next render.
+    pub fn mark_external_texture_dirty(&mut self, image: &peniko::ImageData) {
+        if let Some(r2d) = self.renderer_2d.as_mut() {
+            r2d.mark_override_image_dirty(image);
+        }
+    }
+
     /// Lazily initializes the headless-first `GpuContext`.
     ///
     /// # Errors
@@ -359,21 +300,6 @@ impl Compositor {
             .as_ref()
             .ok_or(CompositorError::ContextUnavailable)?;
         Ok((ctx, &mut self.shaders))
-    }
-
-    /// Registers and CPU-validates a custom UI WGSL shader via `ShaderRegistry`.
-    ///
-    /// # Errors
-    /// Returns [`CompositorError::Shader`] if WGSL validation fails.
-    pub fn register_ui_shader(&mut self, wgsl_source: &str) -> Result<ShaderId, CompositorError> {
-        let full_source = if wgsl_source.contains("@vertex") || wgsl_source.contains("@fragment") {
-            wgsl_source.to_string()
-        } else {
-            format!("{WGSL_UI_CUSTOM_PREAMBLE}\n{wgsl_source}\n{WGSL_UI_CUSTOM_EPILOGUE}")
-        };
-        let id = self.shaders.register_source("hati_ui_custom", full_source);
-        let _ = self.shaders.compile(id, &[])?;
-        Ok(id)
     }
 
     /// Creates or resizes a Wayland `SurfaceTarget` keyed by `id`.
@@ -426,7 +352,7 @@ impl Compositor {
         let surface = unsafe {
             ctx.instance()
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                    raw_display_handle,
+                    raw_display_handle: Some(raw_display_handle),
                     raw_window_handle,
                 })
                 .map_err(GpuError::from)?
@@ -467,7 +393,7 @@ impl Compositor {
         if self.surfaces.remove(&id).is_some()
             && let Some(ctx) = self.ctx.as_ref()
         {
-            ctx.device().poll(wgpu::Maintain::Wait);
+            let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
         }
     }
 
@@ -491,10 +417,7 @@ impl Compositor {
         ))
     }
 
-    /// Queues a transient Kawase blur to execute inside the next `render_window` encoder.
-    ///
-    /// Returns a `GpuTexture` wrapping the pooled target so the caller can bind its `TextureId`
-    /// in the current frame's `UiDrawList` without creating a fresh texture or submitting early.
+    /// Queues a transient Kawase blur to execute before the next `render_window` Vello pass.
     ///
     /// # Errors
     /// Returns [`CompositorError`] if dimensions are zero or GPU context is unavailable.
@@ -523,7 +446,8 @@ impl Compositor {
                 height: h,
                 format: BLUR_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
             },
         );
         let view = target
@@ -580,19 +504,15 @@ impl Compositor {
         )?)
     }
 
-    /// Renders optional queued transient blurs, optional 3D/custom backdrop, and `draw_list`
-    /// for window `id` in a single `CommandEncoder` submission.
+    /// Renders queued transient blurs, optional 3D/custom backdrop, and a `vello::Scene`
+    /// onto window `id`.
     ///
     /// # Errors
     /// Returns [`CompositorError`] if the window surface is missing or GPU submission fails.
-    #[allow(clippy::too_many_arguments)]
     pub fn render_window(
         &mut self,
         id: WindowId,
-        viewport: Vec2,
-        draw_list: &UiDrawList,
-        font_atlas: Option<&mut FontAtlas>,
-        textures: &HashMap<TextureId, &GpuTexture>,
+        scene: &vello::Scene,
         backdrop: Option<&mut BackdropHook<'_>>,
     ) -> Result<(), CompositorError> {
         self.ensure_context()?;
@@ -609,46 +529,11 @@ impl Compositor {
         let (w, h) = target.size();
         let format = target.format();
         let premul = target.alpha_mode() == wgpu::CompositeAlphaMode::PreMultiplied;
-        let blend = if premul {
-            BlendMode::AlphaPremultiplied
-        } else {
-            BlendMode::AlphaStraight
-        };
-
-        let ur = self
-            .ui_renderer
-            .as_mut()
-            .ok_or(CompositorError::ContextUnavailable)?;
-        ur.begin_frame();
-        if let Some(fonts) = font_atlas {
-            ur.sync_font_atlas(ctx, fonts);
-        }
 
         let frame = target.acquire(ctx)?;
         let back_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let ui_viewport = if viewport.x > 0.0 && viewport.y > 0.0 {
-            viewport
-        } else {
-            Vec2::new(w as f32, h as f32)
-        };
-        let prepared = ur.prepare(
-            ctx,
-            &self.shaders,
-            draw_list,
-            ui_viewport,
-            format,
-            blend,
-            textures,
-        )?;
-
-        let mut encoder = ctx
-            .device()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("hati-window-frame"),
-            });
 
         let fullscreen = self
             .fullscreen
@@ -664,10 +549,15 @@ impl Compositor {
                 .blur_engine
                 .as_ref()
                 .ok_or(CompositorError::ContextUnavailable)?;
+            let mut blur_encoder =
+                ctx.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("hati-window-blur"),
+                    });
             for job in self.pending_blurs.drain(..) {
                 engine.blur_into_view(
                     ctx,
-                    &mut encoder,
+                    &mut blur_encoder,
                     &self.shaders,
                     fullscreen,
                     &mut self.transient_pool,
@@ -678,9 +568,29 @@ impl Compositor {
                     job.radius_px,
                 )?;
             }
+            // Submit pending blurs before Vello submits compute passes that may sample them.
+            ctx.queue().submit(std::iter::once(blur_encoder.finish()));
         }
 
-        let has_backdrop = if let Some(hook) = backdrop {
+        let params = vello::RenderParams {
+            base_color: peniko::Color::TRANSPARENT,
+            width: w,
+            height: h,
+            antialiasing_method: vello::AaConfig::Area,
+        };
+
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hati-window-frame"),
+            });
+
+        let r2d = self
+            .renderer_2d
+            .as_mut()
+            .ok_or(CompositorError::ContextUnavailable)?;
+
+        if let Some(hook) = backdrop {
             hook(
                 ctx,
                 &mut self.shaders,
@@ -693,32 +603,38 @@ impl Compositor {
                 h,
                 premul,
             )?;
-            true
-        } else {
-            false
-        };
 
-        let load_op = if has_backdrop {
-            wgpu::LoadOp::Load
-        } else {
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-        };
-
-        if !has_backdrop || !draw_list.is_empty() {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("hati-ui-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &back_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: load_op,
-                        store: wgpu::StoreOp::Store,
+            if !scene.encoding().is_empty() {
+                let Some(nw) = NonZeroU32::new(w) else {
+                    return Err(CompositorError::InvalidDimensions);
+                };
+                let Some(nh) = NonZeroU32::new(h) else {
+                    return Err(CompositorError::InvalidDimensions);
+                };
+                let ui_tex = self.transient_pool.acquire(
+                    ctx,
+                    TransientTextureDesc {
+                        width: nw,
+                        height: nh,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::STORAGE_BINDING
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
                     },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            ur.render(&mut pass, &prepared);
+                );
+                r2d.render_to_storage_texture(ctx, scene, &ui_tex.view, &params)?;
+                encode_composite_over(
+                    ctx,
+                    &self.shaders,
+                    fullscreen,
+                    self.blit_shader,
+                    &mut encoder,
+                    &ui_tex.view,
+                    &back_view,
+                    format,
+                )?;
+            }
+        } else {
+            r2d.render_to_view_in_encoder(ctx, &mut encoder, scene, &back_view, format, &params)?;
         }
 
         ctx.queue().submit(std::iter::once(encoder.finish()));
@@ -727,18 +643,15 @@ impl Compositor {
         Ok(())
     }
 
-    /// Renders a 2D UI draw list into an offscreen RGBA8 texture and reads back tightly packed bytes.
+    /// Renders a `vello::Scene` into an offscreen RGBA8 texture and reads back tightly packed bytes.
     ///
     /// # Errors
     /// Returns [`CompositorError`] if dimensions are invalid or GPU readback fails.
     pub fn render_offscreen(
         &mut self,
-        draw_list: &UiDrawList,
-        font_atlas: Option<&mut FontAtlas>,
-        textures: &HashMap<TextureId, &GpuTexture>,
+        scene: &vello::Scene,
         width_px: u32,
         height_px: u32,
-        viewport: Vec2,
     ) -> Result<Vec<u8>, CompositorError> {
         let (unpadded_row, padded_row, out_len) = compute_readback_layout(width_px, height_px)?;
 
@@ -754,15 +667,6 @@ impl Compositor {
             return Err(CompositorError::InvalidDimensions);
         }
 
-        let ur = self
-            .ui_renderer
-            .as_mut()
-            .ok_or(CompositorError::ContextUnavailable)?;
-        ur.begin_frame();
-        if let Some(fonts) = font_atlas {
-            ur.sync_font_atlas(ctx, fonts);
-        }
-
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("hati-offscreen"),
@@ -775,20 +679,22 @@ impl Compositor {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let prepared = ur.prepare(
-            ctx,
-            &self.shaders,
-            draw_list,
-            viewport,
-            format,
-            BlendMode::AlphaStraight,
-            textures,
-        )?;
+        let params = vello::RenderParams {
+            base_color: peniko::Color::TRANSPARENT,
+            width: width_px,
+            height: height_px,
+            antialiasing_method: vello::AaConfig::Area,
+        };
+        let r2d = self
+            .renderer_2d
+            .as_mut()
+            .ok_or(CompositorError::ContextUnavailable)?;
+        r2d.render_to_storage_texture(ctx, scene, &view, &params)?;
 
         let staging = ctx.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("hati-offscreen-readback"),
@@ -800,24 +706,8 @@ impl Compositor {
         let mut encoder = ctx
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("hati-offscreen-encode"),
+                label: Some("hati-offscreen-copy"),
             });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("hati-offscreen-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            ur.render(&mut pass, &prepared);
-        }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex,
@@ -849,14 +739,60 @@ impl Compositor {
             .ctx
             .as_ref()
             .ok_or(CompositorError::ContextUnavailable)?;
-        if self.ui_renderer.is_none() {
-            self.ui_renderer = Some(UiRenderer::new(ctx, &mut self.shaders)?);
+        if self.renderer_2d.is_none() {
+            self.renderer_2d = Some(Renderer2D::with_default_options(ctx)?);
         }
         if self.fullscreen.is_none() {
             self.fullscreen = Some(FullscreenPass::new(ctx));
         }
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_composite_over(
+    ctx: &GpuContext,
+    shaders: &ShaderRegistry,
+    fullscreen: &mut FullscreenPass,
+    blit_shader: ShaderId,
+    encoder: &mut wgpu::CommandEncoder,
+    src_view: &wgpu::TextureView,
+    dst_view: &wgpu::TextureView,
+    dst_format: wgpu::TextureFormat,
+) -> Result<(), CompositorError> {
+    let pipeline = fullscreen.prepare_pipeline(
+        ctx,
+        shaders,
+        blit_shader,
+        dst_format,
+        BlendMode::AlphaPremultiplied,
+    )?;
+    let offset = fullscreen.push_uniform(&BlitUniform {
+        premultiply: 0,
+        force_opaque: 0,
+        _pad0: 0,
+        _pad1: 0,
+    })?;
+    fullscreen.flush_uniforms(ctx);
+    let tex_bg = fullscreen.create_texture_bind_group(ctx, src_view, SamplerKey::LINEAR_CLAMP);
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("hati-ui-composite-pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: dst_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        occlusion_query_set: None,
+        timestamp_writes: None,
+        multiview_mask: None,
+    });
+    fullscreen.draw(&mut pass, &pipeline, &tex_bg, offset);
+    Ok(())
 }
 
 /// Blits `src_view` into `dst_view` with optional premultiplication or forced alpha = 1.
@@ -890,6 +826,7 @@ pub fn encode_blit(
         label: Some("hati-blit-pass"),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: dst_view,
+            depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
                 load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -897,7 +834,9 @@ pub fn encode_blit(
             },
         })],
         depth_stencil_attachment: None,
-        ..Default::default()
+        occlusion_query_set: None,
+        timestamp_writes: None,
+        multiview_mask: None,
     });
     fullscreen.draw(&mut pass, &pipeline, &tex_bg, offset);
     Ok(())
@@ -941,7 +880,7 @@ fn readback_staging_buffer(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    ctx.device().poll(wgpu::Maintain::Wait);
+    let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
 
     rx.recv()
         .map_err(|_| CompositorError::ReadbackFailed)?
@@ -964,7 +903,7 @@ fn readback_staging_buffer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mani::render2d::RoundedRectDesc;
+    use mani::render2d::kurbo::{Affine, Rect};
 
     #[test]
     fn offscreen_render_produces_expected_rgba_size_and_pixels() {
@@ -972,33 +911,19 @@ mod tests {
         if compositor.ensure_context().is_err() {
             return;
         }
-        let mut draw_list = UiDrawList::new();
-        draw_list.push_rounded_rect(&RoundedRectDesc {
-            pos: Vec2::ZERO,
-            size: Vec2::new(8.0, 8.0),
-            color: mani::core::LinearColor::new(1.0, 0.0, 0.0, 1.0),
-            ..RoundedRectDesc::default()
-        });
-        let textures = HashMap::new();
-        let rgba = compositor
-            .render_offscreen(&draw_list, None, &textures, 8, 8, Vec2::new(8.0, 8.0))
-            .unwrap();
+        let mut scene = vello::Scene::new();
+        scene.fill(
+            peniko::Fill::NonZero,
+            Affine::IDENTITY,
+            peniko::Color::from_rgb8(255, 0, 0),
+            None,
+            &Rect::new(0.0, 0.0, 8.0, 8.0),
+        );
+        let rgba = compositor.render_offscreen(&scene, 8, 8).unwrap();
         assert_eq!(rgba.len(), 8 * 8 * 4);
         let center = (4 * 8 + 4) * 4;
         assert!(rgba[center] > 200);
         assert!(rgba[center + 3] > 200);
         compositor.shutdown();
-    }
-
-    #[test]
-    fn custom_ui_shader_wraps_and_validates_with_naga() {
-        let mut compositor = Compositor::new();
-        let src = r#"
-fn ui_shader(in: UiShaderInput) -> vec4<f32> {
-    return in.color;
-}
-"#;
-        let id = compositor.register_ui_shader(src).unwrap();
-        assert!(compositor.shaders().compile(id, &[]).is_ok());
     }
 }

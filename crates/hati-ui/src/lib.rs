@@ -1,5 +1,5 @@
 //! Rust-owned retained UI tree: Taffy layout, hit-testing, focus, scroll,
-//! text editing, and direct emission into `mani::render2d::UiDrawList`.
+//! text editing, and direct painting into `mani::render2d::vello::Scene`.
 
 pub mod interaction;
 pub mod layout;

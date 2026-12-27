@@ -1,17 +1,13 @@
-//! Per-scene post-processing configuration and `PostProcessStack` synchronization.
-
-use std::num::NonZeroU64;
+//! Per-scene post-processing configuration synced to `myth_scene::Scene` (Bloom, SSAO, ToneMapping).
 
 use bytemuck::{Pod, Zeroable};
-use mani::gpu::{BlendMode, GpuContext, MsaaSamples, RenderPipelineKey, SamplerKey};
-use mani::render3d::{
-    AgxTonemapEffect, BloomConfig, BloomEffect, BuiltinShaders, ChromaticVignetteConfig,
-    ChromaticVignetteEffect, DofConfig, DofEffect, FogConfig, FogEffect, PostContext, PostEffect,
-    PostProcessStack, RenderError, SsaoConfig, SsaoEffect,
-};
+use glam::Vec3;
+use mani::render3d::myth_resources::{AgxLook, ToneMappingMode};
+use mani::render3d::{RenderPath, RendererSettings};
+use mani::scene::Scene;
 use mani::shader::ShaderId;
 
-/// Uniform payload passed to custom fullscreen post-processing WGSL shaders.
+/// Uniform payload for custom fullscreen post-processing WGSL shaders.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct CustomPostUniforms {
@@ -39,64 +35,22 @@ pub struct CustomPostEffectSpec {
     pub params: [f32; 12],
 }
 
-/// Custom fullscreen WGSL post-process effect plugged into `PostProcessStack`.
-#[derive(Debug)]
+/// Runtime state for a custom post-processing shader entry.
+#[derive(Debug, Clone, PartialEq)]
 pub struct CustomPostEffect {
-    name: String,
-    shader_id: ShaderId,
-    bgl: wgpu::BindGroupLayout,
-    uniform_buffer: wgpu::Buffer,
+    pub name: String,
+    pub shader_id: ShaderId,
     pub enabled: bool,
     pub params: [f32; 12],
     pub time_sec: f32,
 }
 
 impl CustomPostEffect {
-    pub fn new(ctx: &GpuContext, spec: &CustomPostEffectSpec) -> Self {
-        let device = ctx.device();
-        let size = u64::try_from(size_of::<CustomPostUniforms>()).unwrap_or(64);
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hati_custom_post_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(size),
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hati_custom_post_uniforms"),
-            size,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+    #[must_use]
+    pub fn from_spec(spec: &CustomPostEffectSpec) -> Self {
         Self {
             name: spec.name.clone(),
             shader_id: spec.shader_id,
-            bgl,
-            uniform_buffer,
             enabled: spec.enabled,
             params: spec.params,
             time_sec: 0.0,
@@ -104,135 +58,88 @@ impl CustomPostEffect {
     }
 }
 
-impl PostEffect for CustomPostEffect {
-    fn name(&self) -> &str {
-        &self.name
-    }
+/// Bloom configuration mapped to `myth_resources::BloomSettings`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BloomConfig {
+    pub enabled: bool,
+    pub strength: f32,
+    pub radius: f32,
+    pub max_mip_levels: u32,
+    pub karis_average: bool,
+}
 
-    fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    fn execute(&mut self, ctx: &mut PostContext<'_>) -> Result<(), RenderError> {
-        let uniforms = CustomPostUniforms {
-            params: self.params,
-            viewport_time: [ctx.width as f32, ctx.height as f32, self.time_sec, 0.0],
-        };
-        ctx.ctx
-            .queue()
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-
-        let sampler = ctx.ctx.sampler(SamplerKey::LINEAR_CLAMP);
-        let bind_group = ctx
-            .ctx
-            .device()
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("hati_custom_post_bg"),
-                layout: &self.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(ctx.input_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.uniform_buffer.as_entire_binding(),
-                    },
-                ],
-            });
-
-        let key = RenderPipelineKey {
-            shader_id: self.shader_id.raw(),
-            target_format: ctx.output_format,
-            depth_format: None,
-            msaa: MsaaSamples::Off,
-            blend: BlendMode::Opaque,
-            cull_mode: None,
-        };
-        let shader_id = self.shader_id;
-        let bgl = &self.bgl;
-        let pipeline = ctx
-            .pipelines
-            .get_or_create_render(key, || -> Result<_, RenderError> {
-                let (module, _) =
-                    ctx.shaders
-                        .create_wgpu_module(ctx.ctx.device(), shader_id, &[])?;
-                let layout =
-                    ctx.ctx
-                        .device()
-                        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                            label: Some("hati_custom_post_layout"),
-                            bind_group_layouts: &[bgl],
-                            push_constant_ranges: &[],
-                        });
-                Ok(ctx
-                    .ctx
-                    .device()
-                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some("hati_custom_post_pipeline"),
-                        layout: Some(&layout),
-                        vertex: wgpu::VertexState {
-                            module: &module,
-                            entry_point: Some("vs_main"),
-                            compilation_options: wgpu::PipelineCompilationOptions::default(),
-                            buffers: &[],
-                        },
-                        fragment: Some(wgpu::FragmentState {
-                            module: &module,
-                            entry_point: Some("fs_main"),
-                            compilation_options: wgpu::PipelineCompilationOptions::default(),
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format: ctx.output_format,
-                                blend: BlendMode::Opaque.to_wgpu(),
-                                write_mask: wgpu::ColorWrites::ALL,
-                            })],
-                        }),
-                        primitive: wgpu::PrimitiveState::default(),
-                        depth_stencil: None,
-                        multisample: wgpu::MultisampleState::default(),
-                        multiview: None,
-                        cache: None,
-                    }))
-            })?;
-
-        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("hati_custom_post_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: ctx.output_view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            ..Default::default()
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..3, 0..1);
-        Ok(())
+impl Default for BloomConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 0.04,
+            radius: 0.005,
+            max_mip_levels: 6,
+            karis_average: true,
+        }
     }
 }
 
-/// Complete per-scene post-processing configuration synced to that scene's `PostProcessStack`.
+/// SSAO configuration mapped to `myth_resources::SsaoSettings`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SsaoConfig {
+    pub enabled: bool,
+    pub radius: f32,
+    pub bias: f32,
+    pub intensity: f32,
+    pub sample_count: u32,
+}
+
+impl Default for SsaoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            radius: 0.5,
+            bias: 0.025,
+            intensity: 1.0,
+            sample_count: 32,
+        }
+    }
+}
+
+/// Vignette and color grading configuration mapped to `myth_resources::ToneMappingSettings`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VignetteConfig {
+    pub enabled: bool,
+    pub intensity: f32,
+    pub smoothness: f32,
+    pub chromatic_aberration: f32,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub film_grain: f32,
+    pub color: Vec3,
+}
+
+impl Default for VignetteConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            intensity: 0.0,
+            smoothness: 0.5,
+            chromatic_aberration: 0.0,
+            saturation: 1.0,
+            contrast: 1.0,
+            film_grain: 0.0,
+            color: Vec3::ZERO,
+        }
+    }
+}
+
+/// Complete per-scene post-processing state synced to `myth_scene::Scene`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScenePostState {
     pub tonemap_enabled: bool,
+    pub tonemap_mode: ToneMappingMode,
     pub exposure: f32,
-    pub vignette_strength: f32,
-    pub vignette_radius: f32,
     pub bloom: BloomConfig,
-    pub dof: DofConfig,
     pub ssao: SsaoConfig,
-    pub chromatic_vignette: ChromaticVignetteConfig,
+    pub vignette: VignetteConfig,
     pub custom_effects: Vec<CustomPostEffectSpec>,
-    last_synced_fog: Option<FogConfig>,
-    last_camera_bounds: Option<(f32, f32)>,
     dirty: bool,
 }
 
@@ -240,28 +147,12 @@ impl Default for ScenePostState {
     fn default() -> Self {
         Self {
             tonemap_enabled: true,
+            tonemap_mode: ToneMappingMode::AgX(AgxLook::Punchy),
             exposure: 1.0,
-            vignette_strength: 0.0,
-            vignette_radius: 0.45,
-            bloom: BloomConfig {
-                enabled: false,
-                ..BloomConfig::default()
-            },
-            dof: DofConfig {
-                enabled: false,
-                ..DofConfig::default()
-            },
-            ssao: SsaoConfig {
-                enabled: false,
-                ..SsaoConfig::default()
-            },
-            chromatic_vignette: ChromaticVignetteConfig {
-                enabled: false,
-                ..ChromaticVignetteConfig::default()
-            },
+            bloom: BloomConfig::default(),
+            ssao: SsaoConfig::default(),
+            vignette: VignetteConfig::default(),
             custom_effects: Vec::new(),
-            last_synced_fog: None,
-            last_camera_bounds: None,
             dirty: true,
         }
     }
@@ -277,13 +168,13 @@ impl ScenePostState {
         self.dirty = true;
     }
 
-    pub fn set_bloom(&mut self, config: BloomConfig) {
-        self.bloom = config;
+    pub fn set_tonemap_mode(&mut self, mode: ToneMappingMode) {
+        self.tonemap_mode = mode;
         self.dirty = true;
     }
 
-    pub fn set_dof(&mut self, config: DofConfig) {
-        self.dof = config;
+    pub fn set_bloom(&mut self, config: BloomConfig) {
+        self.bloom = config;
         self.dirty = true;
     }
 
@@ -292,8 +183,8 @@ impl ScenePostState {
         self.dirty = true;
     }
 
-    pub fn set_chromatic_vignette(&mut self, config: ChromaticVignetteConfig) {
-        self.chromatic_vignette = config;
+    pub fn set_vignette(&mut self, config: VignetteConfig) {
+        self.vignette = config;
         self.dirty = true;
     }
 
@@ -307,70 +198,83 @@ impl ScenePostState {
         self.dirty = true;
     }
 
-    /// Rebuilds the scene's `PostProcessStack` when any effect, fog, or camera depth bound changed.
-    pub fn sync_to_stack(
-        &mut self,
-        ctx: &GpuContext,
-        shaders: &BuiltinShaders,
-        fog: FogConfig,
-        camera_near: f32,
-        camera_far: f32,
-        stack: &mut PostProcessStack,
-    ) {
-        let fog_changed = self.last_synced_fog != Some(fog);
-        let bounds_changed = self.last_camera_bounds != Some((camera_near, camera_far));
-        if !self.dirty && !fog_changed && !bounds_changed {
+    /// Returns the number of active built-in post-processing stages.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        usize::from(self.tonemap_enabled)
+            + usize::from(self.bloom.enabled)
+            + usize::from(self.ssao.enabled)
+            + usize::from(self.vignette.enabled)
+    }
+
+    /// Builds matching [`RendererSettings`] for the current post-processing state.
+    #[must_use]
+    pub fn renderer_settings(&self) -> RendererSettings {
+        let path = if self.active_count() > 0 {
+            RenderPath::HighFidelity
+        } else {
+            RenderPath::BasicForward
+        };
+        RendererSettings {
+            path,
+            ..RendererSettings::default()
+        }
+    }
+
+    /// Synchronizes Bloom, SSAO, and ToneMapping settings onto `scene` when dirty.
+    pub fn sync_to_myth_scene(&mut self, scene: &mut Scene) {
+        if !self.dirty {
             return;
         }
 
-        stack.clear();
+        scene.bloom.set_enabled(self.bloom.enabled);
+        scene.bloom.set_strength(self.bloom.strength);
+        scene.bloom.set_radius(self.bloom.radius);
+        scene.bloom.set_max_mip_levels(self.bloom.max_mip_levels);
+        scene.bloom.set_karis_average(self.bloom.karis_average);
 
-        if self.ssao.enabled {
-            stack.push(Box::new(SsaoEffect::new(ctx, shaders.post_ssao, self.ssao)));
+        scene.ssao.set_enabled(self.ssao.enabled);
+        scene.ssao.set_radius(self.ssao.radius);
+        scene.ssao.set_bias(self.ssao.bias);
+        scene.ssao.set_intensity(self.ssao.intensity);
+        scene.ssao.set_sample_count(self.ssao.sample_count);
+
+        let mode = if self.tonemap_enabled {
+            self.tonemap_mode
+        } else {
+            ToneMappingMode::Linear
+        };
+        scene.tone_mapping.set_mode(mode);
+        scene.tone_mapping.set_exposure(self.exposure);
+
+        if self.vignette.enabled {
+            scene
+                .tone_mapping
+                .set_vignette_intensity(self.vignette.intensity.max(0.0));
+            scene
+                .tone_mapping
+                .set_vignette_smoothness(self.vignette.smoothness.clamp(0.05, 1.0));
+            scene.tone_mapping.set_vignette_color(self.vignette.color);
+            scene
+                .tone_mapping
+                .set_chromatic_aberration(self.vignette.chromatic_aberration.max(0.0));
+            scene
+                .tone_mapping
+                .set_saturation(self.vignette.saturation.max(0.0));
+            scene
+                .tone_mapping
+                .set_contrast(self.vignette.contrast.max(0.0));
+            scene
+                .tone_mapping
+                .set_film_grain(self.vignette.film_grain.max(0.0));
+        } else {
+            scene.tone_mapping.set_vignette_intensity(0.0);
+            scene.tone_mapping.set_chromatic_aberration(0.0);
+            scene.tone_mapping.set_saturation(1.0);
+            scene.tone_mapping.set_contrast(1.0);
+            scene.tone_mapping.set_film_grain(0.0);
         }
 
-        if fog.enabled {
-            let mut effect = FogEffect::new(ctx, shaders.post_fog, fog);
-            effect.near = camera_near;
-            effect.far = camera_far;
-            stack.push(Box::new(effect));
-        }
-
-        if self.dof.enabled {
-            let mut cfg = self.dof;
-            cfg.near = camera_near;
-            cfg.far = camera_far;
-            stack.push(Box::new(DofEffect::new(ctx, shaders.post_dof, cfg)));
-        }
-
-        if self.bloom.enabled {
-            stack.push(Box::new(BloomEffect::new(ctx, shaders, self.bloom)));
-        }
-
-        if self.chromatic_vignette.enabled {
-            stack.push(Box::new(ChromaticVignetteEffect::new(
-                ctx,
-                shaders.post_chromatic_vignette,
-                self.chromatic_vignette,
-            )));
-        }
-
-        for spec in &self.custom_effects {
-            if spec.enabled {
-                stack.push(Box::new(CustomPostEffect::new(ctx, spec)));
-            }
-        }
-
-        if self.tonemap_enabled {
-            let mut tonemap = AgxTonemapEffect::new(ctx, shaders.post_agx);
-            tonemap.exposure = self.exposure;
-            tonemap.vignette_strength = self.vignette_strength;
-            tonemap.vignette_radius = self.vignette_radius;
-            stack.push(Box::new(tonemap));
-        }
-
-        self.last_synced_fog = Some(fog);
-        self.last_camera_bounds = Some((camera_near, camera_far));
         self.dirty = false;
     }
 }

@@ -1,21 +1,30 @@
-//! 3D particle emitters wired directly into `mani::render3d::ParticlePass` via `RenderPassNode`.
+//! 3D CPU particle simulation (`mani::scene::particles`) rendered as camera-facing billboards in `myth_scene`.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
-
-use glam::{Mat4, Vec3};
-use mani::gpu::{BlendMode, MsaaSamples};
-use mani::render3d::{
-    ParticleDrawInstance, ParticlePass, ParticleShape, PassContext, PassStage, PrepareContext,
-    RenderError, RenderPassNode,
+use glam::{Vec3, Vec4};
+use mani::anim::AssetServer;
+use mani::gpu::BlendMode;
+use mani::render3d::myth_resources::{
+    AlphaMode, Attribute, Geometry, GeometryHandle, Material, MaterialHandle, Mesh, Side,
+    UnlitMaterial, VertexFormat,
 };
-use mani::scene::{ParticleConfig, ParticleSystem};
-use mani::shader::ShaderId;
+use mani::scene::{NodeHandle, ParticleConfig, ParticleSystem, Scene};
 use slotmap::SlotMap;
 
 use super::EmitterId;
+use super::camera::SceneCamera;
 
 const EMITTER_CAPACITY_MAX: usize = 16_384;
+
+/// Billboard shape preset for a particle emitter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ParticleShape {
+    #[default]
+    Soft,
+    Circle,
+    Quad,
+    Ring,
+    Star,
+}
 
 /// Configuration for creating a particle emitter in a scene.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,18 +57,18 @@ struct EmitterEntry {
     blend: BlendMode,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct ParticleFrameBatch {
-    pub camera_view: Mat4,
-    pub camera_proj: Mat4,
-    pub groups: HashMap<(ParticleShape, BlendMode), Vec<ParticleDrawInstance>>,
-}
-
-/// Manages all particle emitters in a scene and prepares instanced billboard batches for rendering.
+/// Manages all particle emitters in a scene and builds camera-facing billboard geometry for `myth_scene`.
 #[derive(Debug)]
 pub struct SceneParticles {
     emitters: SlotMap<EmitterId, EmitterEntry>,
-    shared_batch: Arc<Mutex<ParticleFrameBatch>>,
+    billboard_node: Option<NodeHandle>,
+    billboard_geom: Option<GeometryHandle>,
+    billboard_mat: Option<MaterialHandle>,
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    colors: Vec<[f32; 4]>,
+    indices: Vec<u32>,
 }
 
 impl Default for SceneParticles {
@@ -69,22 +78,19 @@ impl Default for SceneParticles {
 }
 
 impl SceneParticles {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             emitters: SlotMap::with_key(),
-            shared_batch: Arc::new(Mutex::new(ParticleFrameBatch::default())),
+            billboard_node: None,
+            billboard_geom: None,
+            billboard_mat: None,
+            positions: Vec::new(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            colors: Vec::new(),
+            indices: Vec::new(),
         }
-    }
-
-    pub(crate) fn create_render_pass_node(
-        &self,
-        particle_shader: ShaderId,
-    ) -> Box<dyn RenderPassNode> {
-        Box::new(SceneParticlePassNode {
-            particle_shader,
-            passes: HashMap::new(),
-            shared_batch: Arc::clone(&self.shared_batch),
-        })
     }
 
     pub fn add_emitter(&mut self, desc: EmitterDesc) -> EmitterId {
@@ -144,12 +150,14 @@ impl SceneParticles {
         }
     }
 
+    #[must_use]
     pub fn alive_count(&self, id: EmitterId) -> usize {
         self.emitters
             .get(id)
             .map_or(0, |entry| entry.system.alive_count())
     }
 
+    #[must_use]
     pub fn total_alive_count(&self) -> usize {
         self.emitters
             .values()
@@ -167,94 +175,144 @@ impl SceneParticles {
         }
     }
 
-    /// Copies live particles into the shared batch read by `SceneParticlePassNode` inside `Renderer3D`.
-    pub(crate) fn publish_frame(&self, camera_view: Mat4, camera_proj: Mat4) {
-        let mut batch = self
-            .shared_batch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        batch.camera_view = camera_view;
-        batch.camera_proj = camera_proj;
-        for list in batch.groups.values_mut() {
-            list.clear();
+    /// Rebuilds the camera-facing billboard mesh in `scene` from all alive particles.
+    pub fn sync_to_myth_scene(
+        &mut self,
+        scene: &mut Scene,
+        assets: &AssetServer,
+        camera: &SceneCamera,
+    ) {
+        let total = self.total_alive_count();
+        if total == 0 {
+            if let Some(node) = self.billboard_node
+                && let Some(n) = scene.node_mut(node)
+            {
+                n.visible = false;
+            }
+            return;
         }
+
+        let view = camera.view_matrix();
+        let right = Vec3::new(view.x_axis.x, view.y_axis.x, view.z_axis.x).normalize_or(Vec3::X);
+        let up = Vec3::new(view.x_axis.y, view.y_axis.y, view.z_axis.y).normalize_or(Vec3::Y);
+        let normal = right.cross(up).normalize_or(Vec3::Z).to_array();
+
+        self.positions.clear();
+        self.normals.clear();
+        self.uvs.clear();
+        self.colors.clear();
+        self.indices.clear();
+
+        self.positions.reserve(total * 4);
+        self.normals.reserve(total * 4);
+        self.uvs.reserve(total * 4);
+        self.colors.reserve(total * 4);
+        self.indices.reserve(total * 6);
 
         for entry in self.emitters.values() {
-            let src = entry.system.gpu_particles();
-            if src.is_empty() {
-                continue;
-            }
-            let dst = batch.groups.entry((entry.shape, entry.blend)).or_default();
-            for p in src {
-                dst.push(ParticleDrawInstance {
-                    position: p.position,
-                    size: p.size,
-                    color: p.color.to_array(),
-                });
-            }
-        }
-    }
-}
+            let _ = (entry.shape, entry.blend);
+            for p in entry.system.gpu_particles() {
+                let half = p.size * 0.5;
+                if half <= 0.0 {
+                    continue;
+                }
+                let Ok(base) = u32::try_from(self.positions.len()) else {
+                    break;
+                };
+                let center = Vec3::from_array(p.position);
+                let rx = right * half;
+                let uy = up * half;
+                let c = p.color.to_array();
 
-/// `RenderPassNode` registered on `Renderer3D` (`PassStage::AfterMain`) that draws all scene particles.
-#[derive(Debug)]
-struct SceneParticlePassNode {
-    particle_shader: ShaderId,
-    passes: HashMap<(ParticleShape, BlendMode), ParticlePass>,
-    shared_batch: Arc<Mutex<ParticleFrameBatch>>,
-}
+                self.positions.push((center - rx - uy).to_array());
+                self.positions.push((center + rx - uy).to_array());
+                self.positions.push((center + rx + uy).to_array());
+                self.positions.push((center - rx + uy).to_array());
 
-impl RenderPassNode for SceneParticlePassNode {
-    fn name(&self) -> &str {
-        "hati_scene_particles"
-    }
-
-    fn stage(&self) -> PassStage {
-        PassStage::AfterMain
-    }
-
-    fn prepare(&mut self, _ctx: &mut PrepareContext<'_>) -> Result<(), RenderError> {
-        for pass in self.passes.values_mut() {
-            pass.begin_frame();
-        }
-        Ok(())
-    }
-
-    fn execute(&mut self, ctx: &mut PassContext<'_>) -> Result<(), RenderError> {
-        let batch = self
-            .shared_batch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let view = batch.camera_view;
-        let proj = batch.camera_proj;
-
-        for (&(shape, blend), instances) in &batch.groups {
-            if instances.is_empty() {
-                continue;
-            }
-            if !self.passes.contains_key(&(shape, blend)) {
-                let pass = ParticlePass::new(ctx.ctx, self.particle_shader)?;
-                self.passes.insert((shape, blend), pass);
-            }
-            if let Some(pass) = self.passes.get_mut(&(shape, blend)) {
-                pass.draw(
-                    ctx.ctx,
-                    ctx.encoder,
-                    ctx.shaders,
-                    ctx.color_view,
-                    None,
-                    Some(ctx.depth_view),
-                    ctx.color_format,
-                    MsaaSamples::Off,
-                    blend,
-                    shape,
-                    view,
-                    proj,
-                    instances,
-                )?;
+                self.normals.extend_from_slice(&[normal; 4]);
+                self.uvs
+                    .extend_from_slice(&[[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]);
+                self.colors.extend_from_slice(&[c; 4]);
+                self.indices.extend_from_slice(&[
+                    base,
+                    base + 1,
+                    base + 2,
+                    base,
+                    base + 2,
+                    base + 3,
+                ]);
             }
         }
-        Ok(())
+
+        if self.indices.is_empty() {
+            if let Some(node) = self.billboard_node
+                && let Some(n) = scene.node_mut(node)
+            {
+                n.visible = false;
+            }
+            return;
+        }
+
+        let mut geom = Geometry::new();
+        geom.set_attribute(
+            "position",
+            Attribute::new_planar(&self.positions, VertexFormat::Float32x3),
+        );
+        geom.set_attribute(
+            "normal",
+            Attribute::new_planar(&self.normals, VertexFormat::Float32x3),
+        );
+        geom.set_attribute(
+            "uv",
+            Attribute::new_planar(&self.uvs, VertexFormat::Float32x2),
+        );
+        geom.set_attribute(
+            "color",
+            Attribute::new_planar(&self.colors, VertexFormat::Float32x4),
+        );
+        geom.set_indices_u32(&self.indices);
+        geom.compute_bounding_volume();
+
+        let geom_handle = match self.billboard_geom {
+            Some(handle) => {
+                assets.geometries.update(handle, geom);
+                handle
+            }
+            None => {
+                let handle = assets.geometries.add(geom);
+                self.billboard_geom = Some(handle);
+                handle
+            }
+        };
+
+        let mat_handle = match self.billboard_mat {
+            Some(handle) => handle,
+            None => {
+                let mat = UnlitMaterial::new(Vec4::ONE)
+                    .with_alpha_mode(AlphaMode::Blend)
+                    .with_side(Side::Double)
+                    .with_depth_write(false);
+                let handle = assets.materials.add(Material::from(mat));
+                self.billboard_mat = Some(handle);
+                handle
+            }
+        };
+
+        match self.billboard_node {
+            Some(node) if scene.node(node).is_some() => {
+                if let Some(n) = scene.node_mut(node) {
+                    n.visible = true;
+                }
+            }
+            _ => {
+                let mut mesh = Mesh::new(geom_handle, mat_handle);
+                mesh.cast_shadows = false;
+                mesh.receive_shadows = false;
+                let node = scene.add_mesh(mesh);
+                scene.set_name(node, "hati_particles");
+                self.billboard_node = Some(node);
+            }
+        }
     }
 }
 
@@ -263,7 +321,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn particle_emitter_bursts_updates_and_publishes_groups() {
+    fn particle_emitter_bursts_and_updates_alive_count() {
         let mut particles = SceneParticles::new();
         let id = particles.add_emitter(EmitterDesc {
             capacity: 64,
@@ -275,16 +333,6 @@ mod tests {
         assert!(particles.burst(id, 10));
         particles.update(0.016);
         assert_eq!(particles.alive_count(id), 10);
-
-        particles.publish_frame(Mat4::IDENTITY, Mat4::IDENTITY);
-        let batch = particles
-            .shared_batch
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let group = batch
-            .groups
-            .get(&(ParticleShape::Star, BlendMode::Additive))
-            .unwrap();
-        assert_eq!(group.len(), 10);
+        assert_eq!(particles.total_alive_count(), 10);
     }
 }

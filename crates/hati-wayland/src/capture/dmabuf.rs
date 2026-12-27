@@ -161,47 +161,45 @@ pub fn query_vulkan_dmabuf_modifiers(
 
     // SAFETY: as_hal provides read-only access to the live Vulkan instance and physical device.
     unsafe {
-        device.as_hal::<wgpu::hal::api::Vulkan, _, _>(|hal_dev| {
-            let Some(hal_dev) = hal_dev else {
-                return Vec::new();
-            };
-            let has_mod_ext = hal_dev
-                .enabled_device_extensions()
-                .contains(&ash::ext::image_drm_format_modifier::NAME);
-            if !has_mod_ext {
-                return Vec::new();
-            }
+        let Some(hal_dev) = device.as_hal::<wgpu::hal::api::Vulkan>() else {
+            return Vec::new();
+        };
+        let has_mod_ext = hal_dev
+            .enabled_device_extensions()
+            .contains(&ash::ext::image_drm_format_modifier::NAME);
+        if !has_mod_ext {
+            return Vec::new();
+        }
 
-            let instance = hal_dev.shared_instance().raw_instance();
-            let phys = hal_dev.raw_physical_device();
+        let instance = hal_dev.shared_instance().raw_instance();
+        let phys = hal_dev.raw_physical_device();
 
-            let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
-            let mut props = vk::FormatProperties2::default().push_next(&mut list);
-            instance.get_physical_device_format_properties2(phys, vk_format, &mut props);
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+        let mut props = vk::FormatProperties2::default().push_next(&mut list);
+        instance.get_physical_device_format_properties2(phys, vk_format, &mut props);
 
-            let count = list.drm_format_modifier_count as usize;
-            if count == 0 {
-                return Vec::new();
-            }
+        let count = list.drm_format_modifier_count as usize;
+        if count == 0 {
+            return Vec::new();
+        }
 
-            let mut raw_mods = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
-            let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
-                .drm_format_modifier_properties(&mut raw_mods);
-            let mut props = vk::FormatProperties2::default().push_next(&mut list);
-            instance.get_physical_device_format_properties2(phys, vk_format, &mut props);
+        let mut raw_mods = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
+            .drm_format_modifier_properties(&mut raw_mods);
+        let mut props = vk::FormatProperties2::default().push_next(&mut list);
+        instance.get_physical_device_format_properties2(phys, vk_format, &mut props);
 
-            raw_mods
-                .into_iter()
-                .filter(|m| {
-                    m.drm_format_modifier_tiling_features
-                        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
-                        && m.drm_format_modifier_plane_count > 0
-                        && m.drm_format_modifier_plane_count as usize <= MAX_PLANES
-                })
-                .map(|m| m.drm_format_modifier)
-                .take(MAX_MODIFIERS)
-                .collect()
-        })
+        raw_mods
+            .into_iter()
+            .filter(|m| {
+                m.drm_format_modifier_tiling_features
+                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                    && m.drm_format_modifier_plane_count > 0
+                    && m.drm_format_modifier_plane_count as usize <= MAX_PLANES
+            })
+            .map(|m| m.drm_format_modifier)
+            .take(MAX_MODIFIERS)
+            .collect()
     }
 }
 
@@ -569,132 +567,131 @@ fn import_dmabuf_into_wgpu(
     // SAFETY: Vulkan handles are created on the live wgpu device and freed in the drop callback
     // once wgpu releases the texture; dup_fd transfers ownership to Vulkan on allocate_memory.
     let hal_texture = unsafe {
-        device.as_hal::<wgpu::hal::api::Vulkan, _, _>(|hal_dev| {
-            let hal_dev = hal_dev?;
-            let exts = hal_dev.enabled_device_extensions();
-            if !exts.contains(&ash::khr::external_memory_fd::NAME)
-                || !exts.contains(&ash::ext::external_memory_dma_buf::NAME)
-                || !exts.contains(&ash::ext::image_drm_format_modifier::NAME)
-            {
-                return None;
-            }
+        let hal_dev = device.as_hal::<wgpu::hal::api::Vulkan>()?;
+        let exts = hal_dev.enabled_device_extensions();
+        if !exts.contains(&ash::khr::external_memory_fd::NAME)
+            || !exts.contains(&ash::ext::external_memory_dma_buf::NAME)
+            || !exts.contains(&ash::ext::image_drm_format_modifier::NAME)
+        {
+            return None;
+        }
 
-            let raw_instance = hal_dev.shared_instance().raw_instance();
-            let raw_device = hal_dev.raw_device();
-            let phys = hal_dev.raw_physical_device();
+        let raw_instance = hal_dev.shared_instance().raw_instance();
+        let raw_device = hal_dev.raw_device();
+        let phys = hal_dev.raw_physical_device();
 
-            let mut drm_mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
-                .drm_format_modifier(modifier)
-                .plane_layouts(&layouts);
-            let mut ext_mem_info = vk::ExternalMemoryImageCreateInfo::default()
-                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut drm_mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+            .drm_format_modifier(modifier)
+            .plane_layouts(&layouts);
+        let mut ext_mem_info = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
 
-            let image_info = vk::ImageCreateInfo::default()
-                .image_type(vk::ImageType::TYPE_2D)
-                .format(vk_format)
-                .extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                })
-                .mip_levels(1)
-                .array_layers(1)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-                .usage(vk::ImageUsageFlags::SAMPLED)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                // PREINITIALIZED preserves compositor-written DMA-BUF contents on first transition.
-                .initial_layout(vk::ImageLayout::PREINITIALIZED)
-                .push_next(&mut ext_mem_info)
-                .push_next(&mut drm_mod_info);
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            // PREINITIALIZED preserves compositor-written DMA-BUF contents on first transition.
+            .initial_layout(vk::ImageLayout::PREINITIALIZED)
+            .push_next(&mut ext_mem_info)
+            .push_next(&mut drm_mod_info);
 
-            let image = raw_device.create_image(&image_info, None).ok()?;
-            let mem_reqs = raw_device.get_image_memory_requirements(image);
+        let image = raw_device.create_image(&image_info, None).ok()?;
+        let mem_reqs = raw_device.get_image_memory_requirements(image);
 
-            let ext_fd_fn = ash::khr::external_memory_fd::Device::new(raw_instance, raw_device);
-            let mut fd_props = vk::MemoryFdPropertiesKHR::default();
-            if ext_fd_fn
-                .get_memory_fd_properties(
-                    vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
-                    plane_fds[0].as_raw_fd(),
-                    &mut fd_props,
-                )
-                .is_err()
-            {
+        let ext_fd_fn = ash::khr::external_memory_fd::Device::new(raw_instance, raw_device);
+        let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+        if ext_fd_fn
+            .get_memory_fd_properties(
+                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                plane_fds[0].as_raw_fd(),
+                &mut fd_props,
+            )
+            .is_err()
+        {
+            raw_device.destroy_image(image, None);
+            return None;
+        }
+
+        let type_bits = mem_reqs.memory_type_bits & fd_props.memory_type_bits;
+        let mem_props = raw_instance.get_physical_device_memory_properties(phys);
+        let mem_type_index =
+            (0..mem_props.memory_type_count).find(|&idx| (type_bits & (1u32 << idx)) != 0);
+        let Some(mem_type_index) = mem_type_index else {
+            raw_device.destroy_image(image, None);
+            return None;
+        };
+
+        let Ok(dup_fd) = rustix::io::dup(&plane_fds[0]) else {
+            raw_device.destroy_image(image, None);
+            return None;
+        };
+        let raw_dup_fd = dup_fd.into_raw_fd();
+
+        let mut import_info = vk::ImportMemoryFdInfoKHR::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+            .fd(raw_dup_fd);
+        let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(mem_reqs.size)
+            .memory_type_index(mem_type_index)
+            .push_next(&mut import_info)
+            .push_next(&mut dedicated_info);
+
+        let memory = match raw_device.allocate_memory(&alloc_info, None) {
+            Ok(mem) => mem,
+            Err(_) => {
+                // Vulkan only takes ownership of raw_dup_fd on success.
+                drop(OwnedFd::from_raw_fd(raw_dup_fd));
                 raw_device.destroy_image(image, None);
                 return None;
             }
+        };
 
-            let type_bits = mem_reqs.memory_type_bits & fd_props.memory_type_bits;
-            let mem_props = raw_instance.get_physical_device_memory_properties(phys);
-            let mem_type_index =
-                (0..mem_props.memory_type_count).find(|&idx| (type_bits & (1u32 << idx)) != 0);
-            let Some(mem_type_index) = mem_type_index else {
-                raw_device.destroy_image(image, None);
-                return None;
-            };
+        if raw_device.bind_image_memory(image, memory, 0).is_err() {
+            raw_device.free_memory(memory, None);
+            raw_device.destroy_image(image, None);
+            return None;
+        }
 
-            let Ok(dup_fd) = rustix::io::dup(&plane_fds[0]) else {
-                raw_device.destroy_image(image, None);
-                return None;
-            };
-            let raw_dup_fd = dup_fd.into_raw_fd();
+        let hal_desc = wgpu::hal::TextureDescriptor {
+            label: Some("dmabuf-preview"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu_format,
+            usage: wgpu::TextureUses::RESOURCE,
+            memory_flags: wgpu::hal::MemoryFlags::empty(),
+            view_formats: vec![],
+        };
 
-            let mut import_info = vk::ImportMemoryFdInfoKHR::default()
-                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-                .fd(raw_dup_fd);
-            let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
-            let alloc_info = vk::MemoryAllocateInfo::default()
-                .allocation_size(mem_reqs.size)
-                .memory_type_index(mem_type_index)
-                .push_next(&mut import_info)
-                .push_next(&mut dedicated_info);
+        let drop_dev = raw_device.clone();
+        let drop_cb: wgpu::hal::DropCallback = Box::new(move || {
+            drop_dev.destroy_image(image, None);
+            drop_dev.free_memory(memory, None);
+        });
 
-            let memory = match raw_device.allocate_memory(&alloc_info, None) {
-                Ok(mem) => mem,
-                Err(_) => {
-                    // Vulkan only takes ownership of raw_dup_fd on success.
-                    drop(OwnedFd::from_raw_fd(raw_dup_fd));
-                    raw_device.destroy_image(image, None);
-                    return None;
-                }
-            };
-
-            if raw_device.bind_image_memory(image, memory, 0).is_err() {
-                raw_device.free_memory(memory, None);
-                raw_device.destroy_image(image, None);
-                return None;
-            }
-
-            let hal_desc = wgpu::hal::TextureDescriptor {
-                label: Some("dmabuf-preview"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu_format,
-                usage: wgpu::hal::TextureUses::RESOURCE,
-                memory_flags: wgpu::hal::MemoryFlags::empty(),
-                view_formats: vec![],
-            };
-
-            let drop_dev = raw_device.clone();
-            let drop_cb: wgpu::hal::DropCallback = Box::new(move || {
-                drop_dev.destroy_image(image, None);
-                drop_dev.free_memory(memory, None);
-            });
-
-            Some(wgpu::hal::vulkan::Device::texture_from_raw(
-                image,
-                &hal_desc,
-                Some(drop_cb),
-            ))
-        })
-    }?;
+        hal_dev.texture_from_raw(
+            image,
+            &hal_desc,
+            Some(drop_cb),
+            wgpu::hal::vulkan::TextureMemory::External,
+        )
+    };
 
     let wgpu_desc = wgpu::TextureDescriptor {
         label: Some("dmabuf-preview"),

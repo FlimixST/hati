@@ -1,5 +1,5 @@
-//! Complete 3D scene engine over `mani-scene`, `mani-render`, `mani-anim`, `mani-physics`,
-//! and `mani-mmd`, with per-scene `PostProcessStack`, IBL, and wired `ParticlePass`.
+//! Complete 3D scene engine over `mani::render3d` (`myth_render`), `mani::scene` (`myth_scene`),
+//! `mani::anim` (`myth_animation` + `myth_assets`), `mani::physics`, and `mani::mmd`.
 
 pub mod camera;
 pub mod lighting;
@@ -10,28 +10,27 @@ pub mod physics;
 pub mod post;
 
 use std::collections::HashMap;
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3, Vec4};
 use hati_core::Waker;
-use mani::anim::{
-    AlphaMode, AnimationClip, AnimationPlayer, LoadedGltf, PlaybackMode, Pose, Skeleton,
-};
+use mani::anim::{AssetServer, LoopMode, Prefab, SceneExt};
 use mani::audio::{AudioBus, AudioEngine, PlayOptions, VoiceHandle};
-use mani::core::{ColorSpace, Handle, ImageData, LinearColor, Transform};
-use mani::gpu::{
-    BlendMode, GpuContext, GpuTexture, MsaaSamples, RenderTarget, RenderTargetDesc, TextureId,
-};
-use mani::mmd::{LoadedPmx, MmdError, MmdShaders, MmdSkinKind, register_mmd_shaders};
+use mani::core::{LinearColor, Transform};
+use mani::gpu::{GpuContext, MsaaSamples};
+use mani::mmd::{MmdError, MmdModel, SHADER_MMD_TOON, WGSL_MMD_TOON_BODY};
 use mani::physics::PhysicsError;
-use mani::render3d::{
-    BuiltinShaders, CascadeConfig, DrawItem, GpuMaterial, GpuMesh, IblBaker, MaterialStore,
-    MeshStore, PbrMaterial, RenderError, Renderer3D, SceneFrame, register_builtin_3d_shaders,
+use mani::render3d::myth_render::renderer::FrameTime;
+use mani::render3d::myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
+use mani::render3d::myth_resources::texture::Texture;
+use mani::render3d::myth_resources::{
+    AntiAliasingMode, GeometryHandle, Input, Material, MaterialHandle, Mesh, PhysicalMaterial,
+    Ray3, TextureHandle,
 };
-use mani::shader::{DynamicMaterial, ShaderId, ShaderRegistry};
+use mani::render3d::{RenderError, Renderer3D, RendererSettings, ShaderTemplateMode};
+use mani::scene::{NodeHandle, Scene, SceneRaycastOptions};
 use slotmap::{SlotMap, new_key_type};
 use thiserror::Error;
 
@@ -82,50 +81,47 @@ pub enum SceneError {
     TextureLoad(String),
 }
 
-/// Optional skeletal animation state for non-MMD skinned glTF nodes.
-#[derive(Debug)]
+/// Animation playback handle for an instantiated glTF prefab backed by `myth_animation::AnimationMixer`.
+#[derive(Debug, Clone)]
 pub struct SkinnedRig {
-    pub skeleton: Skeleton,
-    pub pose: Pose,
-    pub player: AnimationPlayer,
-    pub clips: Vec<AnimationClip>,
+    pub myth_root: NodeHandle,
+    pub clips: Vec<String>,
 }
 
-/// Transformable node in a [`SceneInstance`] graph.
+/// Transformable node in a [`SceneInstance`] graph, mirrored to a `myth_scene::NodeHandle`.
 #[derive(Debug)]
 pub struct SceneNode {
     pub name: String,
+    pub myth_handle: NodeHandle,
     pub parent: Option<NodeId>,
     pub transform: Transform,
     pub visible: bool,
     pub cast_shadows: bool,
     pub tint: LinearColor,
-    pub mesh: Option<Handle<GpuMesh>>,
-    pub materials: Vec<Handle<GpuMaterial>>,
-    pub pbr_materials: Vec<PbrMaterial>,
+    pub geometry: Option<GeometryHandle>,
+    pub materials: Vec<MaterialHandle>,
     pub skinned: Option<SkinnedRig>,
 }
 
 impl SceneNode {
-    fn new(name: impl Into<String>) -> Self {
+    fn new(name: impl Into<String>, myth_handle: NodeHandle) -> Self {
         Self {
             name: name.into(),
+            myth_handle,
             parent: None,
             transform: Transform::IDENTITY,
             visible: true,
             cast_shadows: true,
             tint: LinearColor::WHITE,
-            mesh: None,
+            geometry: None,
             materials: Vec::new(),
-            pbr_materials: Vec::new(),
             skinned: None,
         }
     }
 }
 
-/// Independent 3D scene owning its own `Renderer3D`, `PostProcessStack`, `IblEnv`,
-/// `ParticlePass`, camera, lighting, physics world, and node graph.
-#[derive(Debug)]
+/// Independent 3D scene owning its own `Renderer3D`, `myth_scene::Scene`, camera, lighting,
+/// post-processing state, particles, physics world, and node graph.
 pub struct SceneInstance {
     pub camera: SceneCamera,
     pub lighting: SceneLighting,
@@ -134,11 +130,11 @@ pub struct SceneInstance {
     pub physics: ScenePhysics,
     pub nodes: SlotMap<NodeId, SceneNode>,
     pub mmd_rigs: HashMap<NodeId, MmdCharacter>,
-    owned_meshes: Vec<Handle<GpuMesh>>,
-    owned_materials: Vec<Handle<GpuMaterial>>,
-    owned_textures: Vec<TextureId>,
+    myth_to_node: HashMap<NodeHandle, NodeId>,
+    myth_scene: Scene,
     renderer: Renderer3D,
-    render_target: Option<RenderTarget>,
+    headless_view: Option<wgpu::TextureView>,
+    empty_input: Input,
     audio: Option<AudioEngine>,
     music_voice: Option<VoiceHandle>,
     music_started_at: Option<Instant>,
@@ -152,32 +148,52 @@ pub struct SceneInstance {
     next_frame_at: Option<Instant>,
     last_render_at: Option<Instant>,
     time_sec: f32,
+    last_dt_sec: f32,
+    frame_count: u64,
     fps_ema: f32,
 }
 
+impl std::fmt::Debug for SceneInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SceneInstance")
+            .field("node_count", &self.nodes.len())
+            .field("mmd_rig_count", &self.mmd_rigs.len())
+            .field("paused", &self.paused)
+            .field("shadows_enabled", &self.shadows_enabled)
+            .field("msaa", &self.msaa)
+            .field("time_sec", &self.time_sec)
+            .field("fps_ema", &self.fps_ema)
+            .finish()
+    }
+}
+
 impl SceneInstance {
-    fn new(
-        ctx: &GpuContext,
-        shaders: &mut ShaderRegistry,
-        builtin: &BuiltinShaders,
-    ) -> Result<Self, SceneError> {
-        let mut renderer = Renderer3D::new(ctx, shaders, CascadeConfig::default())?;
-        let particles = SceneParticles::new();
-        renderer.add_pass(particles.create_render_pass_node(builtin.particle_3d));
+    fn new(ctx: &GpuContext) -> Result<Self, SceneError> {
+        let post = ScenePostState::default();
+        let settings = post.renderer_settings();
+        let mut renderer = Renderer3D::from_gpu_context(ctx, 1, 1, SCENE_FORMAT, settings)?;
+        renderer.register_shader_template_with_mode(
+            SHADER_MMD_TOON,
+            WGSL_MMD_TOON_BODY,
+            ShaderTemplateMode::MaterialBody,
+        )?;
+        let headless_view = renderer
+            .headless_texture()
+            .map(|tex| tex.create_view(&wgpu::TextureViewDescriptor::default()));
 
         Ok(Self {
             camera: SceneCamera::default(),
             lighting: SceneLighting::default(),
-            post: ScenePostState::default(),
-            particles,
+            post,
+            particles: SceneParticles::new(),
             physics: ScenePhysics::new(),
             nodes: SlotMap::with_key(),
             mmd_rigs: HashMap::new(),
-            owned_meshes: Vec::new(),
-            owned_materials: Vec::new(),
-            owned_textures: Vec::new(),
+            myth_to_node: HashMap::new(),
+            myth_scene: Scene::new(),
             renderer,
-            render_target: None,
+            headless_view,
+            empty_input: Input::default(),
             audio: None,
             music_voice: None,
             music_started_at: None,
@@ -191,8 +207,19 @@ impl SceneInstance {
             next_frame_at: None,
             last_render_at: None,
             time_sec: 0.0,
+            last_dt_sec: 0.0,
+            frame_count: 0,
             fps_ema: 0.0,
         })
+    }
+
+    #[must_use]
+    pub fn myth_scene(&self) -> &Scene {
+        &self.myth_scene
+    }
+
+    pub fn myth_scene_mut(&mut self) -> &mut Scene {
+        &mut self.myth_scene
     }
 
     pub fn set_paused(&mut self, paused: bool) {
@@ -225,10 +252,12 @@ impl SceneInstance {
         self.next_frame_at = None;
     }
 
+    #[must_use]
     pub fn is_due(&self, now: Instant) -> bool {
         !self.paused && self.next_frame_at.is_none_or(|t| now >= t)
     }
 
+    #[must_use]
     pub fn next_frame_at(&self) -> Option<Instant> {
         if self.paused {
             None
@@ -264,13 +293,16 @@ impl SceneInstance {
 
     /// Sets or clears `node`'s parent, rejecting self-links and ancestor cycles.
     pub fn set_parent(&mut self, node: NodeId, parent: Option<NodeId>) -> bool {
-        if !self.nodes.contains_key(node) {
+        let Some(child_myth) = self.nodes.get(node).map(|n| n.myth_handle) else {
             return false;
-        }
-        if let Some(p) = parent {
-            if p == node || !self.nodes.contains_key(p) {
+        };
+        let parent_myth = if let Some(p) = parent {
+            if p == node {
                 return false;
             }
+            let Some(pm) = self.nodes.get(p).map(|n| n.myth_handle) else {
+                return false;
+            };
             let mut cur = Some(p);
             for _ in 0..64 {
                 let Some(id) = cur else {
@@ -281,12 +313,20 @@ impl SceneInstance {
                 }
                 cur = self.nodes.get(id).and_then(|n| n.parent);
             }
-        }
+            Some(pm)
+        } else {
+            None
+        };
+
         if let Some(entry) = self.nodes.get_mut(node) {
             entry.parent = parent;
-            return true;
         }
-        false
+        if let Some(pm) = parent_myth {
+            self.myth_scene.attach(child_myth, pm);
+        } else if let Some(n) = self.myth_scene.node_mut(child_myth) {
+            n.set_parent(None);
+        }
+        true
     }
 
     /// Loads and plays a background music track on this scene's audio engine.
@@ -346,31 +386,44 @@ impl SceneInstance {
         }
     }
 
+    #[must_use]
     pub fn time_sec(&self) -> f32 {
         self.time_sec
     }
 
+    #[must_use]
     pub fn fps(&self) -> f32 {
         self.fps_ema
     }
 
-    pub fn post_stack(&self) -> &mani::render3d::PostProcessStack {
-        self.renderer.post_stack()
-    }
-
     pub fn add_empty_node(&mut self, name: impl Into<String>) -> NodeId {
-        self.nodes.insert(SceneNode::new(name))
+        let name = name.into();
+        let myth_handle = self.myth_scene.create_node_with_name(&name);
+        self.myth_scene.push_root_node(myth_handle);
+        let id = self.nodes.insert(SceneNode::new(name, myth_handle));
+        self.myth_to_node.insert(myth_handle, id);
+        id
     }
 
     pub fn remove_node(&mut self, node: NodeId) -> bool {
         self.physics.remove_body(node);
-        self.mmd_rigs.remove(&node);
+        if let Some(mmd) = self.mmd_rigs.remove(&node) {
+            for sub in mmd.submesh_nodes {
+                self.myth_to_node.remove(&sub);
+            }
+        }
         for other in self.nodes.values_mut() {
             if other.parent == Some(node) {
                 other.parent = None;
             }
         }
-        self.nodes.remove(node).is_some()
+        if let Some(removed) = self.nodes.remove(node) {
+            self.myth_to_node.remove(&removed.myth_handle);
+            self.myth_scene.remove_node(removed.myth_handle);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_pos(&mut self, node: NodeId, pos: Vec3) -> bool {
@@ -378,7 +431,11 @@ impl SceneInstance {
             return false;
         };
         entry.transform.position = pos;
+        let myth_handle = entry.myth_handle;
         let transform = entry.transform;
+        if let Some(mn) = self.myth_scene.node_mut(myth_handle) {
+            mn.transform.position = pos;
+        }
         if self.physics.body_handle(node).is_some() {
             let _ = self.physics.set_transform(node, transform);
         }
@@ -390,7 +447,11 @@ impl SceneInstance {
             return false;
         };
         entry.transform.rotation = rot;
+        let myth_handle = entry.myth_handle;
         let transform = entry.transform;
+        if let Some(mn) = self.myth_scene.node_mut(myth_handle) {
+            mn.transform.rotation = rot;
+        }
         if self.physics.body_handle(node).is_some() {
             let _ = self.physics.set_transform(node, transform);
         }
@@ -402,6 +463,10 @@ impl SceneInstance {
             return false;
         };
         entry.transform.scale = scale;
+        let myth_handle = entry.myth_handle;
+        if let Some(mn) = self.myth_scene.node_mut(myth_handle) {
+            mn.transform.scale = scale;
+        }
         true
     }
 
@@ -418,6 +483,10 @@ impl SceneInstance {
             return false;
         };
         entry.visible = visible;
+        let myth_handle = entry.myth_handle;
+        if let Some(mn) = self.myth_scene.node_mut(myth_handle) {
+            mn.visible = visible;
+        }
         true
     }
 
@@ -426,26 +495,76 @@ impl SceneInstance {
             return false;
         };
         entry.cast_shadows = cast;
+        let myth_handle = entry.myth_handle;
+        if let Some(mesh) = self.myth_scene.mesh_mut(myth_handle) {
+            mesh.cast_shadows = cast && self.shadows_enabled;
+        }
         true
     }
 
+    #[must_use]
     pub fn get_pos(&self, node: NodeId) -> Option<Vec3> {
         self.nodes.get(node).map(|n| n.transform.position)
     }
 
+    #[must_use]
     pub fn get_rot(&self, node: NodeId) -> Option<Quat> {
         self.nodes.get(node).map(|n| n.transform.rotation)
     }
 
+    #[must_use]
     pub fn get_scale(&self, node: NodeId) -> Option<Vec3> {
         self.nodes.get(node).map(|n| n.transform.scale)
     }
 
+    #[must_use]
     pub fn get_velocity(&self, node: NodeId) -> Option<Vec3> {
         self.physics.velocity(node)
     }
 
+    /// Plays a glTF animation clip by index on a node with a [`SkinnedRig`].
+    pub fn play_gltf_clip(&mut self, node: NodeId, clip_index: usize, looping: bool) -> bool {
+        let Some((myth_root, clip_name)) = self.nodes.get(node).and_then(|n| {
+            let rig = n.skinned.as_ref()?;
+            let name = rig.clips.get(clip_index)?.clone();
+            Some((rig.myth_root, name))
+        }) else {
+            return false;
+        };
+        let Some(mixer) = self.myth_scene.animation_mixers.get_mut(myth_root) else {
+            return false;
+        };
+        mixer.stop_all();
+        mixer.play(&clip_name);
+        if let Some(ctrl) = mixer.action(&clip_name) {
+            let mode = if looping {
+                LoopMode::Loop
+            } else {
+                LoopMode::Once
+            };
+            let _ = ctrl.set_loop_mode(mode);
+        }
+        true
+    }
+
+    /// Pauses or stops glTF animations on a node with a [`SkinnedRig`].
+    pub fn stop_gltf_anim(&mut self, node: NodeId) -> bool {
+        let Some(myth_root) = self
+            .nodes
+            .get(node)
+            .and_then(|n| n.skinned.as_ref().map(|r| r.myth_root))
+        else {
+            return false;
+        };
+        let Some(mixer) = self.myth_scene.animation_mixers.get_mut(myth_root) else {
+            return false;
+        };
+        mixer.stop_all();
+        true
+    }
+
     /// Computes world transform for `node`, walking up parent links with cycle protection.
+    #[must_use]
     pub fn world_matrix(&self, node: NodeId) -> Mat4 {
         let mut chain = Vec::with_capacity(8);
         let mut cur = Some(node);
@@ -466,109 +585,96 @@ impl SceneInstance {
         mat
     }
 
+    #[must_use]
     pub fn color_view(&self) -> Option<&wgpu::TextureView> {
-        self.render_target.as_ref().map(RenderTarget::color_view)
+        self.headless_view.as_ref()
+    }
+
+    /// Registers a custom WGSL shader template on this scene's renderer.
+    ///
+    /// # Errors
+    /// Returns [`SceneError::Render`] if `name` is empty.
+    pub fn register_shader_template(
+        &mut self,
+        name: &str,
+        source: &str,
+        mode: ShaderTemplateMode,
+    ) -> Result<(), SceneError> {
+        self.renderer
+            .register_shader_template_with_mode(name, source, mode)?;
+        Ok(())
+    }
+
+    /// Updates dynamic [`RendererSettings`] on this scene's renderer.
+    pub fn update_renderer_settings(&mut self, settings: RendererSettings) {
+        self.renderer.update_settings(settings);
+    }
+
+    fn resolve_node_for_myth_handle(&self, mut handle: NodeHandle) -> Option<NodeId> {
+        for _ in 0..64 {
+            if let Some(&id) = self.myth_to_node.get(&handle) {
+                return Some(id);
+            }
+            handle = self.myth_scene.node(handle)?.parent()?;
+        }
+        None
     }
 }
 
-/// Shared GPU asset store and multi-scene coordinator.
+/// Shared asset server and multi-scene coordinator.
 pub struct SceneManager {
-    builtin_shaders: BuiltinShaders,
-    mmd_shaders: MmdShaders,
-    ibl_baker: IblBaker,
-    meshes: MeshStore,
-    materials: MaterialStore,
-    texture_cache: HashMap<PathBuf, TextureId>,
+    assets: Arc<AssetServer>,
+    texture_cache: HashMap<PathBuf, TextureHandle>,
     scenes: SlotMap<SceneId, SceneInstance>,
     async_loader: AsyncModelLoader,
 }
 
-impl SceneManager {
-    /// Initializes shared 3D shader modules, `IblBaker`, `MeshStore`, and `MaterialStore`.
-    ///
-    /// # Errors
-    /// Returns [`SceneError`] if built-in shaders or GPU resources fail to initialize.
-    pub fn new(
-        ctx: &GpuContext,
-        shaders: &mut ShaderRegistry,
-        waker: Waker,
-    ) -> Result<Self, SceneError> {
-        let builtin_shaders = register_builtin_3d_shaders(shaders);
-        let mmd_shaders = register_mmd_shaders(shaders);
-        let ibl_baker = IblBaker::new(ctx, shaders, &builtin_shaders)?;
-        let meshes = MeshStore::new();
-        let materials = MaterialStore::new(ctx, builtin_shaders.pbr)?;
+impl std::fmt::Debug for SceneManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SceneManager")
+            .field("scene_count", &self.scenes.len())
+            .field("cached_textures", &self.texture_cache.len())
+            .finish()
+    }
+}
 
-        Ok(Self {
-            builtin_shaders,
-            mmd_shaders,
-            ibl_baker,
-            meshes,
-            materials,
+impl SceneManager {
+    /// Initializes a multi-scene manager backed by a shared `myth_assets::AssetServer`.
+    #[must_use]
+    pub fn new(waker: Waker) -> Self {
+        let assets = Arc::new(AssetServer::new());
+        let async_loader = AsyncModelLoader::new(waker, Arc::clone(&assets));
+        Self {
+            assets,
             texture_cache: HashMap::new(),
             scenes: SlotMap::with_key(),
-            async_loader: AsyncModelLoader::new(waker),
-        })
+            async_loader,
+        }
     }
 
-    pub fn builtin_shaders(&self) -> BuiltinShaders {
-        self.builtin_shaders
+    #[must_use]
+    pub fn assets(&self) -> &Arc<AssetServer> {
+        &self.assets
     }
 
-    pub fn mmd_shaders(&self) -> MmdShaders {
-        self.mmd_shaders
-    }
-
-    pub fn meshes(&self) -> &MeshStore {
-        &self.meshes
-    }
-
-    pub fn meshes_mut(&mut self) -> &mut MeshStore {
-        &mut self.meshes
-    }
-
-    pub fn materials(&self) -> &MaterialStore {
-        &self.materials
-    }
-
-    pub fn materials_mut(&mut self) -> &mut MaterialStore {
-        &mut self.materials
-    }
-
-    /// Creates a new isolated [`SceneInstance`] with its own `PostProcessStack`, IBL, and `ParticlePass`.
+    /// Creates a new isolated [`SceneInstance`] sharing `ctx`'s WebGPU device and queue.
     ///
     /// # Errors
     /// Returns [`SceneError`] if the scene's `Renderer3D` fails to initialize.
-    pub fn create_scene(
-        &mut self,
-        ctx: &GpuContext,
-        shaders: &mut ShaderRegistry,
-    ) -> Result<SceneId, SceneError> {
-        let instance = SceneInstance::new(ctx, shaders, &self.builtin_shaders)?;
+    pub fn create_scene(&mut self, ctx: &GpuContext) -> Result<SceneId, SceneError> {
+        let instance = SceneInstance::new(ctx)?;
         Ok(self.scenes.insert(instance))
     }
 
     pub fn destroy_scene(&mut self, id: SceneId) -> bool {
-        let Some(scene) = self.scenes.remove(id) else {
-            return false;
-        };
-        for mesh in scene.owned_meshes {
-            let _ = self.meshes.remove(mesh);
-        }
-        for mat in scene.owned_materials {
-            let _ = self.materials.remove(mat);
-        }
-        for tex in scene.owned_textures {
-            let _ = self.materials.remove_texture(tex);
-        }
+        let removed = self.scenes.remove(id).is_some();
         if self.scenes.is_empty() {
-            for (_, tex) in self.texture_cache.drain() {
-                let _ = self.materials.remove_texture(tex);
-            }
+            self.texture_cache.clear();
         }
-        true
+        removed
     }
 
+    #[must_use]
     pub fn scene(&self, id: SceneId) -> Option<&SceneInstance> {
         self.scenes.get(id)
     }
@@ -577,17 +683,13 @@ impl SceneManager {
         self.scenes.get_mut(id)
     }
 
-    /// Loads an image file as an sRGB GPU texture, reusing cached textures by path.
+    /// Loads an image file as an sRGB texture in `AssetServer`, reusing cached handles by path.
     ///
     /// # Errors
     /// Returns [`SceneError::TextureLoad`] if reading or decoding the image fails.
-    pub fn load_texture_srgb(
-        &mut self,
-        ctx: &GpuContext,
-        path: &Path,
-    ) -> Result<TextureId, SceneError> {
-        if let Some(&id) = self.texture_cache.get(path) {
-            return Ok(id);
+    pub fn load_texture_srgb(&mut self, path: &Path) -> Result<TextureHandle, SceneError> {
+        if let Some(&handle) = self.texture_cache.get(path) {
+            return Ok(handle);
         }
         let rgba = image::ImageReader::open(path)
             .map_err(|e| SceneError::TextureLoad(format!("{}: {e}", path.display())))?
@@ -597,15 +699,24 @@ impl SceneManager {
             .map_err(|e| SceneError::TextureLoad(format!("{}: {e}", path.display())))?
             .to_rgba8();
         let (w, h) = rgba.dimensions();
-        let img = ImageData::from_rgba(w, h, rgba.into_raw())
-            .map_err(|e| SceneError::TextureLoad(e.to_string()))?;
-        let gpu_tex = GpuTexture::from_image(ctx, &img, ColorSpace::Srgb, true, None)?;
-        let id = self.materials.register_texture(Arc::new(gpu_tex));
-        self.texture_cache.insert(path.to_path_buf(), id);
-        Ok(id)
+        let img = Image::new(
+            w,
+            h,
+            1,
+            ImageDimension::D2,
+            PixelFormat::Rgba8Unorm,
+            Some(rgba.into_raw()),
+        );
+        let img_handle = self.assets.images.add(img);
+        let mut tex = Texture::new_2d(path.to_str(), img_handle);
+        tex.color_space = ColorSpace::Srgb;
+        let handle = self.assets.textures.add(tex);
+        self.texture_cache.insert(path.to_path_buf(), handle);
+        Ok(handle)
     }
 
     /// Picks the closest visible mesh node intersected by a screen-space ray at `(x, y)` in `(w, h)`.
+    #[must_use]
     pub fn pick_node(
         &self,
         scene_id: SceneId,
@@ -617,143 +728,124 @@ impl SceneManager {
         let scene = self.scenes.get(scene_id)?;
         let w = width.max(1.0);
         let h = height.max(1.0);
-        let cam = scene.camera.to_render_camera(w as u32, h as u32);
-        let inv_vp = (cam.proj * cam.view).inverse();
+        let view = scene.camera.view_matrix();
+        let proj = scene.camera.proj_matrix(w as u32, h as u32);
+        let inv_vp = (proj * view).inverse();
         let ndc_x = (x / w) * 2.0 - 1.0;
         let ndc_y = 1.0 - (y / h) * 2.0;
-        let near_h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
-        let far_h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let near_h = inv_vp * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let far_h = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
         if near_h.w.abs() <= 1e-6 || far_h.w.abs() <= 1e-6 {
             return None;
         }
         let origin = near_h.truncate() / near_h.w;
         let far_pt = far_h.truncate() / far_h.w;
         let dir = (far_pt - origin).try_normalize()?;
+        let ray = Ray3::new(origin, dir)?;
 
-        let mut best: Option<(NodeId, f32)> = None;
-        for (node_id, node) in &scene.nodes {
-            if !node.visible {
-                continue;
-            }
-            let Some(mesh_handle) = node.mesh else {
-                continue;
-            };
-            let Some(gpu_mesh) = self.meshes.get(mesh_handle) else {
-                continue;
-            };
-            let bs = gpu_mesh.bounding_sphere();
-            let world = scene.world_matrix(node_id);
-            let center = world.transform_point3(bs.center);
-            let sx = world.x_axis.truncate().length();
-            let sy = world.y_axis.truncate().length();
-            let sz = world.z_axis.truncate().length();
-            let radius = (bs.radius * sx.max(sy).max(sz)).max(0.05);
-
-            let oc = origin - center;
-            let b = oc.dot(dir);
-            let c = oc.dot(oc) - radius * radius;
-            let disc = b * b - c;
-            if disc < 0.0 {
-                continue;
-            }
-            let sqrt_d = disc.sqrt();
-            let t = if -b - sqrt_d >= 0.0 {
-                -b - sqrt_d
-            } else if -b + sqrt_d >= 0.0 {
-                -b + sqrt_d
-            } else {
-                continue;
-            };
-            if best.is_none_or(|(_, best_t)| t < best_t) {
-                best = Some((node_id, t));
-            }
-        }
-        best.map(|(id, _)| id)
+        let outcome =
+            scene
+                .myth_scene
+                .raycast(ray, self.assets.as_ref(), SceneRaycastOptions::default());
+        let hit = outcome.hit?;
+        scene.resolve_node_for_myth_handle(hit.node)
     }
 
     /// Creates a primitive mesh node (`Box`, `Plane`, `Sphere`, or `Cylinder`) in `scene_id`.
     ///
     /// # Errors
-    /// Returns [`SceneError`] if `scene_id` is invalid or GPU upload fails.
+    /// Returns [`SceneError::SceneNotFound`] if `scene_id` is invalid.
     pub fn add_primitive(
         &mut self,
-        ctx: &GpuContext,
         scene_id: SceneId,
         name: impl Into<String>,
         kind: PrimitiveKind,
-        material: &PbrMaterial,
+        material: PhysicalMaterial,
     ) -> Result<NodeId, SceneError> {
-        let mesh_data = kind.build_mesh();
-        let mesh_handle = self.meshes.upload(ctx, &mesh_data)?;
-        let mat_handle = self.materials.insert_pbr(ctx, material)?;
+        let geom = kind.build_geometry();
+        let geom_handle = self.assets.geometries.add(geom);
+        let mat_handle = self.assets.materials.add(Material::from(material));
+
         let scene = self
             .scenes
             .get_mut(scene_id)
             .ok_or(SceneError::SceneNotFound)?;
-        scene.owned_meshes.push(mesh_handle);
-        scene.owned_materials.push(mat_handle);
-        let mut node = SceneNode::new(name);
-        node.mesh = Some(mesh_handle);
+        let name_str = name.into();
+        let mut mesh = Mesh::new(geom_handle, mat_handle);
+        mesh.cast_shadows = scene.shadows_enabled;
+        let myth_handle = scene.myth_scene.add_mesh(mesh);
+        scene.myth_scene.set_name(myth_handle, &name_str);
+
+        let mut node = SceneNode::new(name_str, myth_handle);
+        node.geometry = Some(geom_handle);
         node.materials.push(mat_handle);
-        node.pbr_materials.push(material.clone());
-        Ok(scene.nodes.insert(node))
+        let id = scene.nodes.insert(node);
+        scene.myth_to_node.insert(myth_handle, id);
+        Ok(id)
     }
 
-    /// Creates a node sharing `proto`'s GPU mesh (and materials when `material` is `None`).
+    /// Creates a node sharing `proto`'s geometry (and material when `material` is `None`).
     ///
     /// # Errors
-    /// Returns [`SceneError`] if the scene or prototype node is missing, or material upload fails.
+    /// Returns [`SceneError`] if the scene or prototype node is missing.
     pub fn add_instance(
         &mut self,
-        ctx: &GpuContext,
         scene_id: SceneId,
         proto: NodeId,
-        material: Option<&PbrMaterial>,
+        material: Option<PhysicalMaterial>,
     ) -> Result<NodeId, SceneError> {
-        let (mesh, proto_mats, proto_pbrs, proto_name, cast_shadows) = {
+        let (geom_handle, proto_mats, proto_name, cast_shadows) = {
             let scene = self.scenes.get(scene_id).ok_or(SceneError::SceneNotFound)?;
             let src = scene.nodes.get(proto).ok_or(SceneError::NodeNotFound)?;
             (
-                src.mesh,
+                src.geometry,
                 src.materials.clone(),
-                src.pbr_materials.clone(),
                 src.name.clone(),
                 src.cast_shadows,
             )
         };
-        let (materials, pbr_materials, new_mat) = if let Some(pbr) = material {
-            let handle = self.materials.insert_pbr(ctx, pbr)?;
-            (vec![handle], vec![pbr.clone()], Some(handle))
+        let materials = if let Some(pbr) = material {
+            vec![self.assets.materials.add(Material::from(pbr))]
         } else {
-            (proto_mats, proto_pbrs, None)
+            proto_mats
         };
+
         let scene = self
             .scenes
             .get_mut(scene_id)
             .ok_or(SceneError::SceneNotFound)?;
-        if let Some(handle) = new_mat {
-            scene.owned_materials.push(handle);
-        }
-        let mut node = SceneNode::new(proto_name);
-        node.mesh = mesh;
+        let myth_handle = if let (Some(gh), Some(&mh)) = (geom_handle, materials.first()) {
+            let mut mesh = Mesh::new(gh, mh);
+            mesh.cast_shadows = cast_shadows && scene.shadows_enabled;
+            let h = scene.myth_scene.add_mesh(mesh);
+            scene.myth_scene.set_name(h, &proto_name);
+            h
+        } else {
+            let h = scene.myth_scene.create_node_with_name(&proto_name);
+            scene.myth_scene.push_root_node(h);
+            h
+        };
+
+        let mut node = SceneNode::new(proto_name, myth_handle);
+        node.geometry = geom_handle;
         node.materials = materials;
-        node.pbr_materials = pbr_materials;
         node.cast_shadows = cast_shadows;
-        Ok(scene.nodes.insert(node))
+        let id = scene.nodes.insert(node);
+        scene.myth_to_node.insert(myth_handle, id);
+        Ok(id)
     }
 
     /// Synchronously loads a `.gltf`, `.glb`, or `.pmx` model into `scene_id`.
     ///
     /// # Errors
-    /// Returns [`SceneError`] if loading or GPU upload fails.
+    /// Returns [`SceneError`] if loading or instantiation fails.
     pub fn load_model(
         &mut self,
-        ctx: &GpuContext,
         scene_id: SceneId,
         path: impl AsRef<Path>,
     ) -> Result<Vec<NodeId>, SceneError> {
-        let loaded = load_model_sync(path)?;
-        self.instantiate_loaded_model(ctx, scene_id, loaded)
+        let loaded = load_model_sync(path, Arc::clone(&self.assets))?;
+        self.instantiate_loaded_model(scene_id, loaded)
     }
 
     /// Queues an off-thread model load (`model_async`) and returns a correlation ID.
@@ -769,36 +861,34 @@ impl SceneManager {
         self.async_loader.drain_completed(out);
     }
 
-    /// Uploads a decoded [`LoadedModel`] into `scene_id` and returns the created node IDs.
+    /// Instantiates a decoded [`LoadedModel`] into `scene_id` and returns the created node IDs.
     ///
     /// # Errors
-    /// Returns [`SceneError`] if `scene_id` is missing or GPU upload fails.
+    /// Returns [`SceneError`] if `scene_id` is missing or instantiation fails.
     pub fn instantiate_loaded_model(
         &mut self,
-        ctx: &GpuContext,
         scene_id: SceneId,
         loaded: LoadedModel,
     ) -> Result<Vec<NodeId>, SceneError> {
         match loaded {
-            LoadedModel::Gltf(gltf) => self.instantiate_gltf(ctx, scene_id, *gltf),
-            LoadedModel::Pmx(pmx) => {
-                let node = self.instantiate_pmx(ctx, scene_id, *pmx)?;
+            LoadedModel::Gltf(prefab) => self.instantiate_gltf(scene_id, &prefab),
+            LoadedModel::Pmx { model, base_dir } => {
+                let node = self.instantiate_pmx(scene_id, model, &base_dir)?;
                 Ok(vec![node])
             }
         }
     }
 
-    /// Updates a node's PBR material parameters on the GPU.
+    /// Replaces a node's PBR material at `slot` with `material`.
     ///
     /// # Errors
-    /// Returns [`SceneError`] if the scene, node, or material slot is missing.
+    /// Returns [`SceneError`] if the scene or node is missing.
     pub fn set_node_material(
         &mut self,
-        ctx: &GpuContext,
         scene_id: SceneId,
         node_id: NodeId,
         slot: usize,
-        material: &PbrMaterial,
+        material: PhysicalMaterial,
     ) -> Result<(), SceneError> {
         let scene = self
             .scenes
@@ -808,43 +898,39 @@ impl SceneManager {
             .nodes
             .get_mut(node_id)
             .ok_or(SceneError::NodeNotFound)?;
-        if let Some(&existing) = node.materials.get(slot) {
-            self.materials.update_pbr(ctx, existing, material)?;
+        let myth_handle = node.myth_handle;
+        let mat_handle = if let Some(&existing) = node.materials.get(slot) {
+            self.assets
+                .materials
+                .update(existing, Material::from(material));
+            existing
         } else {
-            let handle = self.materials.insert_pbr(ctx, material)?;
+            let handle = self.assets.materials.add(Material::from(material));
             if node.materials.len() <= slot {
                 node.materials.resize(slot + 1, handle);
             }
             node.materials[slot] = handle;
-            scene.owned_materials.push(handle);
+            handle
+        };
+        if slot == 0
+            && let Some(mesh) = scene.myth_scene.mesh_mut(myth_handle)
+        {
+            mesh.material = mat_handle;
         }
-        if node.pbr_materials.len() <= slot {
-            node.pbr_materials.resize(slot + 1, PbrMaterial::default());
-        }
-        node.pbr_materials[slot] = material.clone();
         Ok(())
     }
 
-    /// Assigns a custom WGSL shader material (or resets to default PBR when `shader_id` is `None`).
+    /// Replaces a node's material at `slot` with any `myth_resources::Material`.
     ///
     /// # Errors
-    /// Returns [`SceneError`] if the scene/node is missing or shader compilation/reflection fails.
-    pub fn set_node_custom_shader(
+    /// Returns [`SceneError`] if the scene or node is missing.
+    pub fn set_node_custom_material(
         &mut self,
-        ctx: &GpuContext,
-        shaders: &ShaderRegistry,
         scene_id: SceneId,
         node_id: NodeId,
         slot: usize,
-        shader_id: Option<ShaderId>,
+        material: Material,
     ) -> Result<(), SceneError> {
-        let handle = match shader_id {
-            Some(sid) => {
-                let dyn_mat = DynamicMaterial::new(sid);
-                self.materials.insert_custom(ctx, shaders, &dyn_mat)?
-            }
-            None => self.materials.insert_pbr(ctx, &PbrMaterial::default())?,
-        };
         let scene = self
             .scenes
             .get_mut(scene_id)
@@ -853,18 +939,24 @@ impl SceneManager {
             .nodes
             .get_mut(node_id)
             .ok_or(SceneError::NodeNotFound)?;
+        let myth_handle = node.myth_handle;
+        let handle = self.assets.materials.add(material);
         if node.materials.len() <= slot {
             node.materials.resize(slot + 1, handle);
         }
         node.materials[slot] = handle;
-        scene.owned_materials.push(handle);
+        if slot == 0
+            && let Some(mesh) = scene.myth_scene.mesh_mut(myth_handle)
+        {
+            mesh.material = handle;
+        }
         Ok(())
     }
 
     /// Enables PMX rigid-body and joint physics for an MMD character node.
     ///
     /// # Errors
-    /// Returns [`SceneError`] if the scene is missing or physics rig spawning fails.
+    /// Returns [`SceneError`] if the scene is missing or Bullet physics initialization fails.
     pub fn enable_mmd_physics(
         &mut self,
         scene_id: SceneId,
@@ -874,12 +966,8 @@ impl SceneManager {
             .scenes
             .get_mut(scene_id)
             .ok_or(SceneError::SceneNotFound)?;
-        let model_world = scene.world_matrix(node_id);
-        let SceneInstance {
-            mmd_rigs, physics, ..
-        } = scene;
-        if let Some(mmd) = mmd_rigs.get_mut(&node_id) {
-            mmd.enable_physics(physics, node_id, model_world)?;
+        if let Some(mmd) = scene.mmd_rigs.get_mut(&node_id) {
+            mmd.enable_physics()?;
         }
         Ok(())
     }
@@ -887,13 +975,9 @@ impl SceneManager {
     /// Advances camera tracks, physics, particles, glTF animations, and MMD rigs for `scene_id`.
     ///
     /// # Errors
-    /// Returns [`SceneError`] if `scene_id` is missing or bone/material GPU updates fail.
-    pub fn update_scene(
-        &mut self,
-        ctx: &GpuContext,
-        scene_id: SceneId,
-        dt_sec: f32,
-    ) -> Result<(), SceneError> {
+    /// Returns [`SceneError`] if `scene_id` is missing or MMD physics stepping fails.
+    pub fn update_scene(&mut self, scene_id: SceneId, dt_sec: f32) -> Result<(), SceneError> {
+        self.assets.process_loading_events();
         let scene = self
             .scenes
             .get_mut(scene_id)
@@ -901,9 +985,13 @@ impl SceneManager {
         if scene.paused {
             return Ok(());
         }
-        if dt_sec.is_finite() && dt_sec > 0.0 {
-            scene.time_sec += dt_sec;
-        }
+        let safe_dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec
+        } else {
+            0.0
+        };
+        scene.time_sec += safe_dt;
+        scene.last_dt_sec = safe_dt;
 
         let master_t = scene.master_music_time();
         if let Some(mt) = master_t
@@ -911,116 +999,47 @@ impl SceneManager {
         {
             scene.camera.set_vmd_time(mt);
         } else {
-            scene.camera.update(dt_sec);
+            scene.camera.update(safe_dt);
         }
-        scene.particles.update(dt_sec);
+        scene.particles.update(safe_dt);
         if let Some(ref mut audio) = scene.audio {
             audio.update();
         }
 
-        for (node_id, transform) in scene.physics.step(dt_sec) {
+        for (node_id, transform) in scene.physics.step(safe_dt) {
             if let Some(node) = scene.nodes.get_mut(node_id) {
                 node.transform = transform;
+                if let Some(mn) = scene.myth_scene.node_mut(node.myth_handle) {
+                    mn.transform.position = transform.position;
+                    mn.transform.rotation = transform.rotation;
+                    mn.transform.scale = transform.scale;
+                }
             }
         }
 
-        let mmd_worlds: Vec<(NodeId, Mat4)> = scene
-            .mmd_rigs
-            .keys()
-            .copied()
-            .map(|nid| (nid, scene.world_matrix(nid)))
-            .collect();
+        // Advance glTF animation mixers and transforms in myth_scene.
+        scene.myth_scene.update(&scene.empty_input, safe_dt);
 
         let sun_dir = scene.lighting.sun.direction;
         let SceneInstance {
             mmd_rigs,
-            physics,
-            nodes,
+            myth_scene,
             ..
         } = scene;
-        for &(node_id, model_world) in &mmd_worlds {
-            let Some(mmd) = mmd_rigs.get_mut(&node_id) else {
-                continue;
-            };
-            let use_cpu_mmd_skinning = mmd.use_cpu_mmd_skinning;
-            let skin_matrices =
-                mmd.update(dt_sec, master_t, physics, node_id, model_world, sun_dir);
-            if let Some(node) = nodes.get_mut(node_id) {
-                if let Some(mesh_handle) = node.mesh {
-                    if use_cpu_mmd_skinning {
-                        if mmd.take_vertices_updated() {
-                            self.meshes
-                                .update_vertices(ctx, mesh_handle, &mmd.skinned_vertices)?;
-                        }
-                    } else {
-                        if !skin_matrices.is_empty() {
-                            self.meshes.update_bones(ctx, mesh_handle, skin_matrices)?;
-                        }
-                        if mmd.take_vertices_updated() {
-                            self.meshes
-                                .update_vertices(ctx, mesh_handle, &mmd.morphed_vertices)?;
-                        }
-                    }
-                }
-                if let Some(vis) = mmd.show_ik_visible {
-                    node.visible = vis;
-                }
-                if mmd.take_materials_updated() {
-                    for (idx, &mat_handle) in node.materials.iter().enumerate() {
-                        if let Some(ov) = mmd.material_overrides.get(idx) {
-                            let mut pbr = node.pbr_materials.get(idx).cloned().unwrap_or_default();
-                            pbr.base_color = LinearColor::new(
-                                ov.diffuse[0],
-                                ov.diffuse[1],
-                                ov.diffuse[2],
-                                ov.diffuse[3],
-                            );
-                            pbr.blend_mode = if ov.diffuse[3] < 0.999 {
-                                BlendMode::AlphaStraight
-                            } else {
-                                BlendMode::Opaque
-                            };
-                            pbr.double_sided =
-                                mmd.base_materials.get(idx).is_some_and(|m| m.double_sided);
-                            let _ = self.materials.update_pbr(ctx, mat_handle, &pbr);
-                            if let Some(slot) = node.pbr_materials.get_mut(idx) {
-                                *slot = pbr;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        for node in scene.nodes.values_mut() {
-            if let Some(ref mut skinned) = node.skinned {
-                if dt_sec.is_finite() && dt_sec > 0.0 {
-                    skinned.player.update(dt_sec, &skinned.clips);
-                }
-                skinned
-                    .player
-                    .evaluate(&skinned.clips, &skinned.skeleton, &mut skinned.pose, None);
-                skinned.pose.compute_matrices(&skinned.skeleton);
-                if let Some(mesh_handle) = node.mesh {
-                    let mats = skinned.pose.skin_matrices();
-                    if !mats.is_empty() {
-                        self.meshes.update_bones(ctx, mesh_handle, mats)?;
-                    }
-                }
-            }
+        for mmd in mmd_rigs.values_mut() {
+            mmd.update(safe_dt, master_t, myth_scene, &self.assets, sun_dir)?;
         }
 
         Ok(())
     }
 
-    /// Renders `scene_id` into its internal `RenderTarget` at `(width, height)` and returns its color view.
+    /// Renders `scene_id` into its headless target at `(width, height)` and returns its texture view.
     ///
     /// # Errors
     /// Returns [`SceneError`] if dimensions are invalid, `scene_id` is missing, or rendering fails.
     pub fn render_scene(
         &mut self,
         ctx: &GpuContext,
-        shaders: &ShaderRegistry,
         scene_id: SceneId,
         width: u32,
         height: u32,
@@ -1036,381 +1055,152 @@ impl SceneManager {
             .ok_or(SceneError::SceneNotFound)?;
 
         let now = Instant::now();
-        let reuse_cached = scene.render_target.as_ref().is_some_and(|target| {
-            let desc = target.desc();
-            desc.width.get() == width && desc.height.get() == height && !scene.is_due(now)
-        });
+        let (cur_w, cur_h) = scene.renderer.size();
+        let reuse_cached = cur_w == width
+            && cur_h == height
+            && scene.headless_view.is_some()
+            && !scene.is_due(now);
         if reuse_cached {
             return scene
-                .render_target
+                .headless_view
                 .as_ref()
-                .map(RenderTarget::color_view)
                 .ok_or(SceneError::InvalidDimensions);
         }
 
-        scene
-            .lighting
-            .sync_ibl(ctx, &self.ibl_baker, &mut scene.renderer)?;
-
-        let camera = scene.camera.to_render_camera(width, height);
-        scene.post.sync_to_stack(
-            ctx,
-            &self.builtin_shaders,
-            scene.lighting.fog,
-            camera.near,
-            camera.far,
-            scene.renderer.post_stack_mut(),
-        );
-
-        // mani-render runs post-processing on a 1x HDR color target using target.depth_view(),
-        // so the render target must stay at 1x MSAA whenever any post effect is active.
-        let effective_msaa = if scene.renderer.post_stack().active_count() > 0 {
-            MsaaSamples::Off
-        } else {
-            scene.msaa
-        };
-        ensure_scene_target(ctx, &mut scene.render_target, width, height, effective_msaa)?;
-
-        scene.particles.publish_frame(camera.view, camera.proj);
-
-        let mut draws = Vec::with_capacity(scene.nodes.len());
-        for (node_id, node) in &scene.nodes {
-            if !node.visible {
-                continue;
-            }
-            let Some(mesh_handle) = node.mesh else {
-                continue;
-            };
-            let Some(gpu_mesh) = self.meshes.get(mesh_handle) else {
-                continue;
-            };
-            let world_matrix = scene.world_matrix(node_id);
-            for (sub_idx, submesh) in gpu_mesh.submeshes().iter().enumerate() {
-                let mat_handle = node
-                    .materials
-                    .get(submesh.material_slot as usize)
-                    .or_else(|| node.materials.first())
-                    .copied();
-                let Some(material) = mat_handle else {
-                    continue;
-                };
-                let Ok(submesh_index) = u32::try_from(sub_idx) else {
-                    continue;
-                };
-                draws.push(DrawItem {
-                    mesh: mesh_handle,
-                    submesh_index,
-                    material,
-                    world_matrix,
-                    cast_shadows: scene.shadows_enabled && node.cast_shadows,
-                });
-            }
+        if cur_w != width || cur_h != height {
+            scene.renderer.resize(width, height)?;
+            scene.headless_view = scene
+                .renderer
+                .headless_texture()
+                .map(|tex| tex.create_view(&wgpu::TextureViewDescriptor::default()));
         }
 
-        let frame = SceneFrame {
-            camera,
-            sun: scene.lighting.sun,
-            ambient_color: scene.lighting.ambient_color,
-            ibl_intensity: scene.lighting.ibl_intensity,
-            time: scene.time_sec,
-            clear_color: scene.lighting.clear_color,
-            draw_skybox: scene.lighting.draw_skybox,
-            lights: scene.lighting.collect_lights(),
-            draws,
-        };
+        scene.lighting.sync_to_myth_scene(
+            &mut scene.myth_scene,
+            &self.assets,
+            scene.shadows_enabled,
+        )?;
+        scene.post.sync_to_myth_scene(&mut scene.myth_scene);
 
-        scene.renderer.begin_frame();
-        if let Some(ref target) = scene.render_target {
-            scene.renderer.render_view(
-                ctx,
-                shaders,
-                &self.meshes,
-                &self.materials,
-                &frame,
-                target,
-            )?;
+        let desired_settings = scene.post.renderer_settings();
+        if scene.renderer.settings().path != desired_settings.path {
+            scene.renderer.update_settings(desired_settings);
+        }
+
+        scene.camera.aa_mode = match scene.msaa {
+            MsaaSamples::Off => AntiAliasingMode::None,
+            MsaaSamples::X4 => AntiAliasingMode::MSAA(4),
+        };
+        let render_camera = scene.camera.extract_render_camera(width, height);
+        scene
+            .particles
+            .sync_to_myth_scene(&mut scene.myth_scene, &self.assets, &scene.camera);
+
+        scene.myth_scene.prepare_render();
+
+        scene.frame_count = scene.frame_count.wrapping_add(1);
+        let frame_time = FrameTime {
+            time: scene.time_sec,
+            delta_time: scene.last_dt_sec,
+            frame_count: scene.frame_count,
+        };
+        if let Some(composer) = scene.renderer.inner_mut().begin_frame(
+            &mut scene.myth_scene,
+            render_camera,
+            &self.assets,
+            frame_time,
+        ) {
+            composer.render();
         }
 
         scene.mark_rendered(Instant::now());
         scene
-            .render_target
+            .headless_view
             .as_ref()
-            .map(RenderTarget::color_view)
             .ok_or(SceneError::InvalidDimensions)
     }
 
     fn instantiate_gltf(
         &mut self,
-        ctx: &GpuContext,
         scene_id: SceneId,
-        gltf: LoadedGltf,
+        prefab: &Prefab,
     ) -> Result<Vec<NodeId>, SceneError> {
-        let mut srgb_tex_ids = Vec::with_capacity(gltf.textures.len());
-        let mut linear_tex_ids = Vec::with_capacity(gltf.textures.len());
-        for tex in &gltf.textures {
-            let srgb = GpuTexture::from_image(ctx, &tex.image, ColorSpace::Srgb, true, None)?;
-            let linear = GpuTexture::from_image(ctx, &tex.image, ColorSpace::Linear, true, None)?;
-            srgb_tex_ids.push(self.materials.register_texture(Arc::new(srgb)));
-            linear_tex_ids.push(self.materials.register_texture(Arc::new(linear)));
-        }
-
-        let mut mat_handles = Vec::with_capacity(gltf.materials.len());
-        for mat in &gltf.materials {
-            let (blend_mode, alpha_cutoff) = match mat.alpha_mode {
-                AlphaMode::Opaque => (BlendMode::Opaque, 0.0),
-                AlphaMode::Mask { cutoff } => (BlendMode::Opaque, cutoff),
-                AlphaMode::Blend => (BlendMode::AlphaStraight, 0.0),
-            };
-            let pbr = PbrMaterial {
-                base_color: mat.base_color_factor,
-                metallic: mat.metallic_factor,
-                roughness: mat.roughness_factor,
-                emissive: mat.emissive_factor.to_array(),
-                alpha_cutoff,
-                normal_scale: mat.normal_scale,
-                occlusion_strength: mat.occlusion_strength,
-                blend_mode,
-                double_sided: mat.double_sided,
-                albedo_texture: mat
-                    .base_color_texture
-                    .and_then(|r| srgb_tex_ids.get(r.image_index).copied()),
-                normal_texture: mat
-                    .normal_texture
-                    .and_then(|r| linear_tex_ids.get(r.image_index).copied()),
-                metallic_roughness_texture: mat
-                    .metallic_roughness_texture
-                    .and_then(|r| linear_tex_ids.get(r.image_index).copied()),
-                emissive_texture: mat
-                    .emissive_texture
-                    .and_then(|r| srgb_tex_ids.get(r.image_index).copied()),
-            };
-            mat_handles.push(self.materials.insert_pbr(ctx, &pbr)?);
-        }
-        if mat_handles.is_empty() {
-            mat_handles.push(self.materials.insert_pbr(ctx, &PbrMaterial::default())?);
-        }
-
-        let mut mesh_handles = Vec::with_capacity(gltf.meshes.len());
-        for loaded_mesh in &gltf.meshes {
-            let handle = if loaded_mesh.mesh.is_skinned() {
-                let bones = gltf
-                    .skeletons
-                    .first()
-                    .and_then(|s| u32::try_from(s.bone_count()).ok())
-                    .unwrap_or(1)
-                    .max(1);
-                self.meshes.upload_skinned(ctx, &loaded_mesh.mesh, bones)?
-            } else {
-                self.meshes.upload(ctx, &loaded_mesh.mesh)?
-            };
-            mesh_handles.push(handle);
-        }
-
         let scene = self
             .scenes
             .get_mut(scene_id)
             .ok_or(SceneError::SceneNotFound)?;
-        scene.owned_textures.extend(srgb_tex_ids);
-        scene.owned_textures.extend(linear_tex_ids);
-        scene.owned_materials.extend(mat_handles.iter().copied());
-        scene.owned_meshes.extend(mesh_handles.iter().copied());
-        let mut created = Vec::with_capacity(gltf.nodes.len());
-        for loaded_node in &gltf.nodes {
-            let mut node = SceneNode::new(loaded_node.name.clone());
-            node.transform = loaded_node.local_transform;
-            if let Some(mesh_idx) = loaded_node.mesh {
-                node.mesh = mesh_handles.get(mesh_idx).copied();
-                node.materials = mat_handles.clone();
-            }
-            if let Some(skin_idx) = loaded_node.skin
-                && let Some(skel) = gltf.skeletons.get(skin_idx)
-            {
-                let mut player = AnimationPlayer::new(skel);
-                if !gltf.clips.is_empty() {
-                    player.play(0, PlaybackMode::Loop);
-                }
-                node.skinned = Some(SkinnedRig {
-                    skeleton: skel.clone(),
-                    pose: Pose::from_skeleton(skel),
-                    player,
-                    clips: gltf.clips.clone(),
-                });
-            }
-            created.push(scene.nodes.insert(node));
+        let (myth_root, _node_map) = scene.myth_scene.instantiate_with_node_map(prefab);
+        let clip_names: Vec<String> = scene
+            .myth_scene
+            .animation_mixers
+            .get(myth_root)
+            .map(|mixer| mixer.list_animations())
+            .unwrap_or_default();
+        if let Some(first_clip) = clip_names.first() {
+            scene.myth_scene.play_animation(myth_root, first_clip);
         }
 
-        for (idx, loaded_node) in gltf.nodes.iter().enumerate() {
-            if let Some(parent_idx) = loaded_node.parent
-                && let Some(&parent_id) = created.get(parent_idx as usize)
-                && let Some(&child_id) = created.get(idx)
-                && let Some(child) = scene.nodes.get_mut(child_id)
-            {
-                child.parent = Some(parent_id);
-            }
+        let mut node = SceneNode::new("gltf_root", myth_root);
+        if !clip_names.is_empty() {
+            node.skinned = Some(SkinnedRig {
+                myth_root,
+                clips: clip_names,
+            });
         }
-        Ok(created)
+        let id = scene.nodes.insert(node);
+        scene.myth_to_node.insert(myth_root, id);
+        Ok(vec![id])
     }
 
     fn instantiate_pmx(
         &mut self,
-        ctx: &GpuContext,
         scene_id: SceneId,
-        pmx: LoadedPmx,
+        model: Arc<MmdModel>,
+        base_dir: &Path,
     ) -> Result<NodeId, SceneError> {
-        let mut tex_ids = Vec::with_capacity(pmx.texture_paths.len());
-        for path in &pmx.texture_paths {
-            let resolved = resolve_case_insensitive_path(Path::new(path));
-            let loaded = mani::core::image::decode_file_resized(&resolved, None)
-                .ok()
-                .and_then(|img| {
-                    GpuTexture::from_image(ctx, &img, ColorSpace::Srgb, true, None).ok()
-                })
-                .map(|tex| self.materials.register_texture(Arc::new(tex)));
-            tex_ids.push(loaded);
-        }
-
-        let mut mat_handles = Vec::with_capacity(pmx.materials.len());
-        let mut pbr_list = Vec::with_capacity(pmx.materials.len());
-        for mat in &pmx.materials {
-            let albedo_texture = mat
-                .albedo_texture
-                .and_then(|idx| tex_ids.get(idx as usize).copied().flatten());
-            let pbr = PbrMaterial {
-                base_color: LinearColor::new(
-                    mat.diffuse[0],
-                    mat.diffuse[1],
-                    mat.diffuse[2],
-                    mat.diffuse[3],
-                ),
-                metallic: 0.0,
-                roughness: 0.75,
-                emissive: [0.0, 0.0, 0.0],
-                blend_mode: if mat.diffuse[3] < 0.999 {
-                    BlendMode::AlphaStraight
-                } else {
-                    BlendMode::Opaque
-                },
-                double_sided: mat.double_sided,
-                albedo_texture,
-                ..PbrMaterial::default()
-            };
-            mat_handles.push(self.materials.insert_pbr(ctx, &pbr)?);
-            pbr_list.push(pbr);
-        }
-        if mat_handles.is_empty() {
-            let pbr = PbrMaterial::default();
-            mat_handles.push(self.materials.insert_pbr(ctx, &pbr)?);
-            pbr_list.push(pbr);
-        }
-
-        let bone_count = u32::try_from(pmx.skeleton.bone_count()).unwrap_or(0);
-        let use_cpu_mmd_skinning = pmx.mesh.skin.as_ref().is_some_and(|w| !w.is_empty())
-            && pmx.skin_kinds.iter().any(|&k| k != MmdSkinKind::Lbs);
-        let mesh_handle = if pmx.mesh.is_skinned() && bone_count > 0 && !use_cpu_mmd_skinning {
-            self.meshes.upload_skinned(ctx, &pmx.mesh, bone_count)?
-        } else {
-            self.meshes.upload(ctx, &pmx.mesh)?
-        };
-
-        let character = MmdCharacter::from_loaded_pmx(pmx, self.mmd_shaders.toon);
-        let name = character.name.clone();
-
         let scene = self
             .scenes
             .get_mut(scene_id)
             .ok_or(SceneError::SceneNotFound)?;
-        scene.owned_textures.extend(tex_ids.into_iter().flatten());
-        scene.owned_materials.extend(mat_handles.iter().copied());
-        scene.owned_meshes.push(mesh_handle);
-        let mut node = SceneNode::new(name);
-        node.mesh = Some(mesh_handle);
+        let name = if model.parsed().metadata.name.is_empty() {
+            "mmd_model".to_owned()
+        } else {
+            model.parsed().metadata.name.clone()
+        };
+        let root_myth = scene.myth_scene.create_node_with_name(&name);
+        scene.myth_scene.push_root_node(root_myth);
+
+        let character = MmdCharacter::spawn_in_scene(
+            model,
+            base_dir,
+            &mut scene.myth_scene,
+            &self.assets,
+            root_myth,
+        )?;
+        let mat_handles = character.material_handles.clone();
+        let sub_nodes = character.submesh_nodes.clone();
+
+        let mut node = SceneNode::new(name, root_myth);
         node.materials = mat_handles;
-        node.pbr_materials = pbr_list;
         let node_id = scene.nodes.insert(node);
+        scene.myth_to_node.insert(root_myth, node_id);
+        for sub in sub_nodes {
+            scene.myth_to_node.insert(sub, node_id);
+        }
         scene.mmd_rigs.insert(node_id, character);
         Ok(node_id)
     }
 }
 
-/// Resolves Windows-authored PMX texture paths case-insensitively on Linux filesystems.
-fn resolve_case_insensitive_path(path: &Path) -> PathBuf {
-    if path.exists() {
-        return path.to_path_buf();
-    }
-    let mut cur = PathBuf::new();
-    for comp in path.components() {
-        let next = cur.join(comp);
-        if next.exists() {
-            cur = next;
-            continue;
-        }
-        let Some(target) = comp.as_os_str().to_str() else {
-            return path.to_path_buf();
-        };
-        let found = std::fs::read_dir(&cur).ok().and_then(|entries| {
-            entries.flatten().find_map(|entry| {
-                let name = entry.file_name();
-                name.to_str()
-                    .filter(|s| s.eq_ignore_ascii_case(target))
-                    .map(|_| entry.path())
-            })
-        });
-        match found {
-            Some(matched) => cur = matched,
-            None => return path.to_path_buf(),
-        }
-    }
-    cur
-}
-
-fn ensure_scene_target(
-    ctx: &GpuContext,
-    slot: &mut Option<RenderTarget>,
-    width: u32,
-    height: u32,
-    msaa: MsaaSamples,
-) -> Result<(), SceneError> {
-    let Some(w) = NonZeroU32::new(width) else {
-        return Err(SceneError::InvalidDimensions);
-    };
-    let Some(h) = NonZeroU32::new(height) else {
-        return Err(SceneError::InvalidDimensions);
-    };
-    if let Some(target) = slot.as_ref()
-        && target.desc().msaa != msaa
-    {
-        *slot = None;
-    }
-    match slot {
-        Some(target) => {
-            let _ = target.resize(ctx, width, height)?;
-        }
-        None => {
-            let target = RenderTarget::new(
-                ctx,
-                RenderTargetDesc {
-                    width: w,
-                    height: h,
-                    format: SCENE_FORMAT,
-                    msaa,
-                    with_depth: true,
-                },
-            );
-            *slot = Some(target);
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::post::BloomConfig;
     use hati_core::{Reactor, ReactorOptions};
     use mani::gpu::GpuConfig;
-    use mani::render3d::{BloomConfig, FogMode};
 
     #[test]
-    fn scenes_isolate_post_stacks_and_render_with_particles() {
+    fn scenes_isolate_post_settings_and_render_with_particles() {
         let Ok(ctx) = GpuContext::new_headless(GpuConfig::default()) else {
             return;
         };
@@ -1418,21 +1208,19 @@ mod tests {
             handle_signals: false,
         })
         .unwrap();
-        let mut shaders = ShaderRegistry::new();
-        let mut manager = SceneManager::new(&ctx, &mut shaders, reactor.waker()).unwrap();
+        let mut manager = SceneManager::new(reactor.waker());
 
-        let scene_a = manager.create_scene(&ctx, &mut shaders).unwrap();
-        let scene_b = manager.create_scene(&ctx, &mut shaders).unwrap();
+        let scene_a = manager.create_scene(&ctx).unwrap();
+        let scene_b = manager.create_scene(&ctx).unwrap();
 
         let _box_node = manager
             .add_primitive(
-                &ctx,
                 scene_a,
                 "cube",
                 PrimitiveKind::Box {
                     size: Vec3::splat(1.0),
                 },
-                &PbrMaterial::default(),
+                PhysicalMaterial::new(Vec4::ONE),
             )
             .unwrap();
 
@@ -1441,29 +1229,16 @@ mod tests {
                 enabled: true,
                 ..BloomConfig::default()
             });
-            a.lighting.set_fog(
-                true,
-                LinearColor::rgb(0.4, 0.5, 0.6),
-                2.0,
-                50.0,
-                0.02,
-                FogMode::Linear,
-            );
             let em = a.particles.add_emitter(particles::EmitterDesc::default());
             a.particles.burst(em, 16);
         }
 
-        manager.update_scene(&ctx, scene_a, 0.016).unwrap();
-        let _view_a = manager
-            .render_scene(&ctx, &shaders, scene_a, 64, 64)
-            .unwrap();
-        let _view_b = manager
-            .render_scene(&ctx, &shaders, scene_b, 64, 64)
-            .unwrap();
+        manager.update_scene(scene_a, 0.016).unwrap();
+        let _view_a = manager.render_scene(&ctx, scene_a, 64, 64).unwrap();
+        let _view_b = manager.render_scene(&ctx, scene_b, 64, 64).unwrap();
 
-        // Scene A has Fog + Bloom + AgX (3 effects); Scene B keeps default AgX (1 effect).
-        assert_eq!(manager.scene(scene_a).unwrap().post_stack().len(), 3);
-        assert_eq!(manager.scene(scene_b).unwrap().post_stack().len(), 1);
-        ctx.device().poll(wgpu::Maintain::Wait);
+        assert!(manager.scene(scene_a).unwrap().myth_scene().bloom.enabled);
+        assert!(!manager.scene(scene_b).unwrap().myth_scene().bloom.enabled);
+        let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
     }
 }

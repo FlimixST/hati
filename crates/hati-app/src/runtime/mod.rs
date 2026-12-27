@@ -179,12 +179,7 @@ impl HostState {
     pub fn ensure_scenes(&mut self) -> Result<&mut SceneManager, String> {
         if self.scenes.is_none() {
             let waker = self.reactor.waker();
-            let (ctx, shaders) = self
-                .compositor
-                .ensure_context_and_shaders()
-                .map_err(|e| e.to_string())?;
-            let mgr = SceneManager::new(ctx, shaders, waker).map_err(|e| e.to_string())?;
-            self.scenes = Some(mgr);
+            self.scenes = Some(SceneManager::new(waker));
         }
         self.scenes
             .as_mut()

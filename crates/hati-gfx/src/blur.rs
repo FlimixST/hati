@@ -343,6 +343,6 @@ mod tests {
             (64, 64)
         );
         ctx.queue().submit(std::iter::once(encoder.finish()));
-        ctx.device().poll(wgpu::Maintain::Wait);
+        let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
     }
 }

@@ -1,22 +1,33 @@
 //! Luau bindings for `@hati/scene`: `SceneHandle` and `NodeHandle` backed by `hati_gfx::SceneManager`.
 
+use std::any::Any;
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use glam::{EulerRot, Quat, Vec3};
+use bytemuck::{Pod, Zeroable};
+use glam::{EulerRot, Quat, Vec3, Vec4};
+use hati_gfx::scene::lighting::SceneLight;
+use hati_gfx::scene::particles::ParticleShape;
+use hati_gfx::scene::post::{BloomConfig, SsaoConfig, VignetteConfig};
 use hati_gfx::{
     CameraEasing, CameraKeyframe, CameraProjection, CameraTrack, CustomPostEffectSpec, EmitterDesc,
     EmitterId, LightId, NodeId, PrimitiveKind, SceneId,
 };
-use mani::anim::PlaybackMode;
 use mani::core::LinearColor;
 use mani::gpu::{BlendMode, MsaaSamples};
 use mani::physics::{BodyDesc, BodyType, ColliderShape, CollisionGroups, QueryFilter};
-use mani::render3d::{
-    BloomConfig, ChromaticVignetteConfig, DofConfig, FogMode, Light, ParticleShape, PbrMaterial,
-    SkyBakeParams, SsaoConfig,
+use mani::render3d::ShaderTemplateMode;
+use mani::render3d::myth_resources::buffer::{BufferRef, CpuBuffer, GpuData};
+use mani::render3d::myth_resources::builder::ResourceBuilder;
+use mani::render3d::myth_resources::material::{
+    MaterialPublicationGate, MaterialSettings, MaterialTrait, RenderableMaterialTrait,
 };
-use mani::shader::ShaderId;
+use mani::render3d::myth_resources::shader_defines::ShaderDefines;
+use mani::render3d::myth_resources::texture::TextureSource;
+use mani::render3d::myth_resources::uniforms::WgslStruct;
+use mani::render3d::myth_resources::{AlphaMode, Material, PhysicalMaterial, Side};
+use mani::scene::ProceduralSkyParams;
 use mlua::{Function, Lua, Table, UserData, UserDataMethods, Value};
 use slotmap::{Key, KeyData};
 
@@ -31,11 +42,118 @@ pub struct SceneHandle {
     vm: SharedVm,
 }
 
-/// Luau handle wrapping a registered custom 3D WGSL [`ShaderId`].
-#[derive(Clone, Copy)]
-pub struct ShaderHandle(pub ShaderId);
+/// Luau handle wrapping a registered custom 3D WGSL shader template.
+#[derive(Clone)]
+pub struct ShaderHandle {
+    pub name: String,
+    pub source: String,
+}
 
 impl UserData for ShaderHandle {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct CustomShaderUniforms {
+    color: [f32; 4],
+}
+
+impl GpuData for CustomShaderUniforms {
+    fn as_bytes(&self) -> &[u8] {
+        bytemuck::bytes_of(self)
+    }
+
+    fn byte_size(&self) -> usize {
+        size_of::<Self>()
+    }
+}
+
+impl WgslStruct for CustomShaderUniforms {
+    fn wgsl_struct_def(struct_name: &str) -> String {
+        format!("struct {struct_name} {{\n\tcolor: vec4<f32>,\n}};")
+    }
+}
+
+#[derive(Debug)]
+struct CustomShaderMaterial {
+    name: String,
+    source: String,
+    uniforms: CpuBuffer<CustomShaderUniforms>,
+    publication: MaterialPublicationGate,
+}
+
+impl CustomShaderMaterial {
+    fn new(name: String, source: String) -> Self {
+        let uniforms = CpuBuffer::new(
+            CustomShaderUniforms { color: [1.0; 4] },
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            Some("HatiCustomMaterial"),
+        );
+        Self {
+            name,
+            source,
+            uniforms,
+            publication: MaterialPublicationGate::new(),
+        }
+    }
+}
+
+impl MaterialTrait for CustomShaderMaterial {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl RenderableMaterialTrait for CustomShaderMaterial {
+    fn shader_name(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.name)
+    }
+
+    fn shader_template(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed(&self.source))
+    }
+
+    fn shader_template_mode(&self) -> ShaderTemplateMode {
+        ShaderTemplateMode::MaterialBody
+    }
+
+    fn publication_gate(&self) -> &MaterialPublicationGate {
+        &self.publication
+    }
+
+    fn version(&self) -> u64 {
+        1
+    }
+
+    fn shader_defines(&self) -> ShaderDefines {
+        ShaderDefines::new()
+    }
+
+    fn settings(&self) -> MaterialSettings {
+        MaterialSettings::default()
+    }
+
+    fn visit_textures(&self, _visitor: &mut dyn FnMut(&TextureSource)) {}
+
+    fn define_bindings<'a>(&'a self, builder: &mut ResourceBuilder<'a>) {
+        builder.add_uniform(
+            "material",
+            &self.uniforms,
+            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        );
+    }
+
+    fn uniform_buffer(&self) -> BufferRef {
+        self.uniforms.handle()
+    }
+
+    fn with_uniform_bytes(&self, f: &mut dyn FnMut(&[u8])) {
+        f(self.uniforms.read().as_bytes());
+    }
+}
 
 /// Luau handle wrapping a 3D [`NodeId`] inside a [`SceneId`].
 #[derive(Clone)]
@@ -111,7 +229,7 @@ impl UserData for NodeHandle {
             let h = this.host.borrow();
             if let Some(scene) = h.scenes.as_ref().and_then(|m| m.scene(this.scene_id)) {
                 if let Some(mmd) = scene.mmd_rigs.get(&this.node_id) {
-                    for (i, mat) in mmd.base_materials.iter().enumerate() {
+                    for (i, mat) in mmd.materials().iter().enumerate() {
                         out.set(i + 1, mat.name.as_str())?;
                     }
                 } else if let Some(node) = scene.nodes.get(this.node_id) {
@@ -135,30 +253,39 @@ impl UserData for NodeHandle {
                     .filter(|s| !s.is_empty());
                 let unlit = opts.get::<Option<bool>>("unlit")?.unwrap_or(false);
                 let mut h = this.host.borrow_mut();
-                let h_ref = &mut *h;
-                if let (Some(ctx), Some(mgr)) = (h_ref.compositor.context(), h_ref.scenes.as_mut())
-                {
-                    let mut mat = mgr
+                if let Some(mgr) = h.scenes.as_mut() {
+                    let existing_handle = mgr
                         .scene(this.scene_id)
                         .and_then(|s| s.nodes.get(this.node_id))
-                        .and_then(|n| n.pbr_materials.get(slot))
-                        .cloned()
-                        .unwrap_or_default();
-                    apply_pbr_material_patch(&mut mat, &opts);
+                        .and_then(|n| n.materials.get(slot))
+                        .copied();
+                    let mat = existing_handle
+                        .and_then(|mh| {
+                            mgr.assets()
+                                .materials
+                                .get(mh)
+                                .and_then(|m| m.as_physical().cloned())
+                        })
+                        .unwrap_or_else(|| PhysicalMaterial::new(Vec4::ONE));
+                    apply_physical_material_patch(&mat, &opts);
                     if let Some(raw_path) = tex_path {
                         let resolved = resolve_scene_path(&this.vm, &raw_path);
                         let tex_id = mgr
-                            .load_texture_srgb(ctx, &resolved)
+                            .load_texture_srgb(&resolved)
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                        mat.albedo_texture = Some(tex_id);
+                        mat.set_map(Some(tex_id));
                     }
                     if unlit {
-                        mat.emissive_texture = mat.albedo_texture;
-                        mat.emissive = [mat.base_color.r, mat.base_color.g, mat.base_color.b];
-                        mat.roughness = 1.0;
-                        mat.metallic = 0.0;
+                        if let Some(tex) = mat.map() {
+                            mat.set_emissive_map(Some(tex));
+                        }
+                        let c = mat.color();
+                        mat.set_emissive(Vec3::new(c.x, c.y, c.z));
+                        mat.set_emissive_intensity(1.0);
+                        mat.set_roughness(1.0);
+                        mat.set_metalness(0.0);
                     }
-                    mgr.set_node_material(ctx, this.scene_id, this.node_id, slot, &mat)
+                    mgr.set_node_material(this.scene_id, this.node_id, slot, mat)
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                 }
                 Ok(this.clone())
@@ -205,27 +332,31 @@ impl UserData for NodeHandle {
         methods.add_method(
             "shader",
             |_, this, (shader_val, slot_arg): (Value, Option<usize>)| {
-                let shader_id = match shader_val {
-                    Value::UserData(ud) => ud.borrow::<ShaderHandle>().ok().map(|s| s.0),
+                let shader = match shader_val {
+                    Value::UserData(ud) => ud.borrow::<ShaderHandle>().ok().map(|s| s.clone()),
                     _ => None,
                 };
                 let slot = slot_arg.map_or(0, |s| s.saturating_sub(1));
                 let mut h = this.host.borrow_mut();
-                let h_ref = &mut *h;
-                let (ctx, shaders) = h_ref
-                    .compositor
-                    .ensure_context_and_shaders()
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                if let Some(mgr) = h_ref.scenes.as_mut() {
-                    mgr.set_node_custom_shader(
-                        ctx,
-                        shaders,
-                        this.scene_id,
-                        this.node_id,
-                        slot,
-                        shader_id,
-                    )
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                if let Some(mgr) = h.scenes.as_mut() {
+                    if let Some(sh) = shader {
+                        let custom = CustomShaderMaterial::new(sh.name, sh.source);
+                        mgr.set_node_custom_material(
+                            this.scene_id,
+                            this.node_id,
+                            slot,
+                            Material::new_custom(custom),
+                        )
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    } else {
+                        mgr.set_node_material(
+                            this.scene_id,
+                            this.node_id,
+                            slot,
+                            PhysicalMaterial::new(Vec4::ONE),
+                        )
+                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+                    }
                 }
                 Ok(this.clone())
             },
@@ -310,31 +441,24 @@ impl UserData for NodeHandle {
                     .as_ref()
                     .and_then(|t| t.get::<Option<bool>>("loop").ok().flatten())
                     .unwrap_or(true);
-                let mode = if looping {
-                    PlaybackMode::Loop
-                } else {
-                    PlaybackMode::Clamp
-                };
                 let mut h = this.host.borrow_mut();
                 if let Some(scene) = h.scenes.as_mut().and_then(|m| m.scene_mut(this.scene_id)) {
                     match target {
                         Value::Integer(idx) => {
                             let clip_idx = idx.max(0) as usize;
                             if let Some(mmd) = scene.mmd_rigs.get_mut(&this.node_id) {
-                                mmd.player.play(clip_idx, mode);
-                            } else if let Some(node) = scene.nodes.get_mut(this.node_id)
-                                && let Some(ref mut rig) = node.skinned
-                            {
-                                rig.player.play(clip_idx, mode);
+                                mmd.play_clip(clip_idx, looping);
+                            } else {
+                                scene.play_gltf_clip(this.node_id, clip_idx, looping);
                             }
                         }
                         Value::String(path_str) => {
-                            let path = path_str.to_str()?.to_string();
+                            let path = resolve_scene_path(&this.vm, &path_str.to_str()?);
                             if let Some(mmd) = scene.mmd_rigs.get_mut(&this.node_id) {
                                 let idx = mmd
                                     .load_vmd_file(&path)
                                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                                mmd.player.play(idx, mode);
+                                mmd.play_clip(idx, looping);
                             }
                         }
                         _ => {}
@@ -348,9 +472,8 @@ impl UserData for NodeHandle {
             let mut h = this.host.borrow_mut();
             if let Some(scene) = h.scenes.as_mut().and_then(|m| m.scene_mut(this.scene_id))
                 && let Some(mmd) = scene.mmd_rigs.get_mut(&this.node_id)
-                && let Some(idx) = mmd.morph_table.find_morph(&name)
             {
-                mmd.morph_evaluator.set_weight(idx, weight);
+                mmd.set_morph_weight(&name, weight);
             }
             Ok(this.clone())
         });
@@ -359,11 +482,9 @@ impl UserData for NodeHandle {
             let mut h = this.host.borrow_mut();
             if let Some(scene) = h.scenes.as_mut().and_then(|m| m.scene_mut(this.scene_id)) {
                 if let Some(mmd) = scene.mmd_rigs.get_mut(&this.node_id) {
-                    mmd.player.set_paused(true);
-                } else if let Some(node) = scene.nodes.get_mut(this.node_id)
-                    && let Some(ref mut rig) = node.skinned
-                {
-                    rig.player.set_paused(true);
+                    mmd.set_paused(true);
+                } else {
+                    scene.stop_gltf_anim(this.node_id);
                 }
             }
             Ok(this.clone())
@@ -374,14 +495,14 @@ impl UserData for NodeHandle {
             let h = this.host.borrow();
             if let Some(scene) = h.scenes.as_ref().and_then(|m| m.scene(this.scene_id)) {
                 if let Some(mmd) = scene.mmd_rigs.get(&this.node_id) {
-                    for (i, clip) in mmd.clips.iter().enumerate() {
-                        out.set(i + 1, clip.name.as_str())?;
+                    for (i, name) in mmd.clip_names().into_iter().enumerate() {
+                        out.set(i + 1, name)?;
                     }
                 } else if let Some(node) = scene.nodes.get(this.node_id)
                     && let Some(ref rig) = node.skinned
                 {
-                    for (i, clip) in rig.clips.iter().enumerate() {
-                        out.set(i + 1, clip.name.as_str())?;
+                    for (i, name) in rig.clips.iter().enumerate() {
+                        out.set(i + 1, name.as_str())?;
                     }
                 }
             }
@@ -394,8 +515,8 @@ impl UserData for NodeHandle {
             if let Some(scene) = h.scenes.as_ref().and_then(|m| m.scene(this.scene_id))
                 && let Some(mmd) = scene.mmd_rigs.get(&this.node_id)
             {
-                for (i, entry) in mmd.morph_table.entries().iter().enumerate() {
-                    out.set(i + 1, entry.name.as_str())?;
+                for (i, name) in mmd.morph_names().into_iter().enumerate() {
+                    out.set(i + 1, name)?;
                 }
             }
             Ok(out)
@@ -427,8 +548,8 @@ impl UserData for SceneHandle {
             let color = parse_linear_color(&val).unwrap_or(LinearColor::rgb(0.04, 0.05, 0.07));
             let mut h = this.host.borrow_mut();
             if let Some(scene) = h.scenes.as_mut().and_then(|m| m.scene_mut(this.id)) {
-                scene.lighting.clear_color = color;
-                scene.lighting.draw_skybox = false;
+                scene.lighting.set_clear_color(color);
+                scene.lighting.set_draw_skybox(false);
             }
             Ok(this.clone())
         });
@@ -458,31 +579,14 @@ impl UserData for SceneHandle {
         methods.add_method("sky", |_, this, opts: Table| {
             let enabled = opts.get::<Option<bool>>("enabled")?.unwrap_or(true);
             let ibl = opts.get::<Option<f32>>("ibl")?;
-            let mut params = SkyBakeParams::default();
+            let mut params = ProceduralSkyParams::default();
             if let Some(dir) = parse_vec3_field(&opts, "sun_direction")
                 && let Some(norm) = dir.try_normalize()
             {
                 params.sun_direction = norm;
             }
-            if let Ok(v) = opts.get::<Value>("sun_color")
-                && let Some(c) = parse_linear_color(&v)
-            {
-                params.sun_color = c;
-            }
-            if let Ok(v) = opts.get::<Value>("zenith_color")
-                && let Some(c) = parse_linear_color(&v)
-            {
-                params.zenith_color = c;
-            }
-            if let Ok(v) = opts.get::<Value>("horizon_color")
-                && let Some(c) = parse_linear_color(&v)
-            {
-                params.horizon_color = c;
-            }
-            if let Ok(v) = opts.get::<Value>("ground_color")
-                && let Some(c) = parse_linear_color(&v)
-            {
-                params.ground_color = c;
+            if let Ok(Some(v)) = opts.get::<Option<f32>>("sun_intensity") {
+                params.sun_intensity = v.max(0.0);
             }
             let mut h = this.host.borrow_mut();
             if let Some(scene) = h.scenes.as_mut().and_then(|m| m.scene_mut(this.id)) {
@@ -492,7 +596,7 @@ impl UserData for SceneHandle {
                 if enabled {
                     scene.lighting.set_sky(params);
                 }
-                scene.lighting.draw_skybox = enabled;
+                scene.lighting.set_draw_skybox(enabled);
             }
             Ok(this.clone())
         });
@@ -512,34 +616,12 @@ impl UserData for SceneHandle {
             let mut h = this.host.borrow_mut();
             if let Some(scene) = h.scenes.as_mut().and_then(|m| m.scene_mut(this.id)) {
                 scene.lighting.set_env_hdr(resolved);
-                scene.lighting.draw_skybox = true;
+                scene.lighting.set_draw_skybox(true);
             }
             Ok(this.clone())
         });
 
-        methods.add_method("fog", |_, this, opts: Table| {
-            let enabled = opts.get::<Option<bool>>("enabled")?.unwrap_or(true);
-            let color = opts
-                .get::<Value>("color")
-                .ok()
-                .and_then(|v| parse_linear_color(&v))
-                .unwrap_or(LinearColor::rgb(0.1, 0.12, 0.16));
-            let near = opts.get::<Option<f32>>("near")?.unwrap_or(5.0);
-            let far = opts.get::<Option<f32>>("far")?.unwrap_or(50.0);
-            let density = opts.get::<Option<f32>>("density")?.unwrap_or(0.02);
-            let mode = match opts.get::<Option<String>>("mode")?.as_deref() {
-                Some("exp") => FogMode::Exp,
-                Some("exp2") => FogMode::Exp2,
-                _ => FogMode::Linear,
-            };
-            let mut h = this.host.borrow_mut();
-            if let Some(scene) = h.scenes.as_mut().and_then(|m| m.scene_mut(this.id)) {
-                scene
-                    .lighting
-                    .set_fog(enabled, color, near, far, density, mode);
-            }
-            Ok(this.clone())
-        });
+        methods.add_method("fog", |_, this, _opts: Table| Ok(this.clone()));
 
         methods.add_method("post", |_, this, opts: Table| {
             let mut h = this.host.borrow_mut();
@@ -556,23 +638,20 @@ impl UserData for SceneHandle {
                         enabled: bloom_tbl.get::<Option<bool>>("enabled")?.unwrap_or(true),
                         ..BloomConfig::default()
                     };
-                    if let Ok(Some(th)) = bloom_tbl.get::<Option<f32>>("threshold") {
-                        cfg.threshold = th;
+                    if let Ok(Some(s)) =
+                        bloom_tbl
+                            .get::<Option<f32>>("strength")
+                            .and_then(|v| match v {
+                                Some(x) => Ok(Some(x)),
+                                None => bloom_tbl.get::<Option<f32>>("intensity"),
+                            })
+                    {
+                        cfg.strength = s.max(0.0);
                     }
-                    if let Ok(Some(int)) = bloom_tbl.get::<Option<f32>>("intensity") {
-                        cfg.intensity = int;
+                    if let Ok(Some(r)) = bloom_tbl.get::<Option<f32>>("radius") {
+                        cfg.radius = r.max(0.0);
                     }
                     scene.post.set_bloom(cfg);
-                }
-                if let Ok(dof_tbl) = opts.get::<Table>("dof") {
-                    let mut cfg = DofConfig {
-                        enabled: dof_tbl.get::<Option<bool>>("enabled")?.unwrap_or(true),
-                        ..DofConfig::default()
-                    };
-                    if let Ok(Some(fd)) = dof_tbl.get::<Option<f32>>("focus_distance") {
-                        cfg.focus_distance = fd;
-                    }
-                    scene.post.set_dof(cfg);
                 }
                 if let Ok(ssao_tbl) = opts.get::<Table>("ssao") {
                     let mut cfg = SsaoConfig {
@@ -582,18 +661,27 @@ impl UserData for SceneHandle {
                     if let Ok(Some(r)) = ssao_tbl.get::<Option<f32>>("radius") {
                         cfg.radius = r;
                     }
+                    if let Ok(Some(b)) = ssao_tbl.get::<Option<f32>>("bias") {
+                        cfg.bias = b;
+                    }
+                    if let Ok(Some(i)) = ssao_tbl.get::<Option<f32>>("intensity") {
+                        cfg.intensity = i;
+                    }
+                    if let Ok(Some(sc)) = ssao_tbl.get::<Option<u32>>("sample_count") {
+                        cfg.sample_count = sc;
+                    }
                     scene.post.set_ssao(cfg);
                 }
                 if let Ok(vig_tbl) = opts.get::<Table>("vignette") {
-                    let mut cfg = ChromaticVignetteConfig {
+                    let mut cfg = VignetteConfig {
                         enabled: vig_tbl.get::<Option<bool>>("enabled")?.unwrap_or(true),
-                        ..ChromaticVignetteConfig::default()
+                        ..VignetteConfig::default()
                     };
                     if let Ok(Some(v)) = vig_tbl.get::<Option<f32>>("intensity") {
-                        cfg.vignette_intensity = v;
+                        cfg.intensity = v;
                     }
                     if let Ok(Some(v)) = vig_tbl.get::<Option<f32>>("smoothness") {
-                        cfg.vignette_smoothness = v;
+                        cfg.smoothness = v;
                     }
                     if let Ok(Some(v)) = vig_tbl.get::<Option<f32>>("chromatic") {
                         cfg.chromatic_aberration = v;
@@ -604,7 +692,10 @@ impl UserData for SceneHandle {
                     if let Ok(Some(v)) = vig_tbl.get::<Option<f32>>("contrast") {
                         cfg.contrast = v;
                     }
-                    scene.post.set_chromatic_vignette(cfg);
+                    if let Ok(Some(v)) = vig_tbl.get::<Option<f32>>("film_grain") {
+                        cfg.film_grain = v;
+                    }
+                    scene.post.set_vignette(cfg);
                 }
             }
             if let Ok(custom_val) = opts.get::<Value>("custom_shader") {
@@ -799,9 +890,9 @@ impl UserData for SceneHandle {
                         .get::<Option<f32>>("outer")?
                         .unwrap_or(35.0)
                         .to_radians();
-                    Light::spot(pos, dir, color, intensity, range, inner, outer)
+                    SceneLight::spot(pos, dir, color, intensity, range, inner, outer)
                 }
-                _ => Light::point(pos, color, intensity, range),
+                _ => SceneLight::point(pos, color, intensity, range),
             };
             let mut h = this.host.borrow_mut();
             let id = h
@@ -910,12 +1001,12 @@ impl UserData for SceneHandle {
                 (format!("custom_3d_{:?}", this.id), source_or_path)
             };
             let mut h = this.host.borrow_mut();
-            let (_, shaders) = h
-                .compositor
-                .ensure_context_and_shaders()
-                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-            let id = shaders.register_source(name, wgsl);
-            Ok(ShaderHandle(id))
+            if let Some(scene) = h.scenes.as_mut().and_then(|m| m.scene_mut(this.id)) {
+                scene
+                    .register_shader_template(&name, &wgsl, ShaderTemplateMode::MaterialBody)
+                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+            }
+            Ok(ShaderHandle { name, source: wgsl })
         });
 
         methods.add_method(
@@ -1133,10 +1224,10 @@ impl UserData for SceneHandle {
                             .unwrap_or(Vec3::ONE),
                     },
                 };
-                let mut mat = opts
+                let mat = opts
                     .as_ref()
-                    .map(parse_pbr_material)
-                    .unwrap_or_else(PbrMaterial::default);
+                    .map(parse_physical_material)
+                    .unwrap_or_else(|| PhysicalMaterial::new(Vec4::ONE));
                 let tex_path = opts
                     .as_ref()
                     .and_then(|t| t.get::<Option<String>>("texture").ok().flatten())
@@ -1148,29 +1239,28 @@ impl UserData for SceneHandle {
 
                 let node_id = {
                     let mut h = this.host.borrow_mut();
-                    let h_ref = &mut *h;
-                    let ctx = h_ref
-                        .compositor
-                        .ensure_context()
-                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                    let mgr = h_ref
+                    let mgr = h
                         .scenes
                         .as_mut()
                         .ok_or_else(|| mlua::Error::RuntimeError("scene manager missing".into()))?;
                     if let Some(raw_path) = tex_path {
                         let resolved = resolve_scene_path(&this.vm, &raw_path);
                         let tex_id = mgr
-                            .load_texture_srgb(ctx, &resolved)
+                            .load_texture_srgb(&resolved)
                             .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                        mat.albedo_texture = Some(tex_id);
+                        mat.set_map(Some(tex_id));
                     }
                     if unlit {
-                        mat.emissive_texture = mat.albedo_texture;
-                        mat.emissive = [mat.base_color.r, mat.base_color.g, mat.base_color.b];
-                        mat.roughness = 1.0;
-                        mat.metallic = 0.0;
+                        if let Some(tex) = mat.map() {
+                            mat.set_emissive_map(Some(tex));
+                        }
+                        let c = mat.color();
+                        mat.set_emissive(Vec3::new(c.x, c.y, c.z));
+                        mat.set_emissive_intensity(1.0);
+                        mat.set_roughness(1.0);
+                        mat.set_metalness(0.0);
                     }
-                    mgr.add_primitive(ctx, this.id, &kind_str, kind, &mat)
+                    mgr.add_primitive(this.id, &kind_str, kind, mat)
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
                 };
                 Ok(NodeHandle::new(
@@ -1187,12 +1277,7 @@ impl UserData for SceneHandle {
             |lua, this, (proto, xforms): (mlua::UserDataRef<NodeHandle>, Table)| {
                 let out = lua.create_table()?;
                 let mut h = this.host.borrow_mut();
-                let h_ref = &mut *h;
-                let ctx = h_ref
-                    .compositor
-                    .ensure_context()
-                    .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                let mgr = h_ref
+                let mgr = h
                     .scenes
                     .as_mut()
                     .ok_or_else(|| mlua::Error::RuntimeError("scene manager missing".into()))?;
@@ -1203,9 +1288,9 @@ impl UserData for SceneHandle {
                         || tbl.contains_key("roughness")?
                         || tbl.contains_key("metallic")?
                         || tbl.contains_key("opacity")?;
-                    let mat_override = has_mat.then(|| parse_pbr_material(&tbl));
+                    let mat_override = has_mat.then(|| parse_physical_material(&tbl));
                     let nid = mgr
-                        .add_instance(ctx, this.id, proto.node_id, mat_override.as_ref())
+                        .add_instance(this.id, proto.node_id, mat_override)
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     if let Some(scene) = mgr.scene_mut(this.id) {
                         if let Some(pos) = parse_vec3_field(&tbl, "pos") {
@@ -1244,17 +1329,12 @@ impl UserData for SceneHandle {
                     .unwrap_or(false);
                 let nodes = {
                     let mut h = this.host.borrow_mut();
-                    let h_ref = &mut *h;
-                    let ctx = h_ref
-                        .compositor
-                        .ensure_context()
-                        .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                    let mgr = h_ref
+                    let mgr = h
                         .scenes
                         .as_mut()
                         .ok_or_else(|| mlua::Error::RuntimeError("scene manager missing".into()))?;
                     let loaded = mgr
-                        .load_model(ctx, this.id, &resolved)
+                        .load_model(this.id, &resolved)
                         .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                     if enable_physics {
                         for &nid in &loaded {
@@ -1405,15 +1485,15 @@ pub fn create_scene_module(
                 let mut h = host.borrow_mut();
                 h.ensure_scenes().map_err(mlua::Error::RuntimeError)?;
                 let h_ref = &mut *h;
-                let (ctx, shaders) = h_ref
+                let ctx = h_ref
                     .compositor
-                    .ensure_context_and_shaders()
+                    .ensure_context()
                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
                 let mgr = h_ref
                     .scenes
                     .as_mut()
                     .ok_or_else(|| mlua::Error::RuntimeError("scene manager unavailable".into()))?;
-                mgr.create_scene(ctx, shaders)
+                mgr.create_scene(ctx)
                     .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?
             };
             vm.borrow_mut().owned_scenes.push(scene_id);
@@ -1448,20 +1528,24 @@ fn parse_vec3_field(t: &Table, key: &str) -> Option<Vec3> {
     parse_vec3_table(&sub)
 }
 
-fn apply_pbr_material_patch(mat: &mut PbrMaterial, opts: &Table) {
+fn apply_physical_material_patch(mat: &PhysicalMaterial, opts: &Table) {
     if let Ok(v) = opts.get::<Value>("color")
         && let Some(c) = parse_linear_color(&v)
     {
-        mat.base_color = c;
+        mat.set_color(Vec4::new(c.r, c.g, c.b, c.a));
     }
     if let Ok(Some(opacity)) = opts.get::<Option<f32>>("opacity") {
-        mat.base_color.a = opacity.clamp(0.0, 1.0);
-        if mat.base_color.a < 0.999 {
-            mat.blend_mode = BlendMode::AlphaStraight;
+        let clamped = opacity.clamp(0.0, 1.0);
+        mat.set_opacity(clamped);
+        let mut c = mat.color();
+        c.w = clamped;
+        mat.set_color(c);
+        if clamped < 0.999 {
+            mat.set_alpha_mode(AlphaMode::Blend);
         }
     }
     if let Ok(Some(true)) = opts.get::<Option<bool>>("transparent") {
-        mat.blend_mode = BlendMode::AlphaStraight;
+        mat.set_alpha_mode(AlphaMode::Blend);
     }
     if let Ok(v) = opts.get::<Value>("emissive")
         && let Some(c) = parse_linear_color(&v)
@@ -1472,30 +1556,31 @@ fn apply_pbr_material_patch(mat: &mut PbrMaterial, opts: &Table) {
             .flatten()
             .unwrap_or(1.0)
             .max(0.0);
-        mat.emissive = [c.r * strength, c.g * strength, c.b * strength];
+        mat.set_emissive(Vec3::new(c.r, c.g, c.b));
+        mat.set_emissive_intensity(strength);
     } else if let Ok(Some(strength)) = opts.get::<Option<f32>>("emissive_strength") {
         let s = strength.max(0.0);
-        mat.emissive_texture = mat.albedo_texture;
-        mat.emissive = [
-            mat.base_color.r * s,
-            mat.base_color.g * s,
-            mat.base_color.b * s,
-        ];
+        if let Some(tex) = mat.map() {
+            mat.set_emissive_map(Some(tex));
+        }
+        let c = mat.color();
+        mat.set_emissive(Vec3::new(c.x, c.y, c.z));
+        mat.set_emissive_intensity(s);
     }
     if let Ok(Some(r)) = opts.get::<Option<f32>>("roughness") {
-        mat.roughness = r.clamp(0.0, 1.0);
+        mat.set_roughness(r.clamp(0.0, 1.0));
     }
     if let Ok(Some(m)) = opts.get::<Option<f32>>("metallic") {
-        mat.metallic = m.clamp(0.0, 1.0);
+        mat.set_metalness(m.clamp(0.0, 1.0));
     }
     if let Ok(Some(ds)) = opts.get::<Option<bool>>("double_sided") {
-        mat.double_sided = ds;
+        mat.set_side(if ds { Side::Double } else { Side::Front });
     }
 }
 
-fn parse_pbr_material(opts: &Table) -> PbrMaterial {
-    let mut mat = PbrMaterial::default();
-    apply_pbr_material_patch(&mut mat, opts);
+fn parse_physical_material(opts: &Table) -> PhysicalMaterial {
+    let mat = PhysicalMaterial::new(Vec4::ONE);
+    apply_physical_material_patch(&mat, opts);
     mat
 }
 

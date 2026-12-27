@@ -1,415 +1,456 @@
-//! MMD (PMX/VMD) character rig preserving IK chains, append bones, morph tables,
-//! VMD show/IK tracks, vertex/UV/bone/material morphs, SDEF/QDEF skinning, and physics rig.
+//! MMD (PMX/VMD/VPD) character rig backed by `mani::mmd` (`MmdModel`, `MmdPlayer`, `MmdMythRig`,
+//! and `MmdToonMaterial`).
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use glam::{Mat4, Vec3};
-use mani::anim::{
-    AnimationClip, AnimationPlayer, MorphState, MorphTargetSet, PlaybackMode, Pose, Skeleton,
-};
-use mani::core::{SkinWeights, StaticVertex};
-use mani::mmd::rmmd::pmx::{Joint as PmxJoint, RigidBody as PmxRigidBody};
-use mani::mmd::rmmd::vmd as rmmd_vmd;
+use glam::{Affine3A, Mat4, Vec3};
+use mani::anim::{AssetServer, BindMode, Skeleton, SkeletonKey};
+use mani::mmd::mmd_anim_runtime::PhysicsMode;
 use mani::mmd::{
-    LoadedPmx, MmdEdgeScales, MmdError, MmdMaterial, MmdMaterialOverride, MmdMorphEvaluator,
-    MmdMorphTable, MmdPhysicsRig, MmdRigSolver, MmdSkinKind, MmdSkinner, MmdToonMaterial,
-    SdefVertex, VmdShowIkTrack, extract_vmd_show_ik, vmd_to_clip_with_mmd_morphs,
+    MMD_FPS, MmdClip, MmdError, MmdMaterial, MmdModel, MmdMythRig, MmdPlayer, MmdToonMaterial,
+    generate_shared_toon_rgba, load_vpd_file,
 };
-use mani::physics::BodyHandle;
-use mani::shader::ShaderId;
+use mani::render3d::myth_resources::buffer::CpuBuffer;
+use mani::render3d::myth_resources::image::{ColorSpace, Image, ImageDimension, PixelFormat};
+use mani::render3d::myth_resources::texture::{Texture, TextureSampler};
+use mani::render3d::myth_resources::{
+    Geometry, GeometryHandle, Material, MaterialHandle, Mesh, TextureHandle,
+};
+use mani::scene::{NodeHandle, Scene};
 
-use crate::scene::NodeId;
-use crate::scene::physics::ScenePhysics;
-
-const PHYSICS_WARMUP_STEPS: u32 = 30;
-
-/// Complete runtime state for a loaded PMX character driven by `mani-mmd`.
+/// Complete runtime state for a loaded PMX character driven by `mani::mmd`.
 #[derive(Debug)]
 pub struct MmdCharacter {
     pub name: String,
-    pub skeleton: Skeleton,
-    pub pose: Pose,
-    pub rig_solver: MmdRigSolver,
-    pub morph_table: MmdMorphTable,
-    pub morph_evaluator: MmdMorphEvaluator,
-    pub clip_morph_state: MorphState,
-    pub morph_targets: Option<MorphTargetSet>,
-    pub morph_state: Option<MorphState>,
-    pub base_vertices: Vec<StaticVertex>,
-    pub morphed_vertices: Vec<StaticVertex>,
-    pub skinned_vertices: Vec<StaticVertex>,
-    pub skin_weights: Vec<SkinWeights>,
-    pub skin_kinds: Vec<MmdSkinKind>,
-    pub sdef_vertices: Vec<SdefVertex>,
-    pub use_cpu_mmd_skinning: bool,
-    skinner: MmdSkinner,
-    pub base_materials: Vec<MmdMaterial>,
-    pub material_overrides: Vec<MmdMaterialOverride>,
-    pub toon_materials: Vec<MmdToonMaterial>,
-    pub edge_scales: MmdEdgeScales,
-    pub pmx_rigid_bodies: Vec<PmxRigidBody>,
-    pub pmx_joints: Vec<PmxJoint>,
-    pub physics_rig: Option<MmdPhysicsRig>,
-    attached_world_bodies: HashSet<BodyHandle>,
-    needs_physics_reset: bool,
-    pub player: AnimationPlayer,
-    pub clips: Vec<AnimationClip>,
-    pub show_ik_tracks: Vec<VmdShowIkTrack>,
-    pub show_ik_visible: Option<bool>,
-    materials_updated: bool,
-    vertices_updated: bool,
+    pub model: Arc<MmdModel>,
+    pub player: MmdPlayer,
+    pub rig: MmdMythRig,
+    pub clips: Vec<(String, MmdClip)>,
+    pub active_clip: Option<usize>,
+    pub time_sec: f32,
+    pub looping: bool,
+    pub paused: bool,
+    pub speed: f32,
+    pub skeleton_key: SkeletonKey,
+    pub submesh_nodes: Vec<NodeHandle>,
+    submesh_geometries: Vec<(GeometryHandle, Geometry)>,
+    pub material_handles: Vec<MaterialHandle>,
+    morph_dirty: bool,
 }
 
 impl MmdCharacter {
-    /// Builds an [`MmdCharacter`] from a parsed [`LoadedPmx`], preserving all MMD sidecar data.
-    #[must_use]
-    pub fn from_loaded_pmx(loaded: LoadedPmx, toon_shader_id: ShaderId) -> Self {
-        let mut pose = Pose::from_skeleton(&loaded.skeleton);
-        pose.compute_matrices(&loaded.skeleton);
-        let bone_count = loaded.skeleton.bone_count();
-        let rig_solver = MmdRigSolver::new(&loaded.skeleton, loaded.ik_chains, loaded.append_bones);
-        let morph_evaluator = MmdMorphEvaluator::new(&loaded.morph_table);
-        let clip_morph_state = MorphState::new(loaded.morph_table.len());
-        let morph_state = loaded
-            .morphs
-            .as_ref()
-            .map(|set| MorphState::new(set.target_count()));
-        let base_vertices = loaded.mesh.vertices;
-        let morphed_vertices = base_vertices.clone();
-        let skin_weights = loaded.mesh.skin.unwrap_or_default();
-        let use_cpu_mmd_skinning =
-            !skin_weights.is_empty() && loaded.skin_kinds.iter().any(|&k| k != MmdSkinKind::Lbs);
-        let skinned_vertices = if use_cpu_mmd_skinning {
-            base_vertices.clone()
-        } else {
-            Vec::new()
-        };
-        let skinner = MmdSkinner::new(if use_cpu_mmd_skinning { bone_count } else { 0 });
-        let material_overrides = loaded
-            .materials
-            .iter()
-            .map(MmdMaterialOverride::from_material)
-            .collect();
-        let toon_materials = loaded
-            .materials
-            .iter()
-            .map(|mat| MmdToonMaterial::from_pmx_material(toon_shader_id, mat))
-            .collect();
-        let player = AnimationPlayer::new(&loaded.skeleton);
-
-        Self {
-            name: loaded.name,
-            skeleton: loaded.skeleton,
-            pose,
-            rig_solver,
-            morph_table: loaded.morph_table,
-            morph_evaluator,
-            clip_morph_state,
-            morph_targets: loaded.morphs,
-            morph_state,
-            base_vertices,
-            morphed_vertices,
-            skinned_vertices,
-            skin_weights,
-            skin_kinds: loaded.skin_kinds,
-            sdef_vertices: loaded.sdef_vertices,
-            use_cpu_mmd_skinning,
-            skinner,
-            base_materials: loaded.materials,
-            material_overrides,
-            toon_materials,
-            edge_scales: loaded.edge_scales,
-            pmx_rigid_bodies: loaded.rigid_bodies,
-            pmx_joints: loaded.joints,
-            physics_rig: None,
-            attached_world_bodies: HashSet::new(),
-            needs_physics_reset: false,
-            player,
-            clips: Vec::new(),
-            show_ik_tracks: Vec::new(),
-            show_ik_visible: None,
-            materials_updated: false,
-            vertices_updated: false,
-        }
-    }
-
-    /// Spawns a Bullet3 MMD physics rig placed at `model_world`, mirrors scene colliders,
-    /// adds a ground plane at `y = 0`, and warms the rig up on the current pose.
+    /// Instantiates a parsed [`MmdModel`] into `scene` and `assets` under `root_node`.
     ///
     /// # Errors
-    /// Returns [`MmdError`] if Bullet world or constraint creation fails.
-    pub fn enable_physics(
-        &mut self,
-        scene_physics: &ScenePhysics,
-        self_node: NodeId,
-        model_world: Mat4,
-    ) -> Result<(), MmdError> {
-        self.disable_physics();
-        if self.pmx_rigid_bodies.is_empty() {
-            return Ok(());
-        }
-        // Rigid body offsets are authored relative to bind pose, not the active animation frame.
-        let mut rest_pose = Pose::from_skeleton(&self.skeleton);
-        rest_pose.compute_matrices(&self.skeleton);
-        let mut rig = MmdPhysicsRig::new(
-            &self.skeleton,
-            &rest_pose,
-            &self.pmx_rigid_bodies,
-            &self.pmx_joints,
-        )?;
-        let _ = rig.add_ground_plane(0.0);
-        attach_new_world_bodies(
-            &mut rig,
-            &mut self.attached_world_bodies,
-            scene_physics,
-            self_node,
+    /// Returns [`MmdError`] if PMX geometry conversion fails.
+    pub fn spawn_in_scene(
+        model: Arc<MmdModel>,
+        base_dir: &Path,
+        scene: &mut Scene,
+        assets: &AssetServer,
+        root_node: NodeHandle,
+    ) -> Result<Self, MmdError> {
+        let mut myth_asset = model.to_myth_geometry()?;
+        let rig = MmdMythRig::from_geometry(&myth_asset);
+        let player = model.instantiate();
+
+        let bone_count = model.bone_count().max(1);
+        let mut skeleton = Skeleton::new(
+            &model.parsed().metadata.name,
+            Vec::new(),
+            vec![Affine3A::IDENTITY; bone_count],
+            0,
         );
-        let _ = rig.sync_world_bodies(scene_physics.world());
-        rig.reset_to_pose_in_world(&self.pose, model_world)?;
-        rig.warmup_in_world(
-            &self.skeleton,
-            &mut self.pose,
-            model_world,
-            PHYSICS_WARMUP_STEPS,
-        )?;
-        self.physics_rig = Some(rig);
+        skeleton.joint_matrices = CpuBuffer::new(
+            vec![Mat4::IDENTITY; bone_count],
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            Some("MmdJointMatrices"),
+        );
+        rig.sync_skeleton_matrices(&player, &mut skeleton);
+        let skeleton_key = scene.add_skeleton(skeleton);
+
+        let mut material_handles = Vec::with_capacity(myth_asset.materials.len());
+        for (idx, toon) in myth_asset.materials.drain(..).enumerate() {
+            if let Some(meta) = model.materials().get(idx) {
+                bind_pmx_textures(&toon, meta, base_dir, assets);
+            }
+            let handle = assets.materials.add(Material::from(toon));
+            material_handles.push(handle);
+        }
+
+        let mut submesh_nodes = Vec::with_capacity(myth_asset.submeshes.len());
+        let mut submesh_geometries = Vec::with_capacity(myth_asset.submeshes.len());
+        for (sub_idx, submesh) in myth_asset.submeshes.iter().enumerate() {
+            let Some(geom) = myth_asset.submesh_geometry(sub_idx) else {
+                continue;
+            };
+            let Some(&mat_handle) = material_handles.get(submesh.material_index) else {
+                continue;
+            };
+            let geom_handle = assets.geometries.add(clone_geometry(&geom));
+            let mut mesh = Mesh::new(geom_handle, mat_handle);
+            if let Some(meta) = model.materials().get(submesh.material_index) {
+                mesh.cast_shadows = meta.cast_shadow;
+                mesh.receive_shadows = meta.receive_shadow;
+            }
+            let child = scene.add_mesh_to_parent(mesh, root_node);
+            scene.bind_skeleton(child, skeleton_key, BindMode::Attached);
+            submesh_nodes.push(child);
+            submesh_geometries.push((geom_handle, geom));
+        }
+
+        let name = if model.parsed().metadata.name.is_empty() {
+            "mmd_model".to_owned()
+        } else {
+            model.parsed().metadata.name.clone()
+        };
+
+        Ok(Self {
+            name,
+            model,
+            player,
+            rig,
+            clips: Vec::new(),
+            active_clip: None,
+            time_sec: 0.0,
+            looping: true,
+            paused: false,
+            speed: 1.0,
+            skeleton_key,
+            submesh_nodes,
+            submesh_geometries,
+            material_handles,
+            morph_dirty: false,
+        })
+    }
+
+    /// Returns the base PMX material metadata list.
+    #[must_use]
+    pub fn materials(&self) -> &[MmdMaterial] {
+        self.model.materials()
+    }
+
+    /// Returns the loaded VMD clip names.
+    #[must_use]
+    pub fn clip_names(&self) -> Vec<&str> {
+        self.clips.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// Returns the PMX morph names.
+    #[must_use]
+    pub fn morph_names(&self) -> Vec<&str> {
+        self.model
+            .parsed()
+            .morphs
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect()
+    }
+
+    /// Enables Bullet physics on this character using the PMX rigid bodies and joints.
+    ///
+    /// # Errors
+    /// Returns [`MmdError`] if Bullet world creation or settling fails.
+    pub fn enable_physics(&mut self) -> Result<(), MmdError> {
+        self.player = self.model.instantiate_with_physics()?;
         Ok(())
     }
 
-    pub fn reset_physics(&mut self, model_world: Mat4) {
-        if let Some(ref mut rig) = self.physics_rig {
-            let _ = rig.reset_to_pose_in_world(&self.pose, model_world);
-            let _ = rig.warmup_in_world(&self.skeleton, &mut self.pose, model_world, 10);
-        }
-    }
-
+    /// Disables Bullet physics by resetting to a non-physics player.
     pub fn disable_physics(&mut self) {
-        self.physics_rig = None;
-        self.attached_world_bodies.clear();
+        self.player = self.model.instantiate();
     }
 
-    /// Loads a VMD motion file, mapping all MMD morph types and extracting show/IK tracks.
+    /// Resets Bullet physics to match the current evaluated pose.
     ///
     /// # Errors
-    /// Returns [`MmdError`] if the VMD file cannot be read or parsed.
+    /// Returns [`MmdError`] if Bullet reset fails.
+    pub fn reset_physics(&mut self) -> Result<(), MmdError> {
+        self.player.reset_physics()
+    }
+
+    pub fn set_physics_mode(&mut self, mode: PhysicsMode) {
+        self.player.set_physics_mode(mode);
+    }
+
+    /// Loads a `.vmd` motion file and binds it to this character's model.
+    ///
+    /// # Errors
+    /// Returns [`MmdError`] if reading or parsing the VMD file fails.
     pub fn load_vmd_file(&mut self, path: impl AsRef<Path>) -> Result<usize, MmdError> {
-        let motion = rmmd_vmd::load_file(path)?;
-        let clip = vmd_to_clip_with_mmd_morphs(&motion, &self.skeleton, &self.morph_table);
-        let show_ik = extract_vmd_show_ik(&motion, &self.skeleton);
+        let path_ref = path.as_ref();
+        let clip = self.model.load_vmd_file(path_ref)?;
+        let name = path_ref
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vmd")
+            .to_owned();
         let index = self.clips.len();
-        self.clips.push(clip);
-        self.show_ik_tracks.push(show_ik);
+        self.clips.push((name, clip));
         Ok(index)
     }
 
-    /// Parses raw VMD bytes, mapping all MMD morph types and extracting show/IK tracks.
+    /// Loads a VMD motion from raw bytes and binds it to this character's model.
     ///
     /// # Errors
-    /// Returns [`MmdError`] if the bytes are not valid VMD data.
-    pub fn load_vmd_bytes(&mut self, bytes: &[u8]) -> Result<usize, MmdError> {
-        let motion = rmmd_vmd::parse(bytes)?;
-        let clip = vmd_to_clip_with_mmd_morphs(&motion, &self.skeleton, &self.morph_table);
-        let show_ik = extract_vmd_show_ik(&motion, &self.skeleton);
+    /// Returns [`MmdError`] if parsing or binding fails.
+    pub fn load_vmd_bytes(
+        &mut self,
+        name: impl Into<String>,
+        bytes: &[u8],
+    ) -> Result<usize, MmdError> {
+        let clip = self.model.load_vmd_bytes(bytes)?;
         let index = self.clips.len();
-        self.clips.push(clip);
-        self.show_ik_tracks.push(show_ik);
+        self.clips.push((name.into(), clip));
         Ok(index)
     }
 
-    pub fn play_clip(&mut self, clip_index: usize, mode: PlaybackMode) -> bool {
+    /// Loads and applies a `.vpd` pose file to this character.
+    ///
+    /// # Errors
+    /// Returns [`MmdError`] if reading, parsing, or physics reset fails.
+    pub fn apply_vpd_file(&mut self, path: impl AsRef<Path>) -> Result<(), MmdError> {
+        let vpd = load_vpd_file(path)?;
+        self.active_clip = None;
+        self.player.apply_vpd(&self.model, &vpd)?;
+        self.morph_dirty = true;
+        Ok(())
+    }
+
+    /// Starts playing clip `clip_index`.
+    pub fn play_clip(&mut self, clip_index: usize, looping: bool) -> bool {
         if clip_index >= self.clips.len() {
             return false;
         }
-        self.player.play(clip_index, mode);
-        // Reset physics on the next update once the clip's starting pose is evaluated.
-        self.needs_physics_reset = true;
+        self.active_clip = Some(clip_index);
+        self.time_sec = 0.0;
+        self.looping = looping;
+        self.paused = false;
+        let _ = self.player.reset_pose();
         true
     }
 
-    pub fn blend_to_clip(
-        &mut self,
-        clip_index: usize,
-        mode: PlaybackMode,
-        duration_sec: f32,
-    ) -> bool {
-        if clip_index >= self.clips.len() {
-            return false;
-        }
-        self.player.blend_to(clip_index, mode, duration_sec);
-        true
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
     }
 
+    /// Sets a manual morph weight by UTF-8 name.
     pub fn set_morph_weight(&mut self, name: &str, weight: f32) -> bool {
-        self.morph_evaluator
-            .set_weight_by_name(&self.morph_table, name, weight)
+        let Some(idx) = self.model.find_morph(name) else {
+            return false;
+        };
+        let clamped = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.player
+            .runtime_mut()
+            .pose_mut()
+            .set_morph_weight(idx, clamped);
+        self.player.runtime_mut().expand_morphs();
+        self.player.runtime_mut().evaluate_current_pose();
+        self.morph_dirty = true;
+        true
     }
 
-    pub fn reset_morphs(&mut self) {
-        self.morph_evaluator.reset();
-    }
-
-    pub fn has_sdef(&self) -> bool {
-        !self.sdef_vertices.is_empty()
-    }
-
-    pub fn take_materials_updated(&mut self) -> bool {
-        std::mem::take(&mut self.materials_updated)
-    }
-
-    pub fn take_vertices_updated(&mut self) -> bool {
-        std::mem::take(&mut self.vertices_updated)
-    }
-
-    /// Advances animation, morphs, IK, world-space Bullet3 MMD physics, SDEF/QDEF skinning,
-    /// and toon lights.
+    /// Advances animation/physics and syncs skeleton matrices, vertex morphs, and toon lights.
+    ///
+    /// # Errors
+    /// Returns [`MmdError`] if Bullet physics stepping fails.
     pub fn update(
         &mut self,
         dt_sec: f32,
         master_time_sec: Option<f32>,
-        scene_physics: &ScenePhysics,
-        self_node: NodeId,
-        model_world: Mat4,
+        scene: &mut Scene,
+        assets: &AssetServer,
         sun_direction: Vec3,
-    ) -> &[Mat4] {
-        let mut did_seek = std::mem::take(&mut self.needs_physics_reset);
-        if let Some(master_t) = master_time_sec {
-            if let Some(clip_idx) = self.player.current_clip()
-                && let Some(clip) = self.clips.get(clip_idx)
-            {
-                let target_t = master_t.clamp(0.0, clip.duration.max(0.0));
-                let cur_t = self.player.current_time();
-                let delta = target_t - cur_t;
-                if delta < -0.001 || delta > 0.10 {
-                    self.player.play(clip_idx, PlaybackMode::Clamp);
-                    if target_t > 0.0 {
-                        self.player.update(target_t, &self.clips);
+    ) -> Result<(), MmdError> {
+        let mut evaluated = false;
+        if let Some(clip_idx) = self.active_clip
+            && let Some((_, clip)) = self.clips.get(clip_idx)
+        {
+            let duration = clip.duration_seconds();
+            if let Some(master_t) = master_time_sec {
+                self.time_sec = if duration > 0.0 {
+                    master_t.clamp(0.0, duration)
+                } else {
+                    master_t.max(0.0)
+                };
+            } else if !self.paused && dt_sec.is_finite() && dt_sec > 0.0 {
+                self.time_sec += dt_sec * self.speed;
+                if duration > 0.0 {
+                    if self.looping {
+                        self.time_sec = self.time_sec.rem_euclid(duration);
+                    } else if self.time_sec >= duration {
+                        self.time_sec = duration;
                     }
-                    did_seek = true;
-                } else if delta > 0.0 {
-                    self.player.update(delta, &self.clips);
                 }
             }
-        } else if dt_sec.is_finite() && dt_sec > 0.0 {
-            let prev_t = self.player.current_time();
-            self.player.update(dt_sec, &self.clips);
-            if self.player.current_time() < prev_t {
-                did_seek = true;
+            let frame = self.time_sec * MMD_FPS;
+            let step_dt = if self.paused { 0.0 } else { dt_sec.max(0.0) };
+            self.player.evaluate_frame(clip, frame, step_dt)?;
+            evaluated = true;
+        }
+
+        if evaluated || self.morph_dirty {
+            if let Some(skeleton) = scene.skeleton_pool.get_mut(self.skeleton_key) {
+                self.rig.sync_skeleton_matrices(&self.player, skeleton);
+            }
+            self.sync_vertex_morphs(assets);
+            self.morph_dirty = false;
+        }
+
+        // Toon shader expects light direction pointing toward the surface.
+        let light_dir = (-sun_direction).try_normalize().unwrap_or(Vec3::NEG_Y);
+        for &mat_handle in &self.material_handles {
+            if let Some(mat) = assets.materials.get(mat_handle)
+                && let Some(toon) = mat.as_custom::<MmdToonMaterial>()
+            {
+                toon.set_light_direction(light_dir);
             }
         }
 
-        if let Some(clip_idx) = self.player.current_clip()
-            && let Some(track) = self.show_ik_tracks.get(clip_idx)
-            && !track.is_empty()
-        {
-            let vis = track.apply_to_solver(self.player.current_time(), &mut self.rig_solver);
-            self.show_ik_visible = Some(vis);
-        } else {
-            self.show_ik_visible = None;
+        Ok(())
+    }
+
+    fn sync_vertex_morphs(&mut self, assets: &AssetServer) {
+        if self.submesh_geometries.is_empty() {
+            return;
         }
-
-        self.player.evaluate(
-            &self.clips,
-            &self.skeleton,
-            &mut self.pose,
-            Some(&mut self.clip_morph_state),
-        );
-
-        if self.clip_morph_state.is_dirty() {
-            self.morph_evaluator
-                .sync_from_morph_state(&self.clip_morph_state);
-            self.clip_morph_state.clear_dirty();
-        }
-
-        self.morph_evaluator.evaluate_groups(&self.morph_table);
-
-        let mut verts_changed = false;
-        if let (Some(targets), Some(vstate)) = (&self.morph_targets, &mut self.morph_state) {
-            self.morph_evaluator
-                .sync_vertex_morphs(&self.morph_table, vstate);
-            if targets.apply_to_vertices_if_dirty(
-                &self.base_vertices,
-                vstate,
-                &mut self.morphed_vertices,
-            ) {
-                verts_changed = true;
+        if let Some((first_handle, first_geom)) = self.submesh_geometries.first_mut() {
+            self.rig
+                .sync_vertex_morphs(&self.model, &self.player, first_geom);
+            assets
+                .geometries
+                .update(*first_handle, clone_geometry(first_geom));
+            if let Some(updated_pos) = first_geom.get_attribute("position").cloned() {
+                for (handle, geom) in self.submesh_geometries.iter_mut().skip(1) {
+                    geom.set_attribute("position", updated_pos.clone());
+                    assets.geometries.update(*handle, clone_geometry(geom));
+                }
             }
         }
-        if self.morph_evaluator.apply_uv_morphs_to_vertices(
-            &self.morph_table,
-            &self.base_vertices,
-            &mut self.morphed_vertices,
-        ) {
-            verts_changed = true;
-        }
-        if verts_changed {
-            self.vertices_updated = true;
-        }
-
-        self.morph_evaluator
-            .apply_bone_morphs(&self.morph_table, &mut self.pose);
-
-        if self.morph_evaluator.apply_material_overrides(
-            &self.morph_table,
-            &self.base_materials,
-            &mut self.material_overrides,
-        ) {
-            self.materials_updated = true;
-        }
-
-        if let Some(ref mut rig) = self.physics_rig {
-            self.rig_solver
-                .solve_before_physics(&self.skeleton, &mut self.pose);
-            attach_new_world_bodies(
-                rig,
-                &mut self.attached_world_bodies,
-                scene_physics,
-                self_node,
-            );
-            let _ = rig.sync_world_bodies(scene_physics.world());
-            if did_seek {
-                let _ = rig.reset_to_pose_in_world(&self.pose, model_world);
-                let _ = rig.warmup_in_world(&self.skeleton, &mut self.pose, model_world, 10);
-            } else if dt_sec.is_finite() && dt_sec > 0.0 {
-                let _ = rig.step_in_world(&self.skeleton, &mut self.pose, model_world, dt_sec);
-            }
-            self.rig_solver
-                .solve_after_physics(&self.skeleton, &mut self.pose);
-        } else {
-            self.rig_solver.solve(&self.skeleton, &mut self.pose);
-        }
-
-        if self.use_cpu_mmd_skinning {
-            self.skinner.skin(
-                &self.pose,
-                &self.morphed_vertices,
-                &self.skin_weights,
-                &self.skin_kinds,
-                &self.sdef_vertices,
-                &mut self.skinned_vertices,
-            );
-            self.vertices_updated = true;
-        }
-
-        for toon in &mut self.toon_materials {
-            toon.set_light_direction(sun_direction);
-        }
-
-        self.pose.skin_matrices()
     }
 }
 
-fn attach_new_world_bodies(
-    rig: &mut MmdPhysicsRig,
-    attached: &mut HashSet<BodyHandle>,
-    scene_physics: &ScenePhysics,
-    self_node: NodeId,
+fn clone_geometry(src: &Geometry) -> Geometry {
+    let mut dst = Geometry::new();
+    for (name, attr) in src.attributes() {
+        dst.set_attribute(name, attr.clone());
+    }
+    *dst.index_attribute_mut() = src.index_attribute().cloned();
+    dst.topology = src.topology;
+    dst.draw_range = src.draw_range.clone();
+    dst.bounding_box = src.bounding_box;
+    dst.bounding_sphere = src.bounding_sphere;
+    dst
+}
+
+fn bind_pmx_textures(
+    toon: &MmdToonMaterial,
+    meta: &MmdMaterial,
+    base_dir: &Path,
+    assets: &AssetServer,
 ) {
-    let world = scene_physics.world();
-    for (nid, handle) in scene_physics.body_handles() {
-        if nid == self_node || !attached.insert(handle) {
+    if let Some(ref rel) = meta.albedo_texture
+        && let Some(handle) = load_pmx_texture(base_dir, rel, ColorSpace::Srgb, assets)
+    {
+        toon.set_albedo_map(Some(handle));
+    }
+
+    if let Some(ref rel) = meta.sphere_texture
+        && let Some(handle) = load_pmx_texture(base_dir, rel, ColorSpace::Srgb, assets)
+    {
+        toon.set_sphere_map(Some(handle));
+    }
+
+    if let Some(ref rel) = meta.toon_texture
+        && let Some(handle) = load_pmx_texture(base_dir, rel, ColorSpace::Srgb, assets)
+    {
+        toon.set_toon_map(Some(handle));
+    } else if let Some(shared_idx) = meta.shared_toon_index {
+        let handle = create_shared_toon_texture(shared_idx, assets);
+        toon.set_toon_map(Some(handle));
+    }
+}
+
+fn create_shared_toon_texture(index: u8, assets: &AssetServer) -> TextureHandle {
+    let (pixels, w, h) = generate_shared_toon_rgba(index);
+    let img = Image::new(
+        w,
+        h,
+        1,
+        ImageDimension::D2,
+        PixelFormat::Rgba8Unorm,
+        Some(pixels.to_vec()),
+    );
+    let img_handle = assets.images.add(img);
+    let mut tex = Texture::new_2d(Some("mmd_shared_toon"), img_handle);
+    tex.sampler = TextureSampler::LINEAR_CLAMP;
+    tex.color_space = ColorSpace::Srgb;
+    assets.textures.add(tex)
+}
+
+fn load_pmx_texture(
+    base_dir: &Path,
+    relative: &str,
+    color_space: ColorSpace,
+    assets: &AssetServer,
+) -> Option<TextureHandle> {
+    let normalized = relative.replace('\\', "/");
+    let joined = base_dir.join(&normalized);
+    let resolved = resolve_case_insensitive_path(&joined);
+    let rgba = image::ImageReader::open(&resolved)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?
+        .to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let img = Image::new(
+        w,
+        h,
+        1,
+        ImageDimension::D2,
+        PixelFormat::Rgba8Unorm,
+        Some(rgba.into_raw()),
+    );
+    let img_handle = assets.images.add(img);
+    let mut tex = Texture::new_2d(Some(&normalized), img_handle);
+    tex.color_space = color_space;
+    Some(assets.textures.add(tex))
+}
+
+/// Resolves Windows-authored PMX texture paths case-insensitively on Linux filesystems.
+pub(crate) fn resolve_case_insensitive_path(path: &Path) -> PathBuf {
+    if path.exists() {
+        return path.to_path_buf();
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        let next = cur.join(comp);
+        if next.exists() {
+            cur = next;
             continue;
         }
-        let _ = rig.attach_world_body(world, handle, 0xFFFF);
+        let Some(target) = comp.as_os_str().to_str() else {
+            return path.to_path_buf();
+        };
+        let found = std::fs::read_dir(&cur).ok().and_then(|entries| {
+            entries.flatten().find_map(|entry| {
+                let name = entry.file_name();
+                name.to_str()
+                    .filter(|s| s.eq_ignore_ascii_case(target))
+                    .map(|_| entry.path())
+            })
+        });
+        match found {
+            Some(matched) => cur = matched,
+            None => return path.to_path_buf(),
+        }
     }
+    cur
 }

@@ -1,11 +1,13 @@
-//! 3D camera projection, view matrices, and keyframe camera animation tracks (`camera_play`).
+//! 3D camera projection, `myth_scene::Camera` synchronization, and keyframe/VMD camera tracks.
 
 use std::path::Path;
 
-use glam::{Mat4, Vec3};
-use mani::mmd::MmdError;
-use mani::mmd::rmmd::vmd as rmmd_vmd;
-use mani::render3d::Camera3D;
+use glam::{Affine3A, EulerRot, Mat4, Quat, Vec3};
+use mani::mmd::mmd_anim_format::vmd::VmdParsedCameraFrame;
+use mani::mmd::mmd_anim_format::{parse_vmd_animation, sample_vmd_camera_frames};
+use mani::mmd::{MMD_FPS, MMD_TO_METERS, MmdError, pmx_position_to_myth};
+use mani::render3d::myth_resources::AntiAliasingMode;
+use mani::scene::{Camera, ProjectionType, RenderCamera};
 
 const FOV_DEG_MIN: f32 = 5.0;
 const FOV_DEG_MAX: f32 = 160.0;
@@ -51,6 +53,7 @@ pub struct CameraTrack {
 }
 
 impl CameraTrack {
+    #[must_use]
     pub fn duration(&self) -> f32 {
         self.keyframes.last().map_or(0.0, |kf| kf.time_sec.max(0.0))
     }
@@ -64,7 +67,7 @@ struct ActiveCameraPlayback {
 
 #[derive(Debug, Clone)]
 struct ActiveVmdCamera {
-    frames: Vec<rmmd_vmd::CameraFrame>,
+    frames: Vec<VmdParsedCameraFrame>,
     duration_sec: f32,
     elapsed: f32,
     looping: bool,
@@ -80,12 +83,16 @@ pub struct SceneCamera {
     pub projection: CameraProjection,
     pub near: f32,
     pub far: f32,
+    pub aa_mode: AntiAliasingMode,
+    myth_camera: Camera,
     playback: Option<ActiveCameraPlayback>,
     vmd_playback: Option<ActiveVmdCamera>,
 }
 
 impl Default for SceneCamera {
     fn default() -> Self {
+        let mut myth_camera = Camera::new_perspective(60.0, 16.0 / 9.0, 0.1);
+        myth_camera.set_far(200.0);
         Self {
             position: Vec3::new(0.0, 2.0, 5.0),
             target: Vec3::ZERO,
@@ -93,6 +100,8 @@ impl Default for SceneCamera {
             projection: CameraProjection::default(),
             near: 0.1,
             far: 200.0,
+            aa_mode: AntiAliasingMode::None,
+            myth_camera,
             playback: None,
             vmd_playback: None,
         }
@@ -125,16 +134,17 @@ impl SceneCamera {
     /// # Errors
     /// Returns [`MmdError`] if the VMD file cannot be read or parsed.
     pub fn play_vmd(&mut self, path: &Path, looping: bool, speed: f32) -> Result<(), MmdError> {
-        let motion = rmmd_vmd::load_file(path)?;
+        let bytes = std::fs::read(path)?;
+        let parsed = parse_vmd_animation(&bytes)?;
         self.playback = None;
-        if motion.camera_frames.is_empty() {
+        if parsed.camera_frames.is_empty() {
             self.vmd_playback = None;
             return Ok(());
         }
-        let mut frames = motion.camera_frames;
+        let mut frames = parsed.camera_frames;
         frames.sort_by_key(|f| f.frame);
         let max_frame = frames.last().map_or(0, |f| f.frame);
-        let duration_sec = (max_frame as f32) / rmmd_vmd::FPS;
+        let duration_sec = (max_frame as f32) / MMD_FPS;
         let speed = if speed.is_finite() && speed > 0.0 {
             speed
         } else {
@@ -156,10 +166,12 @@ impl SceneCamera {
         self.vmd_playback = None;
     }
 
+    #[must_use]
     pub fn is_playing(&self) -> bool {
         self.playback.is_some() || self.vmd_playback.is_some()
     }
 
+    #[must_use]
     pub fn has_vmd_playback(&self) -> bool {
         self.vmd_playback.is_some()
     }
@@ -221,31 +233,11 @@ impl SceneCamera {
         }
     }
 
-    fn sample_vmd(&mut self) {
-        let Some(ref vmd) = self.vmd_playback else {
-            return;
-        };
-        if let Some(sample) = rmmd_vmd::sample_camera(&vmd.frames, vmd.elapsed) {
-            self.position = Vec3::from_array(sample.position);
-            self.target = Vec3::from_array(sample.target);
-            self.up = Vec3::from_array(sample.up).normalize_or(Vec3::Y);
-            self.projection = CameraProjection::Perspective {
-                fov_deg: sample
-                    .fov_y_rad
-                    .to_degrees()
-                    .clamp(FOV_DEG_MIN, FOV_DEG_MAX),
-            };
-        }
-    }
-
-    /// Builds a `mani::render3d::Camera3D` for a viewport of `(width, height)`.
-    pub fn to_render_camera(&self, width: u32, height: u32) -> Camera3D {
-        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
-        let near = self.near.max(NEAR_MIN);
-        let far = self.far.max(near + 0.1);
-
-        let forward = self.target - self.position;
+    /// Computes the right-handed view matrix for this camera.
+    #[must_use]
+    pub fn view_matrix(&self) -> Mat4 {
         let eye = self.position;
+        let forward = self.target - eye;
         let target = if forward.length_squared() > 1e-8 {
             self.target
         } else {
@@ -256,9 +248,16 @@ impl SceneCamera {
         } else {
             Vec3::Y
         };
-        let view = Mat4::look_at_rh(eye, target, up);
+        Mat4::look_at_rh(eye, target, up)
+    }
 
-        let proj = match self.projection {
+    /// Computes the right-handed projection matrix for a viewport of `(width, height)`.
+    #[must_use]
+    pub fn proj_matrix(&self, width: u32, height: u32) -> Mat4 {
+        let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+        let near = self.near.max(NEAR_MIN);
+        let far = self.far.max(near + 0.1);
+        match self.projection {
             CameraProjection::Perspective { fov_deg } => {
                 let clamped_fov = fov_deg.clamp(FOV_DEG_MIN, FOV_DEG_MAX);
                 Mat4::perspective_rh(clamped_fov.to_radians(), aspect, near, far)
@@ -268,15 +267,70 @@ impl SceneCamera {
                 let hw = hh * aspect;
                 Mat4::orthographic_rh(-hw, hw, -hh, hh, near, far)
             }
+        }
+    }
+
+    /// Synchronizes the internal `myth_scene::Camera` and extracts a [`RenderCamera`] snapshot.
+    pub fn extract_render_camera(&mut self, width: u32, height: u32) -> RenderCamera {
+        let w = width.max(1) as f32;
+        let h = height.max(1) as f32;
+        let aspect = w / h;
+        let near = self.near.max(NEAR_MIN);
+        let far = self.far.max(near + 0.1);
+
+        self.myth_camera.set_viewport_size(w, h);
+        self.myth_camera.set_aspect(aspect);
+        self.myth_camera.set_near(near);
+        self.myth_camera.set_far(far);
+        self.myth_camera.set_aa_mode(self.aa_mode);
+
+        match self.projection {
+            CameraProjection::Perspective { fov_deg } => {
+                if self.myth_camera.projection_type() != ProjectionType::Perspective {
+                    self.myth_camera
+                        .set_projection_type(ProjectionType::Perspective);
+                }
+                self.myth_camera
+                    .set_fov_degrees_continuous(fov_deg.clamp(FOV_DEG_MIN, FOV_DEG_MAX));
+            }
+            CameraProjection::Orthographic { half_height } => {
+                if self.myth_camera.projection_type() != ProjectionType::Orthographic {
+                    self.myth_camera
+                        .set_projection_type(ProjectionType::Orthographic);
+                }
+                self.myth_camera
+                    .set_ortho_size_continuous(half_height.max(0.01));
+            }
+        }
+
+        let world_xform = Affine3A::from_mat4(self.view_matrix().inverse());
+        self.myth_camera.step_frame();
+        self.myth_camera.update_view_projection(&world_xform);
+        self.myth_camera.extract_render_camera()
+    }
+
+    fn sample_vmd(&mut self) {
+        let Some(ref vmd) = self.vmd_playback else {
+            return;
+        };
+        let frame = vmd.elapsed * MMD_FPS;
+        let Some(state) = sample_vmd_camera_frames(&vmd.frames, frame) else {
+            return;
         };
 
-        Camera3D {
-            view,
-            proj,
-            position: eye,
-            near,
-            far,
-        }
+        // VMD stores target position, distance, and LH Euler angles (pitch, yaw, roll).
+        let target_lh = Vec3::from_array(state.position);
+        let [rx, ry, rz] = state.rotation;
+        let rot = Quat::from_euler(EulerRot::YXZ, -ry, -rx, rz);
+        let eye_lh = target_lh + rot * Vec3::new(0.0, 0.0, state.distance);
+        let up_lh = rot * Vec3::Y;
+
+        self.target = Vec3::from_array(pmx_position_to_myth(target_lh.to_array(), MMD_TO_METERS));
+        self.position = Vec3::from_array(pmx_position_to_myth(eye_lh.to_array(), MMD_TO_METERS));
+        self.up = Vec3::new(up_lh.x, up_lh.y, -up_lh.z).normalize_or(Vec3::Y);
+        self.projection = CameraProjection::Perspective {
+            fov_deg: state.fov.clamp(FOV_DEG_MIN, FOV_DEG_MAX),
+        };
     }
 
     fn sample_playback(&mut self) {

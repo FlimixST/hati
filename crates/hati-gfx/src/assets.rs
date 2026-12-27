@@ -1,8 +1,8 @@
-//! Long-lived UI asset cache built directly on `mani` v0.3 primitives.
-//!
-//! Uses `mani::gpu::TextureCache`, `mani::core::AsyncImageLoader`,
-//! `mani::render2d::FontAtlas`, and `mani::render2d::{SvgCache, GpuAtlas}`.
+//! Long-lived UI asset cache built on `mani` primitives:
+//! `mani::gpu::TextureCache`, `mani::core::AsyncImageLoader`,
+//! `mani::render2d::TextEngine` (`parley`), and `vello_svg::usvg::Tree`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,9 +15,7 @@ use mani::core::{
     LoadRequestResult, LoadSubmitStatus,
 };
 use mani::gpu::{GpuContext, GpuTexture, TextureCache, TextureId};
-use mani::render2d::{
-    AtlasRect, FontAtlas, FontVariation, GpuAtlas, SvgCache, TextMetrics, TextStyle,
-};
+use mani::render2d::{Error2D, TextEngine, parley, parse_svg, peniko, vello_svg};
 use thiserror::Error;
 
 use crate::fontconfig;
@@ -32,7 +30,6 @@ const PIXMAPS_MAX: usize = 128;
 const PIXMAP_DIM_PX_MAX: u32 = 8192;
 const PIXMAP_BUDGET_BYTES_MAX: usize = 256 * 1024 * 1024;
 const SVG_RECYCLE_THRESHOLD: usize = 512;
-const ATLAS_DIM: u32 = 2048;
 const IMAGE_WORKERS: usize = 2;
 const IMAGE_QUEUE_CAPACITY: usize = 128;
 
@@ -60,20 +57,76 @@ pub enum AssetError {
     PixmapNotFound,
     #[error("font load failed: {0}")]
     FontLoad(String),
-    #[error("atlas init failed: {0}")]
-    Atlas(#[from] mani::render2d::Error2D),
+    #[error("2d render error: {0}")]
+    Render2D(#[from] Error2D),
     #[error("gpu upload failed: {0}")]
     Gpu(#[from] mani::gpu::GpuError),
     #[error("io failed: {0}")]
     Io(#[from] std::io::Error),
 }
 
-/// CPU-backed RGBA8 pixmap stored in memory until uploaded to `TextureCache`.
+/// OpenType font variation axis tag and value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontVariation {
+    pub tag: [u8; 4],
+    pub value: f32,
+}
+
+impl FontVariation {
+    #[inline]
+    pub const fn new(tag: [u8; 4], value: f32) -> Self {
+        Self { tag, value }
+    }
+
+    #[inline]
+    pub const fn weight(value: f32) -> Self {
+        Self {
+            tag: *b"wght",
+            value,
+        }
+    }
+}
+
+/// Resolved text shaping parameters passed to [`UiAssets::layout_text`] and [`UiAssets::measure_text`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextStyle {
+    pub family: Option<String>,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub weight: u16,
+    pub italic: bool,
+    pub max_width: Option<f32>,
+    pub variations: Vec<FontVariation>,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            family: None,
+            font_size: 14.0,
+            line_height: 17.5,
+            weight: 400,
+            italic: false,
+            max_width: None,
+            variations: Vec::new(),
+        }
+    }
+}
+
+/// Measured text layout bounds in logical pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TextMetrics {
+    pub width: f32,
+    pub height: f32,
+}
+
+/// CPU-backed RGBA8 pixmap stored in memory for Vello drawing and optional GPU upload.
 #[derive(Debug, Clone)]
 pub struct MemoryPixmap {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+    pub image: peniko::ImageData,
     pub generation: u64,
 }
 
@@ -82,6 +135,7 @@ pub struct MemoryPixmap {
 pub enum AcquireImageResult<'a> {
     Ready {
         texture: &'a GpuTexture,
+        image: &'a peniko::ImageData,
         width: u32,
         height: u32,
         cache_key: u64,
@@ -94,12 +148,12 @@ pub enum AcquireImageResult<'a> {
 pub struct UiAssets {
     base_dir: PathBuf,
     waker: Waker,
-    fonts: Option<FontAtlas>,
+    text_engine: TextEngine,
     loaded_font_specs: HashMap<String, Option<String>>,
-    svgs: Option<SvgCache>,
-    svg_gpu: Option<GpuAtlas>,
-    svg_files: HashMap<PathBuf, Vec<u8>>,
+    svg_trees: HashMap<u64, Arc<vello_svg::usvg::Tree>>,
+    svg_path_trees: HashMap<PathBuf, Arc<vello_svg::usvg::Tree>>,
     image_cache: TextureCache<u64>,
+    image_data_cache: HashMap<u64, peniko::ImageData>,
     pixmap_cache: TextureCache<String>,
     pixmap_generations: HashMap<String, u64>,
     image_loader: Option<AsyncImageLoader>,
@@ -116,12 +170,12 @@ impl UiAssets {
         Self {
             base_dir: PathBuf::from("."),
             waker,
-            fonts: None,
+            text_engine: TextEngine::new(),
             loaded_font_specs: HashMap::new(),
-            svgs: None,
-            svg_gpu: None,
-            svg_files: HashMap::new(),
+            svg_trees: HashMap::new(),
+            svg_path_trees: HashMap::new(),
             image_cache: TextureCache::new(IMAGE_ENTRIES_MAX, IMAGE_BUDGET_BYTES_MAX),
+            image_data_cache: HashMap::new(),
             pixmap_cache: TextureCache::new(PIXMAPS_MAX, PIXMAP_BUDGET_BYTES_MAX),
             pixmap_generations: HashMap::new(),
             image_loader: None,
@@ -145,71 +199,36 @@ impl UiAssets {
     pub fn set_base_dir(&mut self, dir: impl Into<PathBuf>) {
         self.base_dir = dir.into();
         self.loaded_font_specs.clear();
-        self.svg_files.clear();
+        self.svg_path_trees.clear();
     }
 
     /// Drops all GPU textures before destroying the WebGPU device.
     pub fn release_gpu(&mut self) {
         self.image_cache.clear();
+        self.image_data_cache.clear();
         self.pixmap_cache.clear();
         self.pixmap_generations.clear();
-        self.svg_gpu = None;
     }
 
-    pub fn fonts(&self) -> Option<&FontAtlas> {
-        self.fonts.as_ref()
+    pub fn text_engine(&self) -> &TextEngine {
+        &self.text_engine
     }
 
-    pub fn fonts_mut(&mut self) -> Option<&mut FontAtlas> {
-        self.fonts.as_mut()
+    pub fn text_engine_mut(&mut self) -> &mut TextEngine {
+        &mut self.text_engine
     }
 
-    /// Returns the mutable font atlas alongside all live GPU textures (SVG atlas, images, pixmaps)
-    /// via disjoint field borrows so callers can sync fonts and bind textures in one render pass.
-    pub fn render_resources(&mut self) -> (Option<&mut FontAtlas>, Vec<(TextureId, &GpuTexture)>) {
-        let mut textures = Vec::with_capacity(1 + self.image_cache.len() + self.pixmap_cache.len());
-        if let Some(svg_gpu) = self.svg_gpu.as_ref() {
-            let tex = svg_gpu.texture();
-            textures.push((tex.id(), tex));
-        }
-        for tex in self.image_cache.textures() {
-            textures.push((tex.id(), tex));
-        }
-        for tex in self.pixmap_cache.textures() {
-            textures.push((tex.id(), tex));
-        }
-        (self.fonts.as_mut(), textures)
-    }
-
-    /// Lazily initializes and returns the `FontAtlas`.
-    ///
-    /// # Errors
-    /// Returns [`AssetError::Atlas`] if the backing atlas cannot be allocated.
-    pub fn ensure_fonts(&mut self) -> Result<&mut FontAtlas, AssetError> {
-        if self.fonts.is_none() {
-            let atlas = match FontAtlas::new(ATLAS_DIM, ATLAS_DIM) {
-                Ok(atlas) => atlas,
-                Err(_) => FontAtlas::new_empty(ATLAS_DIM, ATLAS_DIM)?,
-            };
-            self.fonts = Some(atlas);
-        }
-        self.fonts
-            .as_mut()
-            .ok_or_else(|| AssetError::FontLoad("font atlas unavailable".to_string()))
-    }
-
-    /// Loads a font file from disk into `FontAtlas` and returns its primary family name.
+    /// Loads a font file from disk into the text engine and returns its primary family name.
     ///
     /// # Errors
     /// Returns [`AssetError::FontLoad`] if reading the file fails.
     pub fn load_font_file(&mut self, raw_path: &str) -> Result<Option<String>, AssetError> {
         let resolved = self.resolve_path(raw_path);
         let bytes = fs::read(&resolved).map_err(|e| AssetError::FontLoad(e.to_string()))?;
-        let family = self.ensure_fonts()?.load_font_bytes(bytes);
-        Ok(family)
+        Ok(self.register_font_bytes(bytes))
     }
 
-    /// Resolves a fontconfig family pattern to a file and loads it into `FontAtlas`.
+    /// Resolves a fontconfig family pattern to a file and loads it into the text engine.
     ///
     /// # Errors
     /// Returns [`AssetError::FontLoad`] if the family cannot be resolved or read.
@@ -217,11 +236,10 @@ impl UiAssets {
         let path = fontconfig::resolve_font_family(family)
             .ok_or_else(|| AssetError::FontLoad(format!("font family not found: {family}")))?;
         let bytes = fs::read(&path).map_err(|e| AssetError::FontLoad(e.to_string()))?;
-        let resolved_name = self.ensure_fonts()?.load_font_bytes(bytes);
-        Ok(resolved_name)
+        Ok(self.register_font_bytes(bytes))
     }
 
-    /// Builds a `TextStyle` from a font spec (`family`, file path, or `family#wght=700,ital=1`).
+    /// Builds a [`TextStyle`] from a font spec (`family`, file path, or `family#wght=700,ital=1`).
     pub fn resolve_text_style(
         &mut self,
         opt_spec: Option<&str>,
@@ -229,7 +247,6 @@ impl UiAssets {
         line_height: f32,
         max_width: Option<f32>,
     ) -> Result<TextStyle, AssetError> {
-        let _ = self.ensure_fonts()?;
         let mut style = TextStyle {
             font_size: font_size.max(1.0),
             line_height: line_height.max(font_size * 1.2),
@@ -266,116 +283,122 @@ impl UiAssets {
         Ok(style)
     }
 
+    /// Shapes and lays out `text` using Parley with `style` and `color`.
+    pub fn layout_text(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        color: peniko::Color,
+    ) -> parley::Layout<peniko::Brush> {
+        let font_size = style.font_size.max(1.0);
+        let line_height = style.line_height.max(font_size);
+        let variations: Vec<parley::FontVariation> = style
+            .variations
+            .iter()
+            .filter(|v| v.value.is_finite())
+            .map(|v| parley::FontVariation {
+                tag: parley::setting::Tag::new(&v.tag),
+                value: v.value,
+            })
+            .collect();
+
+        let mut builder = self.text_engine.ranged_builder(text, 1.0, true);
+        builder.push_default(parley::StyleProperty::FontSize(font_size));
+        builder.push_default(parley::StyleProperty::LineHeight(
+            parley::LineHeight::Absolute(line_height),
+        ));
+        builder.push_default(parley::StyleProperty::FontWeight(parley::FontWeight::new(
+            f32::from(style.weight),
+        )));
+        if style.italic {
+            builder.push_default(parley::StyleProperty::FontStyle(parley::FontStyle::Italic));
+        }
+        if let Some(family) = style.family.as_deref() {
+            builder.push_default(parley::StyleProperty::FontFamily(
+                parley::FontFamily::Source(Cow::Borrowed(family)),
+            ));
+        }
+        if !variations.is_empty() {
+            builder.push_default(parley::StyleProperty::FontVariations(
+                parley::FontVariations::List(Cow::Owned(variations)),
+            ));
+        }
+        builder.push_default(parley::StyleProperty::Brush(peniko::Brush::Solid(color)));
+
+        let mut layout = builder.build(text);
+        layout.break_all_lines(style.max_width);
+        layout
+    }
+
     /// Measures text layout bounds without rasterizing glyphs.
-    ///
-    /// # Errors
-    /// Returns [`AssetError`] if the font atlas cannot be initialized.
     pub fn measure_text(
         &mut self,
         text: &str,
         style: &TextStyle,
     ) -> Result<TextMetrics, AssetError> {
-        Ok(self.ensure_fonts()?.measure(text, style))
+        let layout = self.layout_text(text, style, peniko::Color::WHITE);
+        Ok(TextMetrics {
+            width: layout.width(),
+            height: layout.height(),
+        })
     }
 
-    /// Lazily initializes and returns the `SvgCache`.
+    /// Parses and caches an inline SVG string as a [`vello_svg::usvg::Tree`].
     ///
     /// # Errors
-    /// Returns [`AssetError::Atlas`] if the backing atlas cannot be allocated.
-    pub fn ensure_svgs(&mut self) -> Result<&mut SvgCache, AssetError> {
-        if self.svgs.is_none() {
-            self.svgs = Some(SvgCache::new(ATLAS_DIM, ATLAS_DIM)?);
+    /// Returns [`AssetError::Render2D`] if SVG parsing fails.
+    pub fn load_svg_str(&mut self, svg: &str) -> Result<Arc<vello_svg::usvg::Tree>, AssetError> {
+        let key = fnv1a_64(0, svg.as_bytes());
+        if let Some(tree) = self.svg_trees.get(&key) {
+            return Ok(Arc::clone(tree));
         }
-        self.svgs
-            .as_mut()
-            .ok_or_else(|| AssetError::FontLoad("svg cache unavailable".to_string()))
+        let tree = Arc::new(parse_svg(svg)?);
+        if self.svg_trees.len() >= SVG_RECYCLE_THRESHOLD {
+            self.svg_trees.clear();
+        }
+        self.svg_trees.insert(key, Arc::clone(&tree));
+        Ok(tree)
     }
 
-    /// Rasterizes an SVG into the cached CPU atlas, returning its allocated rect.
+    /// Reads, parses, and caches an SVG file from disk as a [`vello_svg::usvg::Tree`].
     ///
     /// # Errors
-    /// Returns [`AssetError::Atlas`] if SVG parsing or packing fails.
-    pub fn rasterize_svg(
-        &mut self,
-        svg_bytes: &[u8],
-        width: u32,
-        height: u32,
-    ) -> Result<AtlasRect, AssetError> {
-        let svgs = self.ensure_svgs()?;
-        Ok(svgs.get_or_rasterize(svg_bytes, width, height)?)
-    }
-
-    /// Rasterizes an SVG file from disk, caching its file bytes in memory so repeated frames
-    /// do not perform filesystem I/O.
-    ///
-    /// # Errors
-    /// Returns [`AssetError::Io`] if reading the file fails or [`AssetError::Atlas`] on raster error.
-    pub fn rasterize_svg_path(
+    /// Returns [`AssetError::Io`] on read failure or [`AssetError::Render2D`] on parse failure.
+    pub fn load_svg_path(
         &mut self,
         raw_path: &str,
-        width: u32,
-        height: u32,
-    ) -> Result<AtlasRect, AssetError> {
-        const SVG_FILES_MAX: usize = 512;
+    ) -> Result<Arc<vello_svg::usvg::Tree>, AssetError> {
         let resolved = self.resolve_path(raw_path);
-        if !self.svg_files.contains_key(&resolved) {
-            let bytes = fs::read(&resolved)?;
-            if self.svg_files.len() >= SVG_FILES_MAX {
-                self.svg_files.clear();
-            }
-            self.svg_files.insert(resolved.clone(), bytes);
+        if let Some(tree) = self.svg_path_trees.get(&resolved) {
+            return Ok(Arc::clone(tree));
         }
-        let bytes = self
-            .svg_files
-            .get(&resolved)
-            .ok_or_else(|| AssetError::FontLoad("svg cache entry missing".to_string()))?;
-        if self.svgs.is_none() {
-            self.svgs = Some(SvgCache::new(ATLAS_DIM, ATLAS_DIM)?);
+        let source = fs::read_to_string(&resolved)?;
+        let tree = Arc::new(parse_svg(&source)?);
+        if self.svg_path_trees.len() >= SVG_RECYCLE_THRESHOLD {
+            self.svg_path_trees.clear();
         }
-        let svgs = self
-            .svgs
-            .as_mut()
-            .ok_or_else(|| AssetError::FontLoad("svg cache unavailable".to_string()))?;
-        Ok(svgs.get_or_rasterize(bytes, width, height)?)
-    }
-
-    /// Syncs the CPU `SvgCache` atlas to its GPU `GpuAtlas` using incremental dirty-band uploads.
-    pub fn sync_svg_atlas(&mut self, ctx: &GpuContext) -> Option<&GpuTexture> {
-        let svgs = self.svgs.as_mut()?;
-        let gpu_atlas = self
-            .svg_gpu
-            .get_or_insert_with(|| GpuAtlas::new(ctx, "hati-svg-atlas"));
-        let _ = gpu_atlas.sync(ctx, svgs.atlas_mut());
-        Some(gpu_atlas.texture())
-    }
-
-    pub fn svg_gpu_texture(&self) -> Option<&GpuTexture> {
-        self.svg_gpu.as_ref().map(GpuAtlas::texture)
-    }
-
-    pub fn svg_texture_id(&self) -> Option<TextureId> {
-        self.svg_gpu.as_ref().map(GpuAtlas::texture_id)
+        self.svg_path_trees.insert(resolved, Arc::clone(&tree));
+        Ok(tree)
     }
 
     pub fn clear_svgs(&mut self) {
-        if let Some(svgs) = self.svgs.as_mut() {
-            svgs.clear();
-        }
+        self.svg_trees.clear();
+        self.svg_path_trees.clear();
     }
 
     pub fn maybe_recycle_svgs(&mut self) -> bool {
-        let should_clear = self
-            .svgs
-            .as_ref()
-            .is_some_and(|svgs| svgs.len() >= SVG_RECYCLE_THRESHOLD);
-        if should_clear {
+        let total = self
+            .svg_trees
+            .len()
+            .saturating_add(self.svg_path_trees.len());
+        if total >= SVG_RECYCLE_THRESHOLD {
             self.clear_svgs();
             return true;
         }
         false
     }
 
-    /// Looks up a GPU-cached image or queues an off-thread decode without blocking.
+    /// Looks up a cached image or queues an off-thread decode without blocking.
     pub fn acquire_image(&mut self, raw_path: &str, max_dim_px: u32) -> AcquireImageResult<'_> {
         if max_dim_px == 0 || raw_path.is_empty() {
             return AcquireImageResult::Failed;
@@ -385,19 +408,21 @@ impl UiAssets {
         let resolved = self.resolve_path(raw_path);
         let key_hash = fnv1a_64(u64::from(bucket), resolved.as_os_str().as_encoded_bytes());
 
-        if self.image_cache.contains_key(&key_hash) {
-            return match self.image_cache.get(&key_hash) {
-                Some(texture) => {
-                    let (width, height) = texture.size();
-                    AcquireImageResult::Ready {
-                        texture,
-                        width,
-                        height,
-                        cache_key: key_hash,
-                    }
-                }
-                None => AcquireImageResult::Failed,
-            };
+        if self.image_cache.contains_key(&key_hash) && self.image_data_cache.contains_key(&key_hash)
+        {
+            if let Some(texture) = self.image_cache.get(&key_hash)
+                && let Some(image) = self.image_data_cache.get(&key_hash)
+            {
+                let (width, height) = texture.size();
+                return AcquireImageResult::Ready {
+                    texture,
+                    image,
+                    width,
+                    height,
+                    cache_key: key_hash,
+                };
+            }
+            return AcquireImageResult::Failed;
         }
         if self.failed_images.contains(&key_hash) {
             return AcquireImageResult::Failed;
@@ -421,6 +446,11 @@ impl UiAssets {
         self.image_cache.get(&key_hash)
     }
 
+    /// Returns a cached CPU-backed [`peniko::ImageData`] by key without issuing a load.
+    pub fn get_cached_image_data(&self, key_hash: u64) -> Option<&peniko::ImageData> {
+        self.image_data_cache.get(&key_hash)
+    }
+
     /// Inserts an externally constructed GPU texture (such as an imported DMA-BUF) into the cache.
     pub fn insert_external_image(
         &mut self,
@@ -437,7 +467,8 @@ impl UiAssets {
         !self.pending_decoded.is_empty() || self.images_dirty.load(Ordering::Acquire)
     }
 
-    /// Uploads a bounded batch of decoded images to GPU VRAM. Returns true if any changed.
+    /// Uploads a bounded batch of decoded images to GPU VRAM and caches their `peniko::ImageData`.
+    /// Returns true if any changed.
     pub fn pump_images(&mut self, ctx: Option<&GpuContext>) -> bool {
         let Some(ctx) = ctx else {
             return false;
@@ -473,6 +504,13 @@ impl UiAssets {
                     ) {
                         log::warn!("failed to upload decoded image: {err}");
                         record_failed_image(&mut self.failed_images, key_hash);
+                    } else {
+                        let peniko_img = rgba_to_peniko_image(img.width, img.height, img.rgba);
+                        self.image_data_cache.insert(key_hash, peniko_img);
+                        if self.image_data_cache.len() > IMAGE_ENTRIES_MAX {
+                            let cache = &self.image_cache;
+                            self.image_data_cache.retain(|k, _| cache.contains_key(k));
+                        }
                     }
                 }
                 Ok(img) => {
@@ -554,6 +592,7 @@ impl UiAssets {
             }
         }
 
+        let image = rgba_to_peniko_image(width, height, pixels.clone());
         self.pixmap_gen = self.pixmap_gen.wrapping_add(1);
         self.pixmap_bytes = next_total;
         self.pixmaps.insert(
@@ -562,6 +601,7 @@ impl UiAssets {
                 width,
                 height,
                 pixels,
+                image,
                 generation: self.pixmap_gen,
             },
         );
@@ -580,6 +620,11 @@ impl UiAssets {
 
     pub fn pixmap(&self, key: &str) -> Option<&MemoryPixmap> {
         self.pixmaps.get(key)
+    }
+
+    /// Returns a cheap cloned [`peniko::ImageData`] handle for the stored pixmap.
+    pub fn pixmap_image(&self, key: &str) -> Option<peniko::ImageData> {
+        self.pixmaps.get(key).map(|p| p.image.clone())
     }
 
     /// Uploads a stored `MemoryPixmap` to `TextureCache` on demand and returns its GPU texture.
@@ -620,6 +665,21 @@ impl UiAssets {
         palette::extract_seed_from_file(&self.base_dir, raw_path)
     }
 
+    fn register_font_bytes(&mut self, bytes: Vec<u8>) -> Option<String> {
+        let blob = peniko::Blob::new(Arc::new(bytes));
+        let registered = self
+            .text_engine
+            .font_context_mut()
+            .collection
+            .register_fonts(blob, None);
+        let (family_id, _) = registered.first()?;
+        self.text_engine
+            .font_context_mut()
+            .collection
+            .family_name(*family_id)
+            .map(str::to_owned)
+    }
+
     fn resolve_path(&self, raw_path: &str) -> PathBuf {
         let path = Path::new(raw_path);
         if path.is_absolute() {
@@ -633,7 +693,7 @@ impl UiAssets {
         let candidate = self.resolve_path(raw_name);
         if candidate.is_file() {
             if let Ok(bytes) = fs::read(&candidate)
-                && let Some(family) = self.ensure_fonts()?.load_font_bytes(bytes)
+                && let Some(family) = self.register_font_bytes(bytes)
             {
                 return Ok(Some(family));
             }
@@ -644,7 +704,7 @@ impl UiAssets {
         }
         if let Some(path) = fontconfig::resolve_font_family(raw_name)
             && let Ok(bytes) = fs::read(&path)
-            && let Some(family) = self.ensure_fonts()?.load_font_bytes(bytes)
+            && let Some(family) = self.register_font_bytes(bytes)
         {
             return Ok(Some(family));
         }
@@ -669,6 +729,16 @@ impl UiAssets {
                 waker.wake();
             }),
         ));
+    }
+}
+
+fn rgba_to_peniko_image(width: u32, height: u32, rgba: Vec<u8>) -> peniko::ImageData {
+    peniko::ImageData {
+        data: peniko::Blob::new(Arc::new(rgba)),
+        format: peniko::ImageFormat::Rgba8,
+        alpha_type: peniko::ImageAlphaType::Alpha,
+        width,
+        height,
     }
 }
 
@@ -762,11 +832,13 @@ mod tests {
             .unwrap();
         let stored = assets.pixmap("icon").unwrap();
         assert_eq!(stored.pixels, vec![10, 20, 30, 255]);
+        assert_eq!(stored.image.width, 1);
+        assert_eq!(stored.image.height, 1);
 
         if let Ok(ctx) = GpuContext::new_headless(mani::gpu::GpuConfig::default()) {
             let tex = assets.acquire_pixmap_gpu(&ctx, "icon").unwrap();
             assert_eq!(tex.size(), (1, 1));
-            ctx.device().poll(wgpu::Maintain::Wait);
+            let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
         }
 
         assert!(assets.remove_pixmap("icon"));
@@ -781,5 +853,15 @@ mod tests {
         assert!(style.italic);
         assert_eq!(style.variations.len(), 3);
         assert_eq!(style.variations[2], FontVariation::new(*b"opsz", 24.0));
+    }
+
+    #[test]
+    fn svg_tree_parses_and_caches_inline() {
+        let (_reactor, waker) = test_waker();
+        let mut assets = UiAssets::new(waker);
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#fff"/></svg>"##;
+        let first = assets.load_svg_str(svg).unwrap();
+        let second = assets.load_svg_str(svg).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

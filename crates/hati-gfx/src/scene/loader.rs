@@ -1,4 +1,4 @@
-//! Built-in 3D primitives (`mani::core::MeshData`) and sync/async model loading (glTF/GLB + PMX).
+//! Built-in 3D primitives (`myth_resources::primitives`) and sync/async model loading (glTF/GLB + PMX).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -7,14 +7,18 @@ use std::thread::{self, JoinHandle};
 
 use glam::Vec3;
 use hati_core::Waker;
-use mani::anim::{AnimError, LoadedGltf, load_gltf_file};
-use mani::core::MeshData;
-use mani::mmd::{LoadedPmx, MmdError, load_pmx_file};
+use mani::anim::{AssetServer, GltfLoader, MythError, Prefab};
+use mani::mmd::{MmdError, MmdModel};
+use mani::render3d::myth_resources::Geometry;
+use mani::render3d::myth_resources::primitives::{
+    CylinderOptions, PlaneOptions, SphereOptions, create_box, create_cylinder, create_plane,
+    create_sphere,
+};
 use thiserror::Error;
 
 const MODEL_QUEUE_CAPACITY: usize = 64;
 
-/// Built-in procedural primitive geometry backed directly by `mani::core::MeshData`.
+/// Built-in procedural primitive geometry backed by `myth_resources::primitives`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PrimitiveKind {
     Box {
@@ -37,35 +41,45 @@ pub enum PrimitiveKind {
 }
 
 impl PrimitiveKind {
-    /// Generates the [`MeshData`] using `mani_core::mesh` builders.
+    /// Generates a [`Geometry`] using `myth_resources::primitives` builders.
     #[must_use]
-    pub fn build_mesh(self) -> MeshData {
+    pub fn build_geometry(self) -> Geometry {
         match self {
-            Self::Box { size } => {
-                let safe = Vec3::new(
-                    size.x.abs().max(1e-4),
-                    size.y.abs().max(1e-4),
-                    size.z.abs().max(1e-4),
-                );
-                MeshData::cuboid(safe)
-            }
-            Self::Plane { width, depth } => {
-                MeshData::plane(width.abs().max(1e-4), depth.abs().max(1e-4))
-            }
+            Self::Box { size } => create_box(
+                size.x.abs().max(1e-4),
+                size.y.abs().max(1e-4),
+                size.z.abs().max(1e-4),
+            ),
+            Self::Plane { width, depth } => create_plane(&PlaneOptions {
+                width: width.abs().max(1e-4),
+                height: depth.abs().max(1e-4),
+                width_segments: 1,
+                height_segments: 1,
+            }),
             Self::Sphere {
                 radius,
                 segments,
                 rings,
-            } => MeshData::sphere(radius.abs().max(1e-4), segments.max(3), rings.max(2)),
+            } => create_sphere(&SphereOptions {
+                radius: radius.abs().max(1e-4),
+                width_segments: segments.max(3),
+                height_segments: rings.max(2),
+            }),
             Self::Cylinder {
                 radius,
                 height,
                 segments,
-            } => MeshData::cylinder(
-                radius.abs().max(1e-4),
-                height.abs().max(1e-4),
-                segments.max(3),
-            ),
+            } => {
+                let r = radius.abs().max(1e-4);
+                create_cylinder(&CylinderOptions {
+                    radius_top: r,
+                    radius_bottom: r,
+                    height: height.abs().max(1e-4),
+                    radial_segments: segments.max(3),
+                    height_segments: 1,
+                    open_ended: false,
+                })
+            }
         }
     }
 }
@@ -75,25 +89,31 @@ pub enum ModelLoadError {
     #[error("unsupported model format: {0}")]
     UnsupportedFormat(String),
     #[error("gltf load failed: {0}")]
-    Gltf(#[from] AnimError),
+    Gltf(#[from] MythError),
     #[error("pmx load failed: {0}")]
     Pmx(#[from] MmdError),
     #[error("async model queue is full")]
     QueueFull,
 }
 
-/// Decoded CPU-side 3D model asset ready for GPU upload on the main thread.
+/// Decoded CPU-side 3D model asset ready for instantiation into a scene.
 #[derive(Debug)]
 pub enum LoadedModel {
-    Gltf(Box<LoadedGltf>),
-    Pmx(Box<LoadedPmx>),
+    Gltf(Arc<Prefab>),
+    Pmx {
+        model: Arc<MmdModel>,
+        base_dir: PathBuf,
+    },
 }
 
 /// Loads a `.gltf`, `.glb`, or `.pmx` model synchronously from disk.
 ///
 /// # Errors
 /// Returns [`ModelLoadError`] on unsupported extension, I/O error, or parse failure.
-pub fn load_model_sync(path: impl AsRef<Path>) -> Result<LoadedModel, ModelLoadError> {
+pub fn load_model_sync(
+    path: impl AsRef<Path>,
+    assets: Arc<AssetServer>,
+) -> Result<LoadedModel, ModelLoadError> {
     let path_ref = path.as_ref();
     let ext = path_ref
         .extension()
@@ -102,8 +122,21 @@ pub fn load_model_sync(path: impl AsRef<Path>) -> Result<LoadedModel, ModelLoadE
         .unwrap_or_default();
 
     match ext.as_str() {
-        "gltf" | "glb" => Ok(LoadedModel::Gltf(Box::new(load_gltf_file(path_ref)?))),
-        "pmx" => Ok(LoadedModel::Pmx(Box::new(load_pmx_file(path_ref)?))),
+        "gltf" | "glb" => {
+            let uri = path_ref.to_string_lossy();
+            let prefab = GltfLoader::load_sync(uri.as_ref(), assets)?;
+            Ok(LoadedModel::Gltf(prefab))
+        }
+        "pmx" => {
+            let model = MmdModel::from_pmx_file(path_ref)?;
+            let base_dir = path_ref
+                .parent()
+                .map_or_else(PathBuf::new, Path::to_path_buf);
+            Ok(LoadedModel::Pmx {
+                model: Arc::new(model),
+                base_dir,
+            })
+        }
         other => Err(ModelLoadError::UnsupportedFormat(other.to_string())),
     }
 }
@@ -131,6 +164,7 @@ struct SharedModelLoader {
     state: Mutex<LoaderState>,
     cv: Condvar,
     waker: Waker,
+    assets: Arc<AssetServer>,
 }
 
 /// Bounded background worker for non-blocking `model_async` file loading.
@@ -149,7 +183,7 @@ impl std::fmt::Debug for AsyncModelLoader {
 }
 
 impl AsyncModelLoader {
-    pub fn new(waker: Waker) -> Self {
+    pub fn new(waker: Waker, assets: Arc<AssetServer>) -> Self {
         let shared = Arc::new(SharedModelLoader {
             state: Mutex::new(LoaderState {
                 pending: VecDeque::with_capacity(MODEL_QUEUE_CAPACITY),
@@ -158,6 +192,7 @@ impl AsyncModelLoader {
             }),
             cv: Condvar::new(),
             waker,
+            assets,
         });
 
         let shared_worker = Arc::clone(&shared);
@@ -244,7 +279,7 @@ fn model_worker_loop(shared: &SharedModelLoader) {
         let Some(req) = req else {
             continue;
         };
-        let result = load_model_sync(&req.path);
+        let result = load_model_sync(&req.path, Arc::clone(&shared.assets));
         {
             let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.shutting_down {
@@ -286,10 +321,9 @@ mod tests {
             },
         ];
         for prim in cases {
-            let mesh = prim.build_mesh();
-            assert!(!mesh.vertices.is_empty());
-            assert!(!mesh.indices.is_empty());
-            assert_eq!(mesh.indices.len() % 3, 0);
+            let geom = prim.build_geometry();
+            assert!(geom.get_attribute("position").is_some());
+            assert!(geom.index_attribute().is_some());
         }
     }
 }
